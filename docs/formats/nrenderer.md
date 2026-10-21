@@ -166,3 +166,29 @@ The exact **order of the 82 vtable slots** in the 2.0 renderer, and any
 methods added since 1.0. Both are recovered by decompiling
 `NRenderer16_2000afc0.dll` and matching each slot's behaviour against the
 1.0 API in `build/reference/nrenderer_api.txt`.
+
+---
+
+## Correction: "Arena" is the online service, not the 3D engine
+
+The N-Gage SDK documentation (archive.org, `Ngage Arena.iso`, March 2004)
+shows **N-Gage Arena** is Nokia's *online multiplayer platform* — acquired
+from Sega.com, built on Sega's SNAP technology. Its feature set is:
+network multiplayer gameplay, registration/login, chat rooms, one-on-one
+chat, friends list/presence, rankings, player profiles, tournaments, message
+boards, online content.
+
+So `ArenaEnv.dll` is the **online client**, not a rendering engine. That
+matters for the port: the Arena subsystem is exactly the online
+functionality being stripped, so it is *deleted*, not reimplemented.
+
+The game confirms it: it carries an `ArenaObserver` class (8 virtual
+slots) whose methods take the Arena's own observer interface.
+
+The graphics path is separate:
+
+```
+game logic  ->  game-side renderer abstraction
+             ->  NRenderer16_2000afc0.dll  (in the game package, 594 fns)
+             ->  N3D / libGLES_CM  =  OpenGL ES 1.0
+```
