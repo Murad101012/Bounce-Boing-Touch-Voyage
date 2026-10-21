@@ -235,6 +235,14 @@ gameplay** (physics, scoring and timers tick exactly as the original).
 
 ---
 
+## Fidelity reference
+
+`docs/platform-fidelity.md` collects the facts that decide "identical":
+176x208 RGB565 native framebuffer (with the N-Gage's 0-240 channel range),
+16.16 fixed-point 3D maths, the fixed-tick simulation rule, and the
+renderer spec. The remaining unknowns are all derivable from binaries
+already in hand.
+
 ## Honest expectations
 
 * **Scale.** ~1,500 meaningful functions to turn into readable C++ and
