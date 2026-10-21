@@ -117,3 +117,52 @@ The renderer organ is now fully specified without any ROM:
 3. `BeginScene`/`Flip` show the frame is rendered to an offscreen buffer and
    blitted — which is exactly the "internal resolution + upscale" model the
    modern build wants, so upscaling falls out naturally.
+
+---
+
+## Generation comparison (verified against the shipped binaries)
+
+| | N-Gage 1.0 SDK (6.1 / Symbian OS 6.1) | The game (N-Gage 2.0 QD / Symbian OS 7.0) |
+| --- | --- | --- |
+| Renderer class | `CNRenderer` | `CNRendererE` (RTTI in `NRenderer16_2000afc0.dll`) |
+| Calling convention | concrete class, **no vtable**, 242 methods exported and called by ordinal | **82 virtual methods** behind a vtable, only 3 exports |
+| Platform C library | none (no Open C in Symbian 6.1) | `libc`, `libm`, `libstdcpp`, `libpthread`, `libz` |
+| N-Gage engine | — | `runtime.dll` / `ngiutil.dll` / `ArenaEnv.dll` (UIDs `0x20001xxx`) |
+
+So the 2.0 generation **refactored the renderer's calling convention**
+(concrete + ordinal exports → virtual through a vtable) and added methods;
+the class identity and the state model are the same.
+
+### Evidence the state enum survived unchanged
+
+Searching `NRenderer16_2000afc0.dll` for the SDK's render-state values as
+32-bit literal-pool words:
+
+| Flag | Value | Found |
+| --- | --- | --- |
+| `EAlphaBlending` | 0x8000 | ✔ |
+| `EDithering` | 0x4000 | ✔ |
+| `ESmooth` | 0x2000 | ✔ |
+| `ELighting` | 0x1000 | ✔ |
+| `ETextureLocal` | 0x0800 | ✔ |
+| `EDoubleSide` | 0x0400 | ✔ |
+| `ETexturePerspective` | 0x0100 | ✔ |
+| `ETextureMagBilinear` | 0x0080 | ✔ |
+| `ETextureColorKey` | 0x0020 | ✔ |
+| `ETextureEnable` | 0x0010 | ✔ |
+| `EColorWrite` | 0x0004 | ✔ |
+| `EDepthWrite` | 0x0002 | ✔ |
+| `ETextureMinBilinear` | 0x0040 | not present |
+
+Blend factors also match: `EOne`=256, `EOneMinusSrcColor`=258 and
+`EAlpha50`=128 all appear.
+
+`ETextureMinBilinear` (0x0040) is absent, which is consistent with the 2.0
+generation folding minification filtering into a single bilinear mode.
+
+### What the SDK still does not give
+
+The exact **order of the 82 vtable slots** in the 2.0 renderer, and any
+methods added since 1.0. Both are recovered by decompiling
+`NRenderer16_2000afc0.dll` and matching each slot's behaviour against the
+1.0 API in `build/reference/nrenderer_api.txt`.
