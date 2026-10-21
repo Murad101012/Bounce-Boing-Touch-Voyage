@@ -34,6 +34,25 @@ present, with UCS-2 paths such as `\system\libs\` at 0x43EBF2.
   literally but as patterns (e.g. `ecommm*.ldd` alongside specific names),
   so a plain name scan for `euser.dll` finds nothing.
 
+## What we now have (progress)
+
+A valid N-Gage **1.0** (NEM-4, Symbian OS 6.1) `SYM.ROM` was obtained and
+fully parsed:
+
+* `tools/rom_zdrive.py` — reads the Z: drive directory tree. The tree uses
+  Symbian's *compressed* form: names are stored as short patterns
+  (`EUser.d` + extension) rather than literally, so a plain name scan finds
+  nothing. Normal entries parse cleanly.
+* `tools/rom_extract_modules.py` — finds every module by scanning for the
+  100-byte `rom_image_header` and rewrites each as a standard 124-byte
+  on-disk E32 image, so the rest of the toolchain can read it.
+  **584 modules extracted** from the ROM, including `euser.dll`
+  (UID3 `0x100039E5`, 215 KB of code) and `drtaeabi.dll`.
+
+The QD engine UIDs (`0x2000107A` `runtime`, `0x2000106B` `ngiutil`,
+`0x2000106D` `ArenaEnv`) are **absent** — they are N-Gage 2.0 / Symbian 7.0
+libraries, and this ROM is the 1.0 / 6.1 generation.
+
 ## What would unblock it
 
 Any one of:
