@@ -1,0 +1,145 @@
+# Bounce Boing Voyage (N-Gage 2.0) - reverse engineering pipeline
+#
+#   make            run the whole pipeline
+#   make extract    unpack the .ngage MIME package into SIS installers
+#   make sis        extract the game files from the SISX container
+#   make elf        convert E32Image binaries to ELF for analysis
+#   make rtti       recover C++ class/vtable structure from RTTI
+#   make decompile  decompile every function with Ghidra
+#   make clean      remove build/ (keeps downloads)
+#
+# Everything is derived from game.n-gage; nothing is downloaded except the
+# pinned Ghidra release (see tools/bootstrap-ghidra.sh).
+
+SHELL      := /bin/bash
+ROOT       := $(CURDIR)
+BUILD      := $(ROOT)/build
+TOOLS      := $(ROOT)/tools
+Ghidra_VER := 12.1.4
+GHIDRA     := $(ROOT)/vendor/ghidra_$(Ghidra_VER)_PUBLIC
+JAVA_HOME  ?= $(shell dirname $$(dirname $$(readlink -f $$(which java))))
+
+NGAGE      := $(ROOT)/game.n-gage
+PARTS      := $(BUILD)/ngage-parts
+SISGAME    := $(BUILD)/sis-game
+ELFDIR     := $(BUILD)/elf
+DECOMPILED := $(BUILD)/decompiled
+RTTI       := $(ELFDIR)/rtti.json
+
+# Every E32Image binary shipped in the game package.
+E32_BASES  := Bounce3D NRenderer16_2000afc0 ngifilemanagerfactory_2000afc0 \
+              BounceBVCrack BBVdl AS_2000AFC0
+E32_NAMES  := $(E32_BASES:%=%.exe) $(E32_BASES:%=%.dll)
+ELFS       := $(addprefix $(ELFDIR)/,$(E32_BASES:=.elf))
+RTTIS      := $(addprefix $(ELFDIR)/,$(E32_BASES:=.rtti.json))
+DEC_DIRS   := $(addprefix $(DECOMPILED)/,$(E32_BASES:=))
+
+export JAVA_HOME
+export GHIDRA_INSTALL_DIR := $(GHIDRA)
+
+.PHONY: all extract sis elf rtti decompile legacy ghidra clean distclean check
+
+all: decompile
+
+# ---------------------------------------------------------------- extract --
+# The .ngage file is a MIME multipart/mixed package: retailer XML plus one
+# or more SIS (Symbian OS 9.x SISX) installers.
+extract: $(PARTS)/part3_Game.sis
+
+$(PARTS)/part3_Game.sis: $(NGAGE) $(TOOLS)/ngage_extract.py
+	@mkdir -p $(PARTS)
+	python3 $(TOOLS)/ngage_extract.py $(NGAGE) $(PARTS)
+
+# -------------------------------------------------------------------- sis --
+# Parse the SISX container and write out the embedded game files.
+sis: $(SISGAME)/Bounce3D.exe
+
+$(SISGAME)/Bounce3D.exe: $(PARTS)/part3_Game.sis $(TOOLS)/sisparse.py
+	@mkdir -p $(SISGAME)
+	python3 $(TOOLS)/sisparse.py $(PARTS)/part3_Game.sis $(SISGAME)
+
+# -------------------------------------------------------------------- elf --
+# E32Image -> ELF32 ARM so Ghidra can analyse it, with import stubs and
+# RTTI-derived names attached.
+elf: $(ELFS)
+
+$(ELFDIR)/%.elf: $(SISGAME)/%.exe $(TOOLS)/e32toelf.py $(TOOLS)/e32parse.py
+	@mkdir -p $(ELFDIR)
+	python3 $(TOOLS)/e32toelf.py $< $@
+
+$(ELFDIR)/%.elf: $(SISGAME)/%.dll $(TOOLS)/e32toelf.py $(TOOLS)/e32parse.py
+	@mkdir -p $(ELFDIR)
+	python3 $(TOOLS)/e32toelf.py $< $@
+
+# ------------------------------------------------------------------- rtti --
+# Recover C++ classes and vtables from the Itanium/ARM RTTI structures.
+rtti: $(RTTIS)
+
+$(ELFDIR)/%.rtti.json: $(SISGAME)/%.exe $(TOOLS)/rtti.py
+	@mkdir -p $(ELFDIR)
+	python3 $(TOOLS)/rtti.py $< $@
+
+$(ELFDIR)/%.rtti.json: $(SISGAME)/%.dll $(TOOLS)/rtti.py
+	@mkdir -p $(ELFDIR)
+	python3 $(TOOLS)/rtti.py $< $@
+
+# -------------------------------------------------------------- decompile --
+# Headless Ghidra: decompile every function of every binary to its own C file.
+decompile: $(addsuffix /INDEX.tsv,$(DEC_DIRS))
+
+$(DECOMPILED)/%/INDEX.tsv: $(ELFDIR)/%.elf $(ELFDIR)/%.rtti.json $(ROOT)/ghidra-scripts/DecompileAllFunctions.java
+	rm -rf $(BUILD)/ghidra_proj
+	@mkdir -p $(BUILD)/ghidra_proj
+	rm -rf $(DECOMPILED)/$*
+	@mkdir -p $(DECOMPILED)/$*
+	$(GHIDRA)/support/analyzeHeadless $(BUILD)/ghidra_proj $* \
+	    -import $(ELFDIR)/$*.elf \
+	    -scriptPath $(ROOT)/ghidra-scripts \
+	    -postScript DecompileAllFunctions $(DECOMPILED)/$* $(ELFDIR)/$*.rtti.json \
+	    -deleteProject
+
+# ------------------------------------------------------------------ legacy --
+# Turn the decompiled corpus into a compilable C translation-unit set.
+# Built 32-bit so pointers stay 32-bit, exactly like the original ARM
+# image; the x86-64 SysV ABI and ARM AAPCS agree for integer-class
+# arguments, and the corpus contains no floating point literals.
+LEGACY     := $(BUILD)/legacy
+LEGACY_OBJ := $(BUILD)/legacy-obj
+CCFLAGS    := -std=gnu17 -m32 -funsigned-char -fno-strict-aliasing -O0 -w \
+              -Wno-int-conversion -Wno-incompatible-pointer-types \
+              -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
+
+legacy: $(LEGACY_OBJ)/Bounce3D.stamp
+
+$(LEGACY)/legacy.h: $(ELFDIR)/Bounce3D.elf $(ELFDIR)/Bounce3D.symbols.h \
+                                  $(ELFDIR)/Bounce3D.datatypes.h $(TOOLS)/mklegacy.py
+	@mkdir -p $(LEGACY)
+	python3 $(TOOLS)/mklegacy.py $(DECOMPILED)/Bounce3D $(ELFDIR)/Bounce3D.symbols.h \
+	    $(LEGACY) $(ELFDIR)/Bounce3D.datatypes.h
+
+$(LEGACY_OBJ)/Bounce3D.stamp: $(LEGACY)/legacy.h
+	@mkdir -p $(LEGACY_OBJ)
+	@rm -f $(LEGACY_OBJ)/*.o
+	@for f in $(LEGACY)/Bounce3D/*.c; do \
+	    $(CC) $(CCFLAGS) -I$(LEGACY) -c $$f \
+	        -o $(LEGACY_OBJ)/`basename $$f .c`.o 2>>$(LEGACY_OBJ)/errors.txt; \
+	 done
+	@echo "legacy objects: `ls $(LEGACY_OBJ)/*.o 2>/dev/null | wc -l` / `ls $(LEGACY)/Bounce3D/*.c | wc -l`"
+	@echo "remaining errors: `grep -c 'error:' $(LEGACY_OBJ)/errors.txt 2>/dev/null || echo 0`"
+	@touch $@
+
+# ------------------------------------------------------------------ ghidra --
+ghidra:
+	bash $(TOOLS)/bootstrap-ghidra.sh
+
+check:
+	@echo "java       : $$(java -version 2>&1 | head -1)"
+	@echo "ghidra     : $$([ -x $(GHIDRA)/ghidraRun ] && echo present || echo MISSING - run 'make ghidra')"
+	@echo "node       : $$(node --version)"
+	@echo "input      : $(NGAGE)"
+
+clean:
+	rm -rf $(BUILD)
+
+distclean: clean
+	rm -rf $(ROOT)/vendor
