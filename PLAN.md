@@ -98,6 +98,30 @@ real, readable names, because that code is written by hand.
 
 ### Track C — replace the organs
 
+The corrected architecture of what the game actually is:
+
+```
+Bounce3D.exe                 the game: logic, scenes, actions, camera   <- PORT
+  |-- renderer abstraction    the game's own interface to a renderer    <- KEEP
+  |     `-- NRenderer16_2000afc0.dll   (in the package, 594 fns)      <- REPLACE
+  |           `-- libGLES_CM  =  OpenGL ES 1.0                         <- REPLACE
+  |-- ArenaEnv.dll            the ONLINE client (accounts/chat/rank)   <- STRIP
+  |-- runtime.dll             N-Gage runtime, frame loop               <- PARTIAL
+  |-- ngiutil.dll             N-Gage utilities: audio, file I/O        <- REPLACE
+  `-- assets: .hgr .ntx .wav  scenes, textures, sounds                <- PARSE
+```
+
+The Arena SDK documentation settled a long-standing ambiguity: **N-Gage
+"Arena" is the online multiplayer platform** (Nokia's purchase of Sega's
+SNAP technology), not a 3D engine. `ArenaEnv.dll` is therefore the online
+client - the subsystem the port strips. The game corroborates it with its
+own `ArenaObserver` class (8 virtual slots) taking the Arena observer
+interface.
+
+That is good news for scope: the expensive part of the port is the
+*renderer* and the *game logic*, and the renderer's specification is now
+complete (see below).
+
 In risk order. Each organ is a layer; the game logic above it does not change.
 
 **The N-Gage SDK resolved the hardest unknown.** `NRenderer.h` +
