@@ -100,6 +100,14 @@ real, readable names, because that code is written by hand.
 
 In risk order. Each organ is a layer; the game logic above it does not change.
 
+**The N-Gage SDK resolved the hardest unknown.** `NRenderer.h` +
+`NRenderer.lib` (SDK 6.1) specify the renderer class the game ships as
+`NRenderer16_2000afc0.dll`: its member layout, its render-state/depth/mix
+enums with exact values, and its 242 exported draw and state methods. The
+layer under it is plain **OpenGL ES 1.0** (`libGLES_CM`), so the graphics
+organ is a fixed-function software rasteriser over GLES 1.0 — and GLES 3.0
+is a direct mapping of its state table. See `docs/formats/nrenderer.md`.
+
 | Organ | Where it lives | Replacement | Risk |
 | --- | --- | --- | --- |
 | ARM C++ runtime (259 imports) | `drtaeabi`/`dfpaeabi`/`drtrvct2_2` | **nothing** — a modern toolchain provides it | none |
