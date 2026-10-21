@@ -37,7 +37,7 @@ DEC_DIRS   := $(addprefix $(DECOMPILED)/,$(E32_BASES:=))
 export JAVA_HOME
 export GHIDRA_INSTALL_DIR := $(GHIDRA)
 
-.PHONY: all extract sis elf rtti decompile legacy ghidra clean distclean check
+.PHONY: all extract sis elf rtti decompile legacy reference ghidra clean distclean check
 
 all: decompile
 
@@ -127,6 +127,11 @@ $(LEGACY_OBJ)/Bounce3D.stamp: $(LEGACY)/legacy.h
 	@echo "legacy objects: `ls $(LEGACY_OBJ)/*.o 2>/dev/null | wc -l` / `ls $(LEGACY)/Bounce3D/*.c | wc -l`"
 	@echo "remaining errors: `grep -c 'error:' $(LEGACY_OBJ)/errors.txt 2>/dev/null || echo 0`"
 	@touch $@
+
+# ---------------------------------------------------------------- reference --
+# Public platform reference data: the N-Gage / Symbian ROM export names.
+reference:
+	bash $(TOOLS)/fetch-reference.sh
 
 # ------------------------------------------------------------------ ghidra --
 ghidra:
