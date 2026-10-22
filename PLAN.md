@@ -115,6 +115,22 @@ real, readable names, because that code is written by hand.
 
 ### Track C — replace the organs
 
+**The key realisation (2026-10-22): the game already contains the code
+that reads its own formats.**  The `.hgr` scene loader (`FUN_0008cbac`),
+the resource system (`Resources`, 43 methods) and the 3D context
+(`N3D_Context`) are all in the decompiled corpus, and the corpus now
+compiles in full.  The port therefore does **not** re-implement the file
+formats, the resource graph or the scene graph - it replaces the few
+things that touch the outside world:
+
+| organ | what it is | what replaces it |
+| --- | --- | --- |
+| the file reader | 32 vtable slots, ~6 distinct methods (read u8, u16/u32 big endian, u32 raw, read N bytes) | a file over the port's asset directory |
+| the renderer back end | `NRenderer16_2000afc0.dll`, `dlopen`ed at runtime, then `scppnwdl` | direct RGB565 into the framebuffer |
+| the OS layer | `SysNGI` - the Symbian window, key events, files, sound | the SDL2 host |
+| the platform maths | the nine `runtime`/`ngiutil`/`ArenaEnv` functions | `src/nga/` (done) |
+| the file system | the game's `\\private\\2000AFC0\\data\\` paths | the port's asset directory |
+
 The corrected architecture of what the game actually is:
 
 ```

@@ -66,6 +66,56 @@ records, then walks them, resolving textures by index into the name table
 ({1}) in material"` name the two failure modes).  Materials, transforms
 and the node hierarchy all live in there.
 
+What the body starts with:
+
+```
+u16   a constant, zero in every file
+u16   the number of objects
+      per object:
+        u8    name length
+        char  name[]
+        u8    NUL
+        u8    texture name length
+        char  texture name[]
+        u8    NUL
+        u32   zero
+u16   the number of materials
+      per material:
+        u8    name length
+        char  name[]          ("BASEMAP")
+        u8    NUL
+        u8    a per file value
+        u16   the number of parameters
+        per parameter:
+          u8    name length
+          char  name[]        ("AMBIENTC", "DIFFUSEC", "SPECULARC",
+                               "SHININESS", ...)
+          ...   the value: three big endian floats for a colour
+```
+
+Note that the *body* uses big endian floats (the file is full of
+`3f 80 00 00`, which is 1.0f the big endian way round - 22465 of them),
+while the header's scale floats are little endian.
+
+## Why the format does not have to be decoded
+
+The scene loader is the *game's own code*, and it is already in the
+decompiled corpus.  The port does not need a Python `.hgr` parser: it
+needs the small reader interface the loader talks to, implemented over a
+file.  That reader has 32 vtable slots, of which only a handful do
+anything:
+
+| slot | what it does |
+| --- | --- |
+| +0x18 | read N raw bytes |
+| +0x20 | read a u8 |
+| +0x30 | read a u32, raw (little endian) |
+| +0x34 | read a u32, byte swapped (the file is big endian) |
+| +0x38 | read a u16, byte swapped |
+
+So the port replaces the reader, the renderer back end and the OS layer,
+and lets the game's own loader run unchanged.
+
 ## State
 
 * **Header + texture name table: understood and validated** on 25 of 30 files
