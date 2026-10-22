@@ -113,6 +113,15 @@ The port gives the object out instead: the organ allocates it, and
 the call sites that passed one are rewritten to read the result.  The
 vtable is set by the caller anyway, so nothing else changes.
 
+That covers the call sites that build a new object.  It does not
+cover the callers that pass *their own* object on: the decompiler
+gave those functions no parameter at all, so the object they receive
+is garbage.  `tools/fixctors.py` repairs the ones whose first
+parameter did survive, by reading the machine code - where nothing
+writes `r0` between the function's entry and the constructor call,
+the constructor is being handed the caller's own `r0`, and the
+function has to use its parameter.
+
 ### The C++ standard library
 
 The game was built against Symbian's STLport, which it reaches through
