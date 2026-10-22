@@ -37,7 +37,7 @@ DEC_DIRS   := $(addprefix $(DECOMPILED)/,$(E32_BASES:=))
 export JAVA_HOME
 export GHIDRA_INSTALL_DIR := $(GHIDRA)
 
-.PHONY: all extract sis elf rtti decompile legacy reference ghidra clean distclean check
+.PHONY: all extract sis elf rtti decompile legacy port reference ghidra clean distclean check
 
 all: decompile
 
@@ -127,6 +127,26 @@ $(LEGACY_OBJ)/Bounce3D.stamp: $(LEGACY)/legacy.h
 	@echo "legacy objects: `ls $(LEGACY_OBJ)/*.o 2>/dev/null | wc -l` / `ls $(LEGACY)/Bounce3D/*.c | wc -l`"
 	@echo "remaining errors: `grep -c 'error:' $(LEGACY_OBJ)/errors.txt 2>/dev/null || echo 0`"
 	@touch $@
+
+# ----------------------------------------------------------------- port --
+# The Linux port itself.  SDL2 provides the window, the keyboard and the
+# audio device; the game only ever sees the N-Gage platform API in
+# src/nga/nga.h.
+PORT_DIR  := $(ROOT)/src
+PORT_BIN  := $(BUILD)/bounce-boing-voyage
+PORT_SRC  := $(PORT_DIR)/main.cpp \
+             $(PORT_DIR)/nga/nga.cpp \
+             $(PORT_DIR)/host/host_sdl2.cpp
+SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
+SDL_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null || echo -lSDL2)
+CXXFLAGS  ?= -std=gnu++17 -O2 -Wall
+PORT_CFLAGS = $(CXXFLAGS) $(SDL_CFLAGS) -I$(PORT_DIR)
+
+port: $(PORT_BIN)
+
+$(PORT_BIN): $(PORT_SRC) $(PORT_DIR)/nga/nga.h $(PORT_DIR)/host/host.h
+	@mkdir -p $(BUILD)
+	$(CXX) $(PORT_CFLAGS) $(PORT_SRC) -o $@ $(SDL_LIBS)
 
 # ---------------------------------------------------------------- reference --
 # Public platform reference data: the N-Gage / Symbian ROM export names.
