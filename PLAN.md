@@ -50,6 +50,9 @@ it". The compiler and linker become the work-list generator.
 | Organ replacement | in progress — the file system works; the OS layer (`SysNGI`) is next |
 | Corpus defect, class 1 | **the lost first argument.**  A function that initialises the object in `r0` and returns `r0` unchanged loses its parameter in the decompilation, because the decompiler cannot see that `r0` survives the call.  ~80 call sites of `FUN_00064d78` are affected.  The first one (in the file opener) is fixed; the rest need the same treatment, propagated up the call chain |
 | Next organ | the C++ standard library - the game uses Symbian's STLport through seven `libstdcpp` ordinals; the host's libstdc++ provides the same API |
+| C library | **done** - the fifteen libc ordinals identified from their use and provided by the organ, including the sixteen unresolved thunks |
+| Corpus defect, class 2 | **the lost pointer type.**  A `DAT_` the corpus uses as a pointer was declared as a word, so `ptr + 0x1a4` became integer arithmetic and the code read the wrong place.  The generator now decides the type from how the corpus uses the name |
+| Corpus defect, class 3 | the same lost-argument shape, one level down: the string pool's own constructor is called without its object, so the repair has to be propagated up the call chain rather than applied one call site at a time |
 
 ### The scaffold, concretely
 

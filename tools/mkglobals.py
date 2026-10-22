@@ -89,6 +89,16 @@ def main():
             m = re.match(r"extern\s+(\w+)\s+(DAT_[0-9a-f]+)\s*;", line)
             if m:
                 dats[m.group(2)] = int(m.group(2)[4:], 16)
+    # Ghidra's data type list does not hold every name the decompiler
+    # invented, so the corpus has the last word on the set.
+    for f in sorted(os.listdir(corpus_dir)):
+        if not f.endswith(".c"):
+            continue
+        text = open(os.path.join(corpus_dir, f), errors="replace").read()
+        for m in re.finditer(r"\b(DAT_[0-9a-f]+)\b", text):
+            name = m.group(1)
+            if name not in dats:
+                dats[name] = int(name[4:], 16)
     # The vtable names only appear in the corpus' code, as the address
     # of the table taken from the object.  The name ends with that
     # address.
@@ -181,6 +191,30 @@ def main():
         lines.append("")
 
     # ---- the words ---------------------------------------------------
+    # A DAT_ the corpus uses as a pointer is one: the game's own
+    # variables hold pointers, and the corpus does pointer arithmetic
+    # on them.  A word would turn "ptr + 0x1a4" into integer
+    # arithmetic, and the code would read the wrong place.
+    # A word that the corpus only ever adds to is a word, not a
+    # pointer; the compiler says so when it disagrees.
+    NOT_POINTERS = {
+        "DAT_00400000", "DAT_00400058", "DAT_004000f8", "DAT_00400160",
+    }
+    pointer_words = set()
+    for name in list(dats):
+        if name in byte_sized:
+            continue
+        pat = re.escape(name)
+        for f in sorted(os.listdir(corpus_dir)):
+            if not f.endswith(".c"):
+                continue
+            text = open(os.path.join(corpus_dir, f), errors="replace").read()
+            if re.search(r"%s\s*\+\s*0x[0-9a-f]+" % pat, text) or \
+               re.search(r"\(\s*int\s*\*\s*\)\s*%s" % pat, text):
+                if name not in NOT_POINTERS:
+                    pointer_words.add(name)
+                break
+
     # The text section's data is copied into one array.  The words the
     # corpus takes the address of live inside it.
     #
@@ -241,12 +275,24 @@ def main():
     lines.append("")
 
     lines.append("/* The game's own variables. */")
+    bss_end = db + ds + h.get("bss_size", 0)
     for name in sorted(dats, key=lambda n: dats[n]):
         addr = dats[name]
+        if db + ds <= addr < bss_end:
+            # Uninitialised, but the corpus uses it: a zeroed word.
+            if name in byte_sized:
+                lines.append("uint8_t %s = 0;" % name)
+            elif name in pointer_words:
+                lines.append("int *%s = 0;" % name)
+            else:
+                lines.append("uint32_t %s = 0;" % name)
+            continue
         if db <= addr < db + ds:
             v = struct.unpack("<I", data[addr - db:addr - db + 4])[0]
             if name in byte_sized:
                 lines.append("uint8_t %s = 0x%02x;" % (name, v & 0xff))
+            elif name in pointer_words:
+                lines.append("int *%s = (int *)0x%08x;" % (name, v))
             else:
                 lines.append("uint32_t %s = 0x%08x;" % (name, v))
 
@@ -274,11 +320,21 @@ def main():
         fh.write("extern unsigned char g_text_data[];\n")
         fh.write("extern void port_patch_text_data(void);\n")
         fh.write("extern void *port_unresolved_vfunc(void);\n\n")
+        bss_end = db + ds + h.get("bss_size", 0)
         for name in sorted(dats, key=lambda n: dats[n]):
             addr = dats[name]
-            if db <= addr < db + ds:
+            if db + ds <= addr < bss_end:
                 if name in byte_sized:
                     fh.write("extern uint8_t %s;\n" % name)
+                elif name in pointer_words:
+                    fh.write("extern int *%s;\n" % name)
+                else:
+                    fh.write("extern uint32_t %s;\n" % name)
+            elif db <= addr < db + ds:
+                if name in byte_sized:
+                    fh.write("extern uint8_t %s;\n" % name)
+                elif name in pointer_words:
+                    fh.write("extern int *%s;\n" % name)
                 else:
                     fh.write("extern uint32_t %s;\n" % name)
         fh.write("\n")

@@ -205,10 +205,13 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp $(BUILD)/globals.c \
 	      # The synthetic import stubs duplicate the corpus' own \
 	      # thunks; the corpus' ones are rebuilt by mkstubs.py. \
 	      */10000*_ord*.c) continue;; \
+	      */000cc*_thunk_EXT_FUN_*) continue;; \
 	      # The N-Gage platform functions are provided by the organ. \
 	      *runtime_ord*|*ngiutil_ord*|*ArenaEnv_ord*|*BBVdl_ord*) continue;; \
 	      # The SDK's allocator, which the organ provides for real. \
 	      *libpthread_ord*) continue;; \
+	      # The C library the organ provides for real. \
+	      *libc_ord*) continue;; \
 	      # The ARM C++ ABI helpers are provided by the generated glue. \
 	      */000cc*_dfpaeabi_ord*|*/000cc*_drtaeabi_ord*) continue;; \
 	      # The plugin loader and the protected SDK file system step \
@@ -236,6 +239,8 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp $(BUILD)/globals.c \
 	    -o $(PORT_OBJ)/nga_plugin.o
 	@$(CXX) -m32 $(PORT_CFLAGS) -c $(PORT_DIR)/organs/nga_assets.cpp \
 	    -o $(PORT_OBJ)/nga_assets.o
+	@$(CXX) -m32 $(PORT_CFLAGS) -c $(PORT_DIR)/organs/ngage_libc.cpp \
+	    -o $(PORT_OBJ)/ngage_libc.o
 	@# The corpus defines a few symbols twice (the same function emitted
 	@# under two names by the decompiler); let the linker pick one.
 	@$(CC) -m32 -no-pie -Wl,--unresolved-symbols=ignore-all \

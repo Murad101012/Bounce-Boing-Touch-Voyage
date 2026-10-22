@@ -448,7 +448,7 @@ def main():
     dat_types = {}
     if dat_header and os.path.exists(dat_header):
         for line in open(dat_header):
-            m = re.match(r"extern\s+([\w ]+?)\s+(DAT_[0-9a-f]+)\s*;", line)
+            m = re.match(r"extern\s+([\w *]+?)\s*(DAT_[0-9a-f]+)\s*;", line)
             if m:
                 dat_types[m.group(2)] = m.group(1).strip()
     dat_addr = {n: int(n[4:], 16) for n in dat_types}
@@ -491,9 +491,11 @@ def main():
     # list is authoritative for the byte-sized flags.
     if globals_types and os.path.exists(globals_types):
         for line in open(globals_types):
-            m = re.match(r"extern\s+([\w ]+?)\s+(DAT_[0-9a-f]+)\s*;", line)
-            if m:
-                dat_types[m.group(2)] = m.group(1).strip()
+            head, _, rest = line.partition("DAT_")
+            name = rest.split(";")[0].strip()
+            t = head.replace("extern", "", 1).strip()
+            if name and t:
+                dat_types["DAT_" + name] = t
     else:
         # The shared list of the byte-sized flags.
         if byte_types and os.path.exists(byte_types):

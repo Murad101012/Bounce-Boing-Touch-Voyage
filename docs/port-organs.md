@@ -74,6 +74,34 @@ decompiler named as `DAT_` rather than as vtables.  The port copies
 the code section into a writable array and patches those tables with
 the port's own addresses at startup (`port_patch_text_data`).
 
+### The C library (`src/organs/ngage_libc.cpp`)
+
+The game reaches the phone's libc through ordinals.  The phone shipped
+its own libc, so the reference export list does not apply; the
+ordinals were identified from the way the corpus calls them.
+
+| ordinal | function | how it was identified |
+| --- | --- | --- |
+| 31 | memcpy | four arguments, the last a flag |
+| 182 | strchr | a string and a character |
+| 187 | fread | a file, a size and a count |
+| 193 | sprintf | a buffer, a size, a format and a value |
+| 216 | malloc | one size |
+| 221, 232 | rand, random | a byte with no arguments |
+| 239 | usleep | a delay in microseconds |
+| 248 | strcat | a destination and a source |
+| 259 | strcpy | a destination and a source |
+| 270 | strtok | a string it walks |
+| 348 | fclose | a file |
+| 349 | fopen | a path and a mode |
+| 350 | fprintf | a file, a format and a value |
+| 352 | free | releases a buffer |
+
+The corpus also reaches sixteen of these through thunks the
+decompiler could not resolve - they jump through the import address
+table, and the decompiler emitted a body that calls address 0xdd.  The
+organ provides the real functions under those names.
+
 ### The C++ standard library
 
 The game was built against Symbian's STLport, which it reaches through
