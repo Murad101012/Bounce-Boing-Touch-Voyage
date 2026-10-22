@@ -25,7 +25,18 @@ extern char display_buffer_rgb565[];
 
 ## Numeric conventions
 
-The N-Gage's 3D math is **16.16 fixed point** (`3dtypes.h`):
+> **Corrected 2026-10-22.** The fixed-point description below is from the
+> N-Gage **1.0** SDK (`3dtypes.h`, Symbian OS 6.1).  *Bounce Boing Voyage*
+> is an N-Gage **2.0** title on S60v3, and it does **not** use 16.16 fixed
+> point.  Its 3D arithmetic is **IEEE-754 single precision**, and the game
+> itself contains no floating point instructions at all: every float
+> operation is delegated to the platform's maths API
+> (`ngiutil#14` = multiply, `runtime#12` = add, `ngiutil#13` = subtract,
+> `ngiutil#17` = divide, `runtime#11` = float to int).  The identity matrix
+> is stored as three `0x3F800000` words, i.e. `1.0f`.  See
+> [formats/n-gage2-platform.md](formats/n-gage2-platform.md).
+
+The N-Gage **1.0** 3D math is 16.16 fixed point (`3dtypes.h`):
 
 ```c
 typedef int TFixed;
@@ -44,10 +55,14 @@ typedef int TFixed;
 
 Symbian's own `e32math.h` is present in the SDK for the same conventions.
 
-**Porting consequence:** reproduce the game's arithmetic in fixed point
-(or convert to float with identical rounding). A float port that "looks
-the same" can drift by a pixel per frame in the physics, which shows up as
-different bounce behaviour — the classic way a port stops being identical.
+**Porting consequence for this title:** reproduce the game's arithmetic in
+single precision floats, and reproduce the *order* of the platform's
+operations (the game relies on the platform's rounding, which is
+IEEE-754 round-to-nearest-even by default).  A port that reassociates the
+dot products or uses doubles will drift by a pixel per frame in the
+physics, which shows up as different bounce behaviour — the classic way a
+port stops being identical.  The fixed-point rules above only matter for
+the older N-Gage 1.0 titles.
 
 ## Timing
 

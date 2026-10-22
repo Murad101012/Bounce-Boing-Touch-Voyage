@@ -1,0 +1,11 @@
+#pragma once
+
+/* #undef ENABLE_SCRIPTING */
+/* #undef ENABLE_SCRIPTING_LUA */
+/* #undef ENABLE_SEH_HANDLER */
+/* #undef BUILD_WITH_VULKAN */
+/* #undef ENABLE_PYTHON_SCRIPTING */
+/* #undef BUILD_FOR_USER */
+/* #undef ENABLE_DISCORD_RICH_PRESENCE */
+
+#define CURRENT_EKA2L1_VERSION_STRING "0.0.9"

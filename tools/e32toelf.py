@@ -66,15 +66,33 @@ def build_symbols(h, ordinal_map, thunk_base):
     def add(name, value, size, bind, typ, shndx):
         syms.append((name, value, size, (bind << 4) | typ, shndx))
 
-    # Exports: the E32 export table holds code_base-relative addresses.
+    # Exports: the E32 export table holds absolute code addresses with the
+    # low bit set for functions built as Thumb code.
     exports = E.parse_exports(h)
+    thumb_addrs = []
     for i, addr in enumerate(exports):
         name = None
         if h.get("export_names") and i < len(h["export_names"]):
             name = h["export_names"][i]
         if not name:
             name = f"export_ord_{i + 1}"
-        add(name, h["code_base"] + addr, 0, STB_GLOBAL, STT_FUNC, 1)
+        is_thumb = bool(addr & 1)
+        addr &= ~1
+        typ = STT_FUNC if (h["code_base"] <= addr < h["code_base"] + h["code_size"]) else STT_OBJECT
+        add(name, addr, 0, STB_GLOBAL, typ, 1)
+        if is_thumb and typ == STT_FUNC:
+            thumb_addrs.append((i, addr))
+
+    # ARM mapping symbols: Ghidra (and the ARM ABI) use $t/$a to switch
+    # between Thumb and ARM code.  A Thumb export owns the bytes up to the
+    # next export that is not Thumb.
+    if thumb_addrs:
+        thumb_set = {a for _i, a in thumb_addrs}
+        for i, addr in thumb_addrs:
+            add("$t", addr, 0, STB_LOCAL, STT_NOTYPE, 1)
+            nxt = exports[i + 1] & ~1 if i + 1 < len(exports) else None
+            if nxt is not None and nxt not in thumb_set:
+                add("$a", nxt, 0, STB_LOCAL, STT_NOTYPE, 1)
 
     # Imports: one synthetic stub per IAT slot.
     imports, _ = E.parse_imports(h)
@@ -116,6 +134,10 @@ def make_elf(h, syms, stubs, orig_iat, out_path, thunk_base):
     # address of the synthetic stub for that import.
     for dll, ordinal, slot, thunk in orig_iat:
         p = h["code_offset"] + slot + 4
+        if p + 4 > len(code):
+            # The import address table can live past the code section
+            # (small ROM-less DLLs put it in the trailing data area).
+            code.extend(b"\x00" * (p + 4 - len(code)))
         struct.pack_into("<I", code, p, thunk)
 
     # ---- lay out the file ----
