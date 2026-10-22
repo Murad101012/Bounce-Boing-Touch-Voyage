@@ -102,13 +102,13 @@ IMPLEMENT = {
     for (i = 0; i < n; i++) {
         ctor((char *)obj + i * sz, (char *)obj + i * sz);
     }
-    return 0;
+    return obj;
 """,
     "__aeabi_vec_ctor_nocookie_nodtor": """    int i;
     for (i = 0; i < n; i++) {
         ctor((char *)obj + i * sz, (char *)obj + i * sz);
     }
-    return 0;
+    return obj;
 """,
     "__aeabi_vec_delete": """    int i;
     for (i = 0; i < n; i++) {
@@ -118,15 +118,15 @@ IMPLEMENT = {
 """,
     "__cxa_vec_cctor": """    int i;
     for (i = 0; i < n; i++) {
-        ctor((char *)obj + i * sz, (char *)obj + i * sz);
+        ctor((char *)obj + i * sz, (char *)src + i * sz);
     }
-    return 0;
+    return obj;
 """,
     "__cxa_vec_ctor": """    int i;
     for (i = 0; i < n; i++) {
         ctor((char *)obj + i * sz, (char *)obj + i * sz);
     }
-    return 0;
+    return obj;
 """,
     "__cxa_vec_dtor": """    int i;
     for (i = 0; i < n; i++) {
@@ -196,7 +196,7 @@ HELPERS = {
                                          "obj, n, sz, ctor"),
     "__aeabi_vec_delete": ("void", "void *obj, int n, int sz, void (*dtor)(void *)",
                            "obj, n, sz, dtor"),
-    "__cxa_vec_cctor": ("void *", "void *obj, int n, int sz, void (*ctor)(void *, void *), void (*dtor)(void *)",
+    "__cxa_vec_cctor": ("void *", "void *obj, void *src, int n, int sz, void (*ctor)(void *, void *), void (*dtor)(void *)",
                         "obj, n, sz, ctor, dtor"),
     "__cxa_vec_ctor": ("void *", "void *obj, int n, int sz, void (*ctor)(void *, void *)",
                        "obj, n, sz, ctor"),
@@ -277,6 +277,27 @@ USED = {
 #   40 (object, function) - a destructor registration
 #
 # Everything else is left to the signature based guess below.
+# The game's own ARM C++ runtime is not the ROM's, so the reference
+# export list does not apply to it.  These were identified from the
+# way the corpus calls them: the shape of the arguments says which
+# helper it is.
+DRTAEABI_OVERRIDE = {
+    # (object, source, count, size, constructor, destructor)
+    135: "__cxa_vec_cctor",
+    # (object, count, size, constructor, destructor)
+    143: "__aeabi_vec_ctor_nocookie_nocookie",
+    # (object, count, size, constructor)
+    144: "__aeabi_vec_ctor_nocookie_nodtor",
+    # (count, size, constructor, destructor, cookie)
+    146: "__aeabi_vec_new3",
+    # (exception)
+    155: "__cxa_begin_catch",
+    # (exception)
+    159: "__cxa_end_catch",
+    # (function, object)
+    198: "__cxa_atexit",
+}
+
 DFPAEABI_OVERRIDE = {
     8: "__cxa_throw",
     41: "__cxa_allocate_exception",
@@ -340,7 +361,8 @@ def main():
     for lib, ordinals in USED.items():
         names = libs.get(lib, [])
         for ordinal in ordinals:
-            name = DFPAEABI_OVERRIDE.get(ordinal) if lib == "dfpaeabi" else None
+            name = (DFPAEABI_OVERRIDE.get(ordinal) if lib == "dfpaeabi"
+                    else DRTAEABI_OVERRIDE.get(ordinal))
             if name is None and lib == "dfpaeabi":
                 spec = DFPAEABI_GUESS.get(ordinal)
                 if spec is not None:

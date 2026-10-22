@@ -122,6 +122,25 @@ writes `r0` between the function's entry and the constructor call,
 the constructor is being handed the caller's own `r0`, and the
 function has to use its parameter.
 
+### The ARM C++ runtime
+
+The game links the N-Gage's own build of the ARM C++ runtime, which
+is **not** the ROM's, so the reference export list does not apply to
+it either.  The ordinals were identified from the shape of the
+arguments the corpus passes:
+
+| ordinal | helper | arguments |
+| --- | --- | --- |
+| 135 | `__cxa_vec_cctor` | object, source, count, size, constructor, destructor |
+| 143 | `__aeabi_vec_ctor_nocookie_nocookie` | object, count, size, constructor, destructor |
+| 144 | `__aeabi_vec_ctor_nocookie_nodtor` | object, count, size, constructor |
+| 146 | `__aeabi_vec_new3` | count, size, constructor, destructor, cookie |
+| 155 | `__cxa_begin_catch` | exception |
+| 198 | `__cxa_atexit` | function, object |
+
+The vector constructors are the ones that matter: the game's own
+string pool registers its destructor through one of them.
+
 ### The C++ standard library
 
 The game was built against Symbian's STLport, which it reaches through
