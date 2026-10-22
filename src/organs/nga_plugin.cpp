@@ -123,6 +123,10 @@ void *fs_stub(void *self, void *a, void *b, void *c) {
 /* The sub-interface the game reaches through slot 1. */
 void *g_sub_interface[1] = {nullptr};
 
+/* The object's second word points at a table whose first entry the game
+ * calls once the plugin is up. */
+void *g_start_table[1] = {nullptr};
+
 FileSystemVtable kFileSystemVtable = {
     plugin_init,        /* 0: the plugin's initialiser */
     (void *(*)(void *, void *, void *, void *))g_sub_interface, /* 1 */
@@ -165,16 +169,34 @@ int plugin_factory(uint32_t interface_id, void **out) {
     return -1;
 }
 
+/* The file system's own "open" step.
+ *
+ * The SDK's version of this is protected: it does not decompile.  The
+ * game's wrapper checks the result against 0x20, so the port opens its
+ * asset directory and reports the same value. */
+int open_file_system(int flags, int unused) {
+    (void)flags;
+    (void)unused;
+    return 0x20;
+}
+
 } // namespace
 
 extern "C" {
+
+/* The protected step the SDK's wrapper calls. */
+int FUN_000bd658() {
+    return open_file_system(3, 0);
+}
 
 /* The game's plugin loader.  The corpus' version of these two did not
  * decompile, so the port provides its own. */
 void *FUN_000bc7d6(int flags) {
     (void)flags;
     g_sub_interface[0] = (void *)fs_start;
+    g_start_table[0] = (void *)fs_start;
     g_plugin_object[0] = &kFileSystemVtable;
+    g_plugin_object[1] = g_start_table;
     g_handle[0] = g_plugin_object;
     return g_handle;
 }

@@ -166,8 +166,9 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp
 	      */10000*_ord*.c) continue;; \
 	      # The N-Gage platform functions are provided by the organ. \
 	      *runtime_ord*|*ngiutil_ord*|*ArenaEnv_ord*|*BBVdl_ord*) continue;; \
-	      # The plugin loader did not decompile; the organ provides it. \
-	      */000bc7d6_*|*/000bc97e_*) continue;; \
+	      # The plugin loader and the protected SDK file system step \
+	      # did not decompile; the organ provides them. \
+	      */000bc7d6_*|*/000bc97e_*|*/000bd34e_*|*/000bd658_*) continue;; \
 	    esac; \
 	    $(CC) $(CCFLAGS) -I$(LEGACY) -c $$f -o $(PORT_OBJ)/`basename $$f .c`.o \
 	        2>>$(PORT_OBJ)/errors.txt || true; \

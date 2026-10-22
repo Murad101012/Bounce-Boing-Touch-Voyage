@@ -68,6 +68,32 @@ virtual layout, so the game's call sites keep working while the
 implementation is direct.  The semantics of each method come from its
 call sites, the same way the maths helpers were recovered.
 
+The interface is COM shaped and the layout is now known exactly:
+
+```
+    handle  ->  object  ->  descriptor  ->  descriptor[0]   the initialiser
+    object  ->  descriptor  ->  descriptor[1]  ->  [0]      a sub-interface
+    object  ->  descriptor  ->  descriptor[5]               the path
+    object  ->  descriptor  ->  descriptor[8]               read a file
+```
+
+The game's own wrapper forwards its slots 5 to 13 into the descriptor,
+so the descriptor *is* the method table.  `src/organs/nga_plugin.cpp`
+implements it.
+
+Two of the SDK's functions in the game are protected and do not
+decompile at all (`FUN_000bd34e`, the file system's "open" step, and
+`FUN_000bd658` around it); the port replaces them.
+
+### The ARM C++ ABI helpers
+
+The game uses the ARM EABI helpers - `__aeabi_*` and the exception
+routines - through the `dfpaeabi` and `drtaeabi` imports: 259 of them.
+They are the standard, published ARM EABI list, and on a modern
+toolchain they come from libstdc++ and libgcc, so mapping the ordinals
+to the C++ names is a mechanical job.  Until that is done the game's
+error paths (which throw) call a null pointer.
+
 ### The renderer back end - `NRenderer16_2000afc0.dll`
 
 The game logs `"Using custom renderer: NRenderer16_2000afc0.dll"` and
