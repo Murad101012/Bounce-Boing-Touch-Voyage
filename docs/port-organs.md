@@ -36,6 +36,38 @@ whole corpus touch the Symbian window API, so this is small:
 
 Replaced by the SDL2 host in `src/host/`.
 
+### The plugin subsystem
+
+The game reaches two of its organs through **plugins**: it `dlopen`s a
+library, `dlsym`s a factory, and asks it for an object by *interface
+id*:
+
+```
+    FUN_0009a958()
+        handle = FUN_000bc7d6(1)                  // dlopen
+        (handle->init)()
+        factory = FUN_000bc97e(0)                 // dlsym
+        factory(0x1000301, &out)                   // create the file system
+        out = FUN_000bc5ec(out)                    // wrap it
+        FUN_000bc642(out)                         // initialise it
+```
+
+The two plugins are `NRenderer16_2000afc0.dll` (the renderer) and
+`ngifilemanagerfactory_2000afc0.dll` (the file manager, which is where
+the interface id `0x1000301` comes from).  Both ship in the game
+package.
+
+**The interface tables are obfuscated.**  The wrapper's virtual methods
+are not code but data - a dispatch table that the SDK decodes at run
+time - so a drop-in plugin would have to present exactly the same
+encoded table.  That is not worth doing.
+
+**The port replaces the whole plugin subsystem instead**: the loader, the
+wrapper and the plugin become one hand written class with the same
+virtual layout, so the game's call sites keep working while the
+implementation is direct.  The semantics of each method come from its
+call sites, the same way the maths helpers were recovered.
+
 ### The renderer back end - `NRenderer16_2000afc0.dll`
 
 The game logs `"Using custom renderer: NRenderer16_2000afc0.dll"` and
