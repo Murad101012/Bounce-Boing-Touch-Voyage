@@ -37,7 +37,7 @@ DEC_DIRS   := $(addprefix $(DECOMPILED)/,$(E32_BASES:=))
 export JAVA_HOME
 export GHIDRA_INSTALL_DIR := $(GHIDRA)
 
-.PHONY: all extract sis elf rtti decompile legacy legacy-link port reference ghidra clean distclean check
+.PHONY: all extract sis elf rtti decompile legacy legacy-link port-link port reference ghidra clean distclean check
 
 all: decompile
 
@@ -141,6 +141,46 @@ legacy-link: $(LEGACY_OBJ)/Bounce3D.stamp
 	@grep -oE "undefined reference to .[^']+" $(LEGACY_OBJ)/link.txt \
 	    | cut -c 26- | sort -u > $(BUILD)/port-surface.txt || true
 	@echo "port surface: `wc -l < $(BUILD)/port-surface.txt` symbols"
+
+# ------------------------------------------------------- port link harness --
+# Link the game's corpus together with the hand written organs.  The
+# linker's unresolved symbols are the organs that are still missing, so
+# the link is the work list.
+#
+# The corpus defines the platform imports as empty stubs; the real ones
+# live in src/organs, so those stub files are left out of the link.
+PORT_LEGACY := $(BUILD)/legacy
+PORT_OBJ    := $(BUILD)/port-obj
+NGA_STUBS   := runtime_ord ngiutil_ord ArenaEnv_ord BBVdl_ord
+
+port-link: $(PORT_OBJ)/Bounce3D.stamp
+
+$(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp
+	@mkdir -p $(PORT_OBJ)
+	@rm -f $(PORT_OBJ)/*.o $(PORT_OBJ)/link.txt
+	@for f in $(LEGACY)/Bounce3D/*.c; do \
+	    case "$$f" in \
+	      # The synthetic import stubs duplicate the corpus' own \
+	      # thunks; keep the corpus' ones. \
+	      */10000*_ord*.c) continue;; \
+	      # The N-Gage platform functions are provided by the organ. \
+	      *runtime_ord*|*ngiutil_ord*|*ArenaEnv_ord*|*BBVdl_ord*) continue;; \
+	    esac; \
+	    $(CC) $(CCFLAGS) -I$(LEGACY) -c $$f -o $(PORT_OBJ)/`basename $$f .c`.o \
+	        2>>$(PORT_OBJ)/errors.txt || true; \
+	 done
+	@$(CXX) -m32 $(PORT_CFLAGS) -c $(PORT_DIR)/organs/ngage_platform.cpp \
+	    -o $(PORT_OBJ)/ngage_platform.o
+	@# The corpus defines a few symbols twice (the same function emitted
+	@# under two names by the decompiler); let the linker pick one.
+	@$(CC) -m32 -Wl,--unresolved-symbols=ignore-all \
+	    -Wl,--allow-multiple-definition -Wl,-e,entry \
+	    $(PORT_OBJ)/*.o -o $(BUILD)/port.elf 2>$(PORT_OBJ)/link.txt || true
+	@grep -oE "undefined reference to .[^']+" $(PORT_OBJ)/link.txt \
+	    | cut -c 26- | sort -u > $(BUILD)/organs-missing.txt || true
+	@echo "organs still missing: `wc -l < $(BUILD)/organs-missing.txt`"
+	@head -20 $(BUILD)/organs-missing.txt
+	@touch $@
 
 # ----------------------------------------------------------------- port --
 # The Linux port itself.  SDL2 provides the window, the keyboard and the
