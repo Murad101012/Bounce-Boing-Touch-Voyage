@@ -40,8 +40,9 @@ it". The compiler and linker become the work-list generator.
 | Decompilation | **done** — 3,422 functions across 6 binaries |
 | Import naming | 163/365 exact; 202 ARM-runtime slots unresolved (harmless — see below) |
 | **Compilable scaffold** | **1,982 / 2,057 files compile** (`make legacy`), 77 errors left, all singletons |
-| Asset formats (`.hgr` / `.ntx` / `.rsc`) | not started |
-| Engine interface map | not started |
+| Asset formats (`.hgr` / `.ntx` / `.rsc`) | `.hgr` header + texture names done, scene body pending |
+| Engine interface map | **done** — 99 classes, 171 vtables, the frame loop and the platform API |
+| Port skeleton | **done** — `make port` builds an SDL2 window with the 176×208 RGB565 framebuffer |
 | Organ replacement | not started |
 
 ### The scaffold, concretely
@@ -102,21 +103,73 @@ The corrected architecture of what the game actually is:
 
 ```
 Bounce3D.exe                 the game: logic, scenes, actions, camera   <- PORT
-  |-- renderer abstraction    the game's own interface to a renderer    <- KEEP
+  |-- N3D_Context            the game's own 3D renderer context      <- PORT
   |     `-- NRenderer16_2000afc0.dll   (in the package, 594 fns)      <- REPLACE
-  |           `-- libGLES_CM  =  OpenGL ES 1.0                         <- REPLACE
-  |-- ArenaEnv.dll            the ONLINE client (accounts/chat/rank)   <- STRIP
-  |-- runtime.dll             N-Gage runtime, frame loop               <- PARTIAL
-  |-- ngiutil.dll             N-Gage utilities: audio, file I/O        <- REPLACE
+  |           `-- scppnwdl.dll =  the S60v3 pixel layer               <- REPLACE
+  |-- runtime.dll             N-Gage runtime: 4 float maths helpers  <- REPLACE
+  |                              plus a tick timer and float->int
+  |-- ngiutil.dll             N-Gage utilities: 3 more float helpers  <- REPLACE
+  |-- ArenaEnv.dll            2 more float helpers (same maths)       <- REPLACE
   `-- assets: .hgr .ntx .wav  scenes, textures, sounds                <- PARSE
 ```
 
-The Arena SDK documentation settled a long-standing ambiguity: **N-Gage
-"Arena" is the online multiplayer platform** (Nokia's purchase of Sega's
-SNAP technology), not a 3D engine. `ArenaEnv.dll` is therefore the online
-client - the subsystem the port strips. The game corroborates it with its
-own `ArenaObserver` class (8 virtual slots) taking the Arena observer
-interface.
+**Correction (2026-10-22).** The Arena SDK documentation settled a
+long-standing ambiguity: **N-Gage "Arena" is the online multiplayer
+platform** (Nokia's purchase of Sega's SNAP technology), not a 3D engine.
+The game corroborates it with its own `ArenaObserver` class taking the
+Arena observer interface.
+
+But the *DLL* the game imports as `ArenaEnv` is **not** the online client.
+The game links exactly nine functions from the three N-Gage platform DLLs,
+and every one of them is a float operation or a timer:
+
+| symbol | what it is |
+| --- | --- |
+| `runtime#9` | double formatting helper |
+| `runtime#10` | tick timer, milliseconds |
+| `runtime#11` | float → int16 |
+| `runtime#12` | float add |
+| `ngiutil#13` | float subtract |
+| `ngiutil#14` | float multiply |
+| `ngiutil#17` | float divide |
+| `ArenaEnv#1` | platform bootstrap |
+| `ArenaEnv#2` | float multiply |
+
+The online client lives in the `NAF*` / `ngi*` libraries of the N-Gage 2.0
+client package, which **the game never links**.  Stripping the online
+features therefore costs the game nothing: the Arena code in the game is
+the `ArenaObserver` class and the reachability/achievement bookkeeping, and
+it is plain game logic, not a DLL dependency.  See
+[docs/formats/n-gage2-platform.md](docs/formats/n-gage2-platform.md).
+
+### The runtime structure, decoded
+
+The frame loop is fully recovered, which is what the port has to reproduce:
+
+```
+GameMain()                       0x5a240   logs "GameMain() entered"
+  SysNGI::create                 0x5a3a4   the OS abstraction
+  SysNGI::init                   0x5a850
+  N3D_Context::create            0x7b7cc   the renderer
+  Application::create            0x1b808   -> BounceApp
+  loop {
+      Application::running       0x5c030   a flag byte at app+0x266
+      SysNGI::update             0x5b120   input, key state array (82 slots)
+      wait until 33332 us elapsed   (libm#148 is a 64 bit microsecond clock)
+      BounceApp::vfunc_2         0x1ac98   (app, dt_seconds, n3d, 3)
+          accumulate dt          -> app+0x3cc
+          dt - last              -> app+0x3c8
+          clamp dt to 0.2f       -> app+0x3c4
+          AudioManager::update
+          GameScene::update      0x3373c   iterates the scene's item list
+          GameScene::draw        0x33950   N3D::beginFrame, then each item's draw
+  }
+```
+
+The original therefore runs at **30 Hz** (33332 µs) and drives the game with
+a *variable* delta, clamped to 0.2 s.  The port keeps the simulation on a
+fixed 30 Hz tick and the renderer at display rate, so the game does not
+speed up on a fast monitor.
 
 That is good news for scope: the expensive part of the port is the
 *renderer* and the *game logic*, and the renderer's specification is now
