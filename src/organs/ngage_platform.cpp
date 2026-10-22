@@ -19,6 +19,7 @@
 
 #include <ctime>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -102,6 +103,27 @@ void *ArenaEnv_ord1() {
 /* ArenaEnv#2: float multiply, the component wise scale of a vector. */
 void *ArenaEnv_ord2(float a, float b) {
     return bits(a * b);
+}
+
+/* ------------------------------------------------------------------ *
+ * The N-Gage SDK's allocator.
+ *
+ * The SDK routes its allocations through the Open C library, but the
+ * game reaches them through libpthread ordinals: ordinal 21 allocates
+ * and ordinal 1 frees.  The scaffold's stubs return zero, so nothing
+ * that allocates can work until these are real.
+ * ------------------------------------------------------------------ */
+
+void *libpthread_ord21(int size) {
+    if (size <= 0) {
+        return nullptr;
+    }
+    /* The SDK's allocator returns zeroed memory. */
+    return std::calloc(1, (size_t)size);
+}
+
+void libpthread_ord1(void *pointer) {
+    std::free(pointer);
 }
 
 /* BBVdl is the game's own helper library, and it carries the double

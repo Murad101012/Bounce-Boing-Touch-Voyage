@@ -37,7 +37,7 @@ DEC_DIRS   := $(addprefix $(DECOMPILED)/,$(E32_BASES:=))
 export JAVA_HOME
 export GHIDRA_INSTALL_DIR := $(GHIDRA)
 
-.PHONY: all extract sis elf rtti decompile legacy legacy-link port-link port reference ghidra clean distclean check
+.PHONY: all extract sis elf rtti decompile legacy legacy-link port-link harness port reference ghidra clean distclean check
 
 all: decompile
 
@@ -158,22 +158,33 @@ port-link: $(PORT_OBJ)/Bounce3D.stamp
 $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp
 	@mkdir -p $(PORT_OBJ)
 	@rm -f $(PORT_OBJ)/*.o $(PORT_OBJ)/link.txt
+	@python3 $(TOOLS)/mkstubs.py $(LEGACY)/Bounce3D $(PORT_OBJ)/stubs
 	@for f in $(LEGACY)/Bounce3D/*.c; do \
 	    case "$$f" in \
 	      # The synthetic import stubs duplicate the corpus' own \
-	      # thunks; keep the corpus' ones. \
+	      # thunks; the corpus' ones are rebuilt by mkstubs.py. \
 	      */10000*_ord*.c) continue;; \
 	      # The N-Gage platform functions are provided by the organ. \
 	      *runtime_ord*|*ngiutil_ord*|*ArenaEnv_ord*|*BBVdl_ord*) continue;; \
+	      # The plugin loader did not decompile; the organ provides it. \
+	      */000bc7d6_*|*/000bc97e_*) continue;; \
 	    esac; \
 	    $(CC) $(CCFLAGS) -I$(LEGACY) -c $$f -o $(PORT_OBJ)/`basename $$f .c`.o \
 	        2>>$(PORT_OBJ)/errors.txt || true; \
 	 done
+	@for f in $(PORT_OBJ)/stubs/*.c; do \
+	    $(CC) $(CCFLAGS) -I$(LEGACY) -c $$f \
+	        -o $(PORT_OBJ)/`basename $$f .c`.o 2>>$(PORT_OBJ)/errors.txt || true; \
+	 done
 	@$(CXX) -m32 $(PORT_CFLAGS) -c $(PORT_DIR)/organs/ngage_platform.cpp \
 	    -o $(PORT_OBJ)/ngage_platform.o
+	@$(CXX) -m32 $(PORT_CFLAGS) -c $(PORT_DIR)/organs/nga_plugin.cpp \
+	    -o $(PORT_OBJ)/nga_plugin.o
+	@$(CXX) -m32 $(PORT_CFLAGS) -c $(PORT_DIR)/organs/nga_assets.cpp \
+	    -o $(PORT_OBJ)/nga_assets.o
 	@# The corpus defines a few symbols twice (the same function emitted
 	@# under two names by the decompiler); let the linker pick one.
-	@$(CC) -m32 -Wl,--unresolved-symbols=ignore-all \
+	@$(CC) -m32 -no-pie -Wl,--unresolved-symbols=ignore-all \
 	    -Wl,--allow-multiple-definition -Wl,-e,entry \
 	    $(PORT_OBJ)/*.o -o $(BUILD)/port.elf 2>$(PORT_OBJ)/link.txt || true
 	@grep -oE "undefined reference to .[^']+" $(PORT_OBJ)/link.txt \
@@ -181,6 +192,16 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp
 	@echo "organs still missing: `wc -l < $(BUILD)/organs-missing.txt`"
 	@head -20 $(BUILD)/organs-missing.txt
 	@touch $@
+
+# A harness for the port's plugin layer: it calls the game's own plugin
+# bootstrap and asks the file system for one of the game's assets.
+harness: $(BUILD)/harness
+
+$(BUILD)/harness: $(PORT_OBJ)/Bounce3D.stamp $(TOOLS)/harness_plugin.c
+	@$(CC) $(CCFLAGS) -I$(LEGACY) -c $(TOOLS)/harness_plugin.c \
+	    -o $(PORT_OBJ)/harness_plugin.o
+	@$(CC) -m32 -no-pie -Wl,--unresolved-symbols=ignore-all \
+	    -Wl,--allow-multiple-definition $(PORT_OBJ)/*.o -o $@ 2>/dev/null || true
 
 # ----------------------------------------------------------------- port --
 # The Linux port itself.  SDL2 provides the window, the keyboard and the
