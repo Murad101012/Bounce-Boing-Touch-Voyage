@@ -63,6 +63,14 @@ $(SISGAME)/Bounce3D.exe: $(PARTS)/part3_Game.sis $(TOOLS)/sisparse.py
 # RTTI-derived names attached.
 elf: $(ELFS)
 
+# The code section's range, so the generators know which DAT_ names
+# point into it.
+$(BUILD)/code-range.txt: $(SISGAME)/Bounce3D.exe $(TOOLS)/e32parse.py
+	@mkdir -p $(BUILD)
+	@python3 -c "import sys; sys.path.insert(0, '$(TOOLS)'); \
+	    import e32parse as E; h = E.parse('$(SISGAME)/Bounce3D.exe'); \
+	    print('%08x:%x' % (h['code_base'], h['code_size']))" > $@
+
 $(ELFDIR)/%.elf: $(SISGAME)/%.exe $(TOOLS)/e32toelf.py $(TOOLS)/e32parse.py
 	@mkdir -p $(ELFDIR)
 	python3 $(TOOLS)/e32toelf.py $< $@
@@ -112,10 +120,23 @@ CCFLAGS    := -std=gnu17 -m32 -funsigned-char -fno-strict-aliasing -O0 -w \
 legacy: $(LEGACY_OBJ)/Bounce3D.stamp
 
 $(LEGACY)/legacy.h: $(ELFDIR)/Bounce3D.elf $(ELFDIR)/Bounce3D.symbols.h \
-                                  $(ELFDIR)/Bounce3D.datatypes.h $(TOOLS)/mklegacy.py
+                                  $(ELFDIR)/Bounce3D.datatypes.h $(TOOLS)/mklegacy.py \
+                                  $(TOOLS)/mkglobals.py $(TOOLS)/mkaddrmap.py \
+                                  $(BUILD)/code-range.txt
 	@mkdir -p $(LEGACY)
+	@# The vtables and the game's own globals have to exist before the
+	@# corpus can be compiled against them.
+	@python3 $(TOOLS)/mkforwarders.py $(SISGAME)/Bounce3D.exe \
+	    $(BUILD)/forwarders $(DECOMPILED)/Bounce3D
+	@python3 $(TOOLS)/mkaddrmap.py $(SISGAME)/Bounce3D.exe \
+	    $(DECOMPILED)/Bounce3D $(BUILD)/addrmap.tsv $(BUILD)/forwarders
+	@python3 $(TOOLS)/mkglobals.py $(SISGAME)/Bounce3D.exe $(LEGACY) \
+	    $(BUILD)/globals.c $(LEGACY)/port_globals.h $(BUILD)/addrmap.tsv \
+	    $(ELFDIR)/Bounce3D.datatypes.h $(BUILD)/dat-types.txt \
+	    $(DECOMPILED)/Bounce3D
 	python3 $(TOOLS)/mklegacy.py $(DECOMPILED)/Bounce3D $(ELFDIR)/Bounce3D.symbols.h \
-	    $(LEGACY) $(ELFDIR)/Bounce3D.datatypes.h
+	    $(LEGACY) $(ELFDIR)/Bounce3D.datatypes.h $(BUILD)/code-range.txt \
+	    $(LEGACY)/port_globals.h $(BUILD)/dat-types.txt $(BUILD)/forwarders
 
 $(LEGACY_OBJ)/Bounce3D.stamp: $(LEGACY)/legacy.h
 	@mkdir -p $(LEGACY_OBJ)
@@ -155,10 +176,30 @@ NGA_STUBS   := runtime_ord ngiutil_ord ArenaEnv_ord BBVdl_ord
 
 port-link: $(PORT_OBJ)/Bounce3D.stamp
 
-$(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp
+$(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp $(BUILD)/globals.c \
+                                 $(TOOLS)/mkglobals.py $(TOOLS)/mkforwarders.py \
+                                 $(TOOLS)/mkaddrmap.py $(TOOLS)/mkstubs.py \
+                                 $(TOOLS)/mkabi.py
 	@mkdir -p $(PORT_OBJ)
-	@rm -f $(PORT_OBJ)/*.o $(PORT_OBJ)/link.txt
+	@# Rebuild the ELF with the data words the decompiler named after
+	@# their address, so the corpus' global references resolve.
+	@python3 $(TOOLS)/mkdat.py $(DECOMPILED)/Bounce3D $(BUILD)/dat-symbols.tsv
+	@python3 $(TOOLS)/e32toelf.py $(SISGAME)/Bounce3D.exe \
+	    $(ELFDIR)/Bounce3D.port.elf $(BUILD)/ordinals.json \
+	    $(BUILD)/dat-symbols.tsv >/dev/null
+	@find $(PORT_OBJ) -maxdepth 1 -name '*.o' -delete
+	@rm -f $(PORT_OBJ)/link.txt $(PORT_OBJ)/errors.txt
+	@cp $(ELFDIR)/Bounce3D.port.elf $(ELFDIR)/Bounce3D.elf
 	@python3 $(TOOLS)/mkstubs.py $(LEGACY)/Bounce3D $(PORT_OBJ)/stubs
+	@python3 $(TOOLS)/mkforwarders.py $(SISGAME)/Bounce3D.exe \
+	    $(PORT_OBJ)/forwarders $(LEGACY)/Bounce3D
+	@python3 $(TOOLS)/mkabi.py $(BUILD)/reference/epoc9.def $(PORT_OBJ)/abi_glue.c
+	@# The vtables and the game's own globals.
+	@cp $(BUILD)/globals.c $(PORT_OBJ)/globals.c
+	@$(CC) $(CCFLAGS) -I$(LEGACY) -c $(PORT_OBJ)/globals.c \
+	    -o $(PORT_OBJ)/globals.o 2>>$(PORT_OBJ)/errors.txt || true
+	@$(CC) $(CCFLAGS) -c $(PORT_OBJ)/abi_glue.c -o $(PORT_OBJ)/abi_glue.o \
+	    2>>$(PORT_OBJ)/errors.txt || true
 	@for f in $(LEGACY)/Bounce3D/*.c; do \
 	    case "$$f" in \
 	      # The synthetic import stubs duplicate the corpus' own \
@@ -166,12 +207,24 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp
 	      */10000*_ord*.c) continue;; \
 	      # The N-Gage platform functions are provided by the organ. \
 	      *runtime_ord*|*ngiutil_ord*|*ArenaEnv_ord*|*BBVdl_ord*) continue;; \
+	      # The SDK's allocator, which the organ provides for real. \
+	      *libpthread_ord*) continue;; \
+	      # The ARM C++ ABI helpers are provided by the generated glue. \
+	      */000cc*_dfpaeabi_ord*|*/000cc*_drtaeabi_ord*) continue;; \
 	      # The plugin loader and the protected SDK file system step \
 	      # did not decompile; the organ provides them. \
 	      */000bc7d6_*|*/000bc97e_*|*/000bd34e_*|*/000bd658_*) continue;; \
 	    esac; \
 	    $(CC) $(CCFLAGS) -I$(LEGACY) -c $$f -o $(PORT_OBJ)/`basename $$f .c`.o \
 	        2>>$(PORT_OBJ)/errors.txt || true; \
+	 done
+	@for f in $(LEGACY)/*.c; do \
+	    $(CC) $(CCFLAGS) -I$(LEGACY) -c $$f \
+	        -o $(PORT_OBJ)/`basename $$f .c`.o 2>>$(PORT_OBJ)/errors.txt || true; \
+	 done
+	@for f in $(PORT_OBJ)/forwarders/*.c; do \
+	    $(CC) $(CCFLAGS) -I$(LEGACY) -c $$f \
+	        -o $(PORT_OBJ)/fw_`basename $$f .c`.o 2>>$(PORT_OBJ)/errors.txt || true; \
 	 done
 	@for f in $(PORT_OBJ)/stubs/*.c; do \
 	    $(CC) $(CCFLAGS) -I$(LEGACY) -c $$f \
@@ -187,7 +240,8 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp
 	@# under two names by the decompiler); let the linker pick one.
 	@$(CC) -m32 -no-pie -Wl,--unresolved-symbols=ignore-all \
 	    -Wl,--allow-multiple-definition -Wl,-e,entry \
-	    $(PORT_OBJ)/*.o -o $(BUILD)/port.elf 2>$(PORT_OBJ)/link.txt || true
+	    $(PORT_OBJ)/*.o -o $(BUILD)/port.elf -lstdc++ -lm \
+	    2>$(PORT_OBJ)/link.txt || true
 	@grep -oE "undefined reference to .[^']+" $(PORT_OBJ)/link.txt \
 	    | cut -c 26- | sort -u > $(BUILD)/organs-missing.txt || true
 	@echo "organs still missing: `wc -l < $(BUILD)/organs-missing.txt`"
@@ -202,7 +256,8 @@ $(BUILD)/harness: $(PORT_OBJ)/Bounce3D.stamp $(TOOLS)/harness_plugin.c
 	@$(CC) $(CCFLAGS) -I$(LEGACY) -c $(TOOLS)/harness_plugin.c \
 	    -o $(PORT_OBJ)/harness_plugin.o
 	@$(CC) -m32 -no-pie -Wl,--unresolved-symbols=ignore-all \
-	    -Wl,--allow-multiple-definition $(PORT_OBJ)/*.o -o $@ 2>/dev/null || true
+	    -Wl,--allow-multiple-definition $(PORT_OBJ)/*.o -o $@ \
+	    -lstdc++ -lm 2>/dev/null || true
 
 # ----------------------------------------------------------------- port --
 # The Linux port itself.  SDL2 provides the window, the keyboard and the

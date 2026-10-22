@@ -55,6 +55,11 @@ uint32_t tick_ms() {
 
 } // namespace
 
+/* The corpus is C, so the organs it calls have to have C linkage.
+   Without this the linker resolves the C++ mangled name and the
+   corpus' call goes to an unresolved stub. */
+extern "C" {
+
 /* runtime#9: a double precision clamp helper.  Every call site throws
  * the result away, so the exact operation is not observable; it is used
  * next to the max and multiply helpers while formatting a number. */
@@ -135,3 +140,5 @@ void *BBVdl_ord1(double a, double b) {
 void *BBVdl_ord3(double a, double b) {
     return bits(a * b);
 }
+
+} // extern "C"

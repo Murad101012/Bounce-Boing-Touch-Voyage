@@ -50,7 +50,7 @@ def clean_dll_name(raw):
     return name + ".dll"
 
 
-def build_symbols(h, ordinal_map, thunk_base):
+def build_symbols(h, ordinal_map, thunk_base, extra_symbols=None):
     """Return (symbols, import_stubs).
 
     Each E32 import IAT entry is 8 bytes: [ordinal:u32][resolved addr:u32].
@@ -93,6 +93,15 @@ def build_symbols(h, ordinal_map, thunk_base):
             nxt = exports[i + 1] & ~1 if i + 1 < len(exports) else None
             if nxt is not None and nxt not in thumb_set:
                 add("$a", nxt, 0, STB_LOCAL, STT_NOTYPE, 1)
+
+    # Extra symbols: the data words the decompiler named after their
+    # address.  They are already in the image, so they only need a name
+    # and the section they live in.
+    for name, value in (extra_symbols or []):
+        if h["code_base"] <= value < h["code_base"] + h["code_size"]:
+            add(name, value, 4, STB_GLOBAL, STT_NOTYPE, 1)
+        elif h["data_base"] <= value < h["data_base"] + h["data_size"]:
+            add(name, value, 4, STB_GLOBAL, STT_NOTYPE, 2)
 
     # Imports: one synthetic stub per IAT slot.
     imports, _ = E.parse_imports(h)
@@ -304,14 +313,27 @@ def main():
     src = sys.argv[1]
     dst = sys.argv[2]
     ordmap_path = sys.argv[3] if len(sys.argv) > 3 else None
+    symmap_path = sys.argv[4] if len(sys.argv) > 4 else None
     ordinal_map = {}
     if ordmap_path and os.path.exists(ordmap_path):
         with open(ordmap_path) as fh:
             ordinal_map = json.load(fh)
+    extra_symbols = []
+    if symmap_path and os.path.exists(symmap_path):
+        with open(symmap_path) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                name, _, value = line.rpartition("\t")
+                if not name or not value:
+                    continue
+                extra_symbols.append((name, int(value, 16)))
 
     h = E.parse(src)
     thunk_base = 0x10000000
-    syms, stubs, orig_iat, skipped = build_symbols(h, ordinal_map, thunk_base)
+    syms, stubs, orig_iat, skipped = build_symbols(h, ordinal_map, thunk_base,
+                                                 extra_symbols)
     info = make_elf(h, syms, stubs, orig_iat, dst, thunk_base)
     print(f"{src} -> {dst}")
     print(f"  text  0x{info['text'][0]:08X} + {info['text'][1]} bytes")

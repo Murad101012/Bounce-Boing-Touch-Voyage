@@ -21,6 +21,65 @@ The calling convention is soft float: the game has no floating point
 instructions, so a float arrives as its IEEE-754 bit pattern in a
 general purpose register and the result travels back the same way.
 
+### The plugin subsystem - the file system (`src/organs/nga_plugin.cpp`)
+
+The game reaches its file system through a plugin: the game's own
+loader (`FUN_0009a958`) asks the SDK's loader for the file manager
+(factory interface id `0x1000301`), wraps the object the factory
+returns, and then talks to that wrapper.
+
+The SDK's loader and the plugin libraries are protected, so the port
+replaces both.  The interface turned out to be:
+
+* the **plugin's** descriptor is a table of function pointers, and the
+  game's wrapper forwards its own slots into it - wrapper slot *n*
+  reaches descriptor slot *n* for *n* = 5 to 19 and 21 to 23;
+* wrapper slot 20 is "open the file": it asks the descriptor for the
+  file's size, then for the file, and builds the game's own stream
+  object around it;
+* the file object the descriptor returns has its own table.  The game
+  uses three of its slots: `0x04` releases the file, `0x38` reads from
+  it and `0x4c` asks for its size.
+
+So the organ serves:
+
+| descriptor slot | what the port does |
+| --- | --- |
+| 17 (`0x44`) | the file's size |
+| 20 (`0x50`) | open the file, return a file object |
+| 5 (`0x14`) | the asset directory |
+
+The wrapper's forwarding stubs are four to ten bytes long and the
+decompiler folded them into the function before them, so the corpus
+has no file for them.  `tools/mkforwarders.py` writes them from the
+original image's own code.
+
+### The vtables and the game's globals (`tools/mkglobals.py`)
+
+The corpus refers to the original image's globals by name: `DAT_xxx`
+for the words the decompiler could not name and `PTR_xxx` for the
+vtables.  The port compiles the corpus from source, so those names
+need real definitions:
+
+* a **vtable** is an array of the port's own functions - the original
+  table held the original image's addresses;
+* a **`DAT_` in the data section** is one of the game's own variables
+  and keeps its initial value;
+* a **`DAT_` in the code section** is a blob the code section holds -
+  a string, most of the time - so the port copies the code section
+  whole and points the name at the right offset.
+
+The code section also holds tables of function pointers that the
+decompiler named as `DAT_` rather than as vtables.  The port copies
+the code section into a writable array and patches those tables with
+the port's own addresses at startup (`port_patch_text_data`).
+
+### The C++ standard library
+
+The game was built against Symbian's STLport, which it reaches through
+seven `libstdcpp` ordinals.  The host's libstdc++ offers the same API,
+so the organ is a thin shim rather than a re-implementation.
+
 ## To do
 
 ### The OS layer - `SysNGI`

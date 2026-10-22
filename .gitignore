@@ -9,3 +9,6 @@ src/legacy/
 *.stamp
 __pycache__/
 roms/
+
+# Scratch space: downloads, intermediate files, experiment output.
+tmp/

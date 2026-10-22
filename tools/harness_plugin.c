@@ -7,11 +7,22 @@
  */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define setbuf(v) setvbuf((v), 0, _IONBF, 0)
 
 extern int FUN_0009a958(int *out);
 extern int DAT_00400140;
 
+extern void port_patch_text_data(void);
+
 int main(int argc, char **argv) {
+    setbuf(stdout);
+    setbuf(stderr);
+    /* The code section's tables of function pointers are the port's
+     * own; patch them before the game uses them. */
+    port_patch_text_data();
     const char *name = argc > 1 ? argv[1] : "\\private\\2000AFC0\\data\\bounce.hgr";
 
     const int result = FUN_0009a958(&DAT_00400140);
@@ -22,19 +33,49 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* The wrapper forwards its slots one to one; slot 8 reads a file. */
-    int (*read_file)(void *, const char *, void **, int *) =
-        *(int (**)(void *, const char *, void **, int *))(
-            (char *)DAT_00400140 + 0x20);
-
-    void *bytes = 0;
-    int length = 0;
-    const int rc = read_file(DAT_00400140, name, &bytes, &length);
-    printf("read \"%s\" -> rc = %d, %d bytes", name, rc, length);
-    if (rc == 0 && bytes && length > 4) {
-        const unsigned char *p = (const unsigned char *)bytes;
-        printf(", magic = %c%c%c%c", p[0], p[1], p[2], p[3]);
+    /* The wrapper's slots 17 and 20 are the ones the game uses to
+     * reach a file. */
+    void **vtable = *(void ***)DAT_00400140;
+    int (*slot17)(void *, const char *, void **) = (int (*)(void *, const char *, void **))vtable[17];
+    int (*slot20)(void *, const char *, void **) = (int (*)(void *, const char *, void **))vtable[20];
+    printf("vtable = %p, slot17 = %p, slot20 = %p\n", (void *)vtable,
+        (void *)slot17, (void *)slot20);
+    for (int i = 0; i < 6; i++) {
+        printf("  vtable[%d] = %p\n", i, vtable[i]);
     }
-    printf("\n");
+
+    /* Slot 17 is the file's size, slot 20 opens the file. */
+    int size = 0;
+    const int rc = slot17(DAT_00400140, name, &size);
+    printf("size of \"%s\" -> rc = %d, %d bytes\n", name, rc, size);
+
+    void *file = 0;
+    const int rc20 = slot20(DAT_00400140, name, &file);
+    printf("open -> rc = %d, file = %p\n", rc20, file);
+    /* The game's own file opener: it builds the path, asks the file
+     * system for the size and the file, and reads the bytes. */
+    extern int FUN_00069cc8(void *stream, const char *name);
+    printf("--- the game's own file opener ---\n");
+    /* The game's callers hand the opener a stream object they have
+     * already allocated; it is 0x8c bytes of their own stack. */
+    unsigned char stream[0x100];
+    memset(stream, 0, sizeof(stream));
+    const int rc_game = FUN_00069cc8(stream, "bounce.hgr");
+    printf("the game's file opener -> %d\n", rc_game);
+
+    if (rc20 == 0 && file) {
+        /* The file object holds the bytes: read them through it. */
+        void **vtable = *(void ***)file;
+        int (*read)(void *, void *, int, void *) =
+            (int (*)(void *, void *, int, void *))vtable[14];
+        int (*get_size)(void *, void *, void *, void *) =
+            (int (*)(void *, void *, void *, void *))vtable[19];
+        printf("  the file's size = %d\n", get_size(file, 0, 0, 0));
+        unsigned char *buf = malloc((size_t)size ? (size_t)size : 1);
+        const int got = read(file, buf, size, 0);
+        printf("  read %d bytes, magic = %c%c%c%c\n", got,
+            buf[0], buf[1], buf[2], buf[3]);
+        free(buf);
+    }
     return rc == 0 ? 0 : 1;
 }

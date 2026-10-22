@@ -28,6 +28,14 @@ import sys
 THUNK_RANGE = (0xC0000, 0x100000)
 IMPORT_NAME = re.compile(r"^[A-Za-z0-9_]+_ord\d+$")
 
+# The ordinals the port's organs implement for real.  A stub for one
+# of these would shadow the organ's own version, because the stub and
+# the organ define the same symbol.
+ORGAN_ORDINALS = (
+    "runtime_ord", "ngiutil_ord", "ArenaEnv_ord", "BBVdl_ord",
+    "libpthread_ord",
+)
+
 
 def main():
     if len(sys.argv) < 3:
@@ -48,6 +56,8 @@ def main():
         if not (THUNK_RANGE[0] <= addr < THUNK_RANGE[1]):
             continue
         if not IMPORT_NAME.match(symbol):
+            continue
+        if symbol.startswith(ORGAN_ORDINALS):
             continue
         with open(os.path.join(dst, name), "w") as fh:
             fh.write('#include "legacy.h"\n\n')

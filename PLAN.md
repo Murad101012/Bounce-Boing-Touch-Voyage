@@ -45,7 +45,11 @@ it". The compiler and linker become the work-list generator.
 | Asset formats (`.hgr` / `.ntx` / `.rsc`) | `.hgr` header + texture names done, scene body pending |
 | Engine interface map | **done** — 99 classes, 171 vtables, the frame loop and the platform API |
 | Port skeleton | **done** — `make port` builds an SDL2 window with the 176×208 RGB565 framebuffer |
-| Organ replacement | not started |
+| Vtables and globals | **done** — 132 vtables and 312 globals rebuilt for the port (`tools/mkglobals.py`) |
+| Plugin subsystem | **working** — the game's own loader reaches the port's file system; the file's size and the open both work |
+| Organ replacement | in progress — the file system works; the OS layer (`SysNGI`) is next |
+| Corpus defect, class 1 | **the lost first argument.**  A function that initialises the object in `r0` and returns `r0` unchanged loses its parameter in the decompilation, because the decompiler cannot see that `r0` survives the call.  ~80 call sites of `FUN_00064d78` are affected.  The first one (in the file opener) is fixed; the rest need the same treatment, propagated up the call chain |
+| Next organ | the C++ standard library - the game uses Symbian's STLport through seven `libstdcpp` ordinals; the host's libstdc++ provides the same API |
 
 ### The scaffold, concretely
 

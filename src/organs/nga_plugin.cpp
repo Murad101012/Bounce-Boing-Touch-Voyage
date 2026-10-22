@@ -35,24 +35,36 @@ namespace {
 
 struct FileSystemVtable {
     /* The descriptor *is* the method table.  The game reaches slot 0
-     * through the plugin handle (it is the plugin's initialiser),
-     * slot 1 is a sub-interface the game dereferences once more, and
-     * the wrapper forwards its own slots 5 to 13 here.  Slot 5 gives
-     * the path and slot 8 reads a file. */
-    int (*init)(void *self);
-    void *(*sub_interface)(void *self, void *a, void *b, void *c);
+     * through the created object - it dereferences it once more, so
+     * slot 0 holds a table rather than a function.  Slot 1 is called
+     * directly by the game's own wrapper, and the wrapper forwards its
+     * own slots 5 to 13 here.  Slot 5 gives the path and slot 8 reads
+     * a file. */
+    void *(*init_table)(void *self);
+    void *(*start_table)(void *self);
     void *(*query_interface)(void *self, uint32_t id, void **out);
     uint32_t (*add_ref)(void *self);
     uint32_t (*release)(void *self);
-    const char *(*slot5)(void *self);
+    void *(*slot5)(void *self);
     void *(*slot6)(void *self, void *a, void *b, void *c);
     void *(*slot7)(void *self, void *a, void *b, void *c);
-    int (*read_file)(void *self, const char *name, void **bytes, int *size);
+    void *(*read_file)(void *self, void *name, void *bytes, void *size);
     void *(*slot9)(void *self, void *a, void *b, void *c);
     void *(*slot10)(void *self, void *a, void *b, void *c);
     void *(*slot11)(void *self, void *a, void *b, void *c);
     void *(*slot12)(void *self, void *a, void *b, void *c);
     void *(*slot13)(void *self, void *a, void *b, void *c);
+    void *(*slot14)(void *self, void *a, void *b, void *c);
+    void *(*slot15)(void *self, void *a, void *b, void *c);
+    void *(*slot16)(void *self, void *a, void *b, void *c);
+    void *(*slot17)(void *self, void *a, void *b, void *c);
+    void *(*slot18)(void *self, void *a, void *b, void *c);
+    void *(*slot19)(void *self, void *a, void *b, void *c);
+    void *(*slot20)(void *self, void *a, void *b, void *c);
+    void *(*slot21)(void *self, void *a, void *b, void *c);
+    void *(*slot22)(void *self, void *a, void *b, void *c);
+    void *(*slot23)(void *self, void *a, void *b, void *c);
+    void *(*slot24)(void *self, void *a, void *b, void *c);
 };
 
 struct FileSystem {
@@ -66,6 +78,7 @@ FileSystem g_fileSystem;
  * descriptor before it uses anything else. */
 int plugin_init(void *self) {
     (void)self;
+    std::fprintf(stderr, "[port] plugin_init\n");
     return 0;
 }
 
@@ -73,6 +86,14 @@ int plugin_init(void *self) {
 int fs_start(void *self, void *a) {
     (void)self;
     (void)a;
+    return 0;
+}
+
+/* The bootstrap finishes with this. */
+int fs_finish(void *a, void *b) {
+    (void)a;
+    (void)b;
+    std::fprintf(stderr, "[port] fs_finish\n");
     return 0;
 }
 
@@ -95,9 +116,9 @@ uint32_t fs_release(void *self) {
     return (uint32_t)--fs->refcount;
 }
 
-const char *fs_slot5(void *self) {
+void *fs_slot5(void *self) {
     (void)self;
-    return nga::assets::root();
+    return (void *)nga::assets::root();
 }
 
 int fs_read_file(void *self, const char *name, void **bytes, int *size) {
@@ -115,33 +136,204 @@ int fs_read_file(void *self, const char *name, void **bytes, int *size) {
     return 0;
 }
 
+/* The file system's own "read a whole file" slot, in the shape the
+ * interface uses. */
+void *fs_read_file_slot(void *self, void *name, void *bytes, void *size) {
+    return (void *)(intptr_t)fs_read_file(self, (const char *)name,
+                                           (void **)bytes, (int *)size);
+}
+
+/* A slot the port has not worked out yet.  It reports what it was
+ * called with, so the interface can be mapped from the game's own
+ * calls rather than guessed. */
 void *fs_stub(void *self, void *a, void *b, void *c) {
     (void)self; (void)a; (void)b; (void)c;
     return nullptr;
 }
 
-/* The sub-interface the game reaches through slot 1. */
-void *g_sub_interface[1] = {nullptr};
+/* ------------------------------------------------------------------ *
+ * The file the plugin hands out.
+ *
+ * The game's own wrapper opens a file through the plugin and then
+ * reads it through the file object the plugin returned.  The file's
+ * table has three slots the game uses: one to release the file, one
+ * to read from it and one to ask for its size.
+ * ------------------------------------------------------------------ */
 
-/* The object's second word points at a table whose first entry the game
- * calls once the plugin is up. */
+struct PluginFile;
+
+struct PluginFileVtable {
+    void *(*slot0)(PluginFile *self, void *a, void *b, void *c);
+    void *(*release)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot2)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot3)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot4)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot5)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot6)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot7)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot8)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot9)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot10)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot11)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot12)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot13)(PluginFile *self, void *a, void *b, void *c);
+    void *(*read)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot15)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot16)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot17)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot18)(PluginFile *self, void *a, void *b, void *c);
+    void *(*size)(PluginFile *self, void *a, void *b, void *c);
+    void *(*slot20)(PluginFile *self, void *a, void *b, void *c);
+
+};
+
+struct PluginFile {
+    const PluginFileVtable *vtable;
+    void *data;
+    int size;
+    int position;
+};
+
+void *plugin_file_release(PluginFile *self, void *a, void *b, void *c) {
+    (void)a; (void)b; (void)c;
+    if (self) {
+        std::free(self->data);
+        self->data = nullptr;
+    }
+    return nullptr;
+}
+
+void *plugin_file_read(PluginFile *self, void *buffer, void *count_arg,
+                       void *unused) {
+    (void)unused;
+    int count = (int)(intptr_t)count_arg;
+    if (!self || !self->data || count <= 0) {
+        return (void *)(intptr_t)0;
+    }
+    int left = self->size - self->position;
+    if (left <= 0) {
+        return (void *)(intptr_t)0;
+    }
+    if (count > left) {
+        count = left;
+    }
+    std::memcpy(buffer, (const char *)self->data + self->position,
+                (size_t)count);
+    self->position += count;
+    return (void *)(intptr_t)count;
+}
+
+void *plugin_file_size(PluginFile *self, void *a, void *b, void *c) {
+    (void)a; (void)b; (void)c;
+    return self ? (void *)(intptr_t)self->size : nullptr;
+}
+
+void *plugin_file_stub(PluginFile *self, void *a, void *b, void *c) {
+    (void)self; (void)a; (void)b; (void)c;
+    return nullptr;
+}
+
+const PluginFileVtable kPluginFileVtable = {
+    plugin_file_stub,
+    plugin_file_release,
+    plugin_file_stub, plugin_file_stub, plugin_file_stub, plugin_file_stub,
+    plugin_file_stub, plugin_file_stub, plugin_file_stub, plugin_file_stub,
+    plugin_file_stub, plugin_file_stub, plugin_file_stub, plugin_file_stub,
+    plugin_file_stub,
+    plugin_file_read,
+    plugin_file_stub, plugin_file_stub, plugin_file_stub, plugin_file_stub,
+    plugin_file_size,
+};
+
+/* The tables the game reaches through the plugin handle and through the
+ * descriptor.  The game dereferences both once more than a plain vtable
+ * call, so these hold tables rather than functions. */
 void *g_start_table[1] = {nullptr};
+void *g_init_table[1] = {nullptr};
+void *g_handle_table[2] = {g_init_table, g_start_table};
+
+/* The plugin's "how big is the file" slot.  The game asks for the
+ * size before it opens the file, so the port reads the file twice:
+ * once for the size and once for the contents. */
+void *fs_file_size(void *self, void *path, void *out, void *unused) {
+    (void)self;
+    std::fprintf(stderr, "[port] file size of \"%s\"\n", (const char *)path);
+    void *data = nullptr;
+    int length = 0;
+    if (!nga::assets::read((const char *)path, &data, &length)) {
+        return (void *)(intptr_t)-1;
+    }
+    std::free(data);
+    if (out) {
+        *(int *)out = length;
+    }
+    return (void *)(intptr_t)0;
+}
+
+/* The plugin's "open the file" slot.  It hands back a file object
+ * the game then reads through. */
+void *fs_file_open(void *self, void *path, void *out, void *unused) {
+    (void)self;
+    void *data = nullptr;
+    int length = 0;
+    if (!nga::assets::read((const char *)path, &data, &length)) {
+        return (void *)(intptr_t)-1;
+    }
+    PluginFile *file = (PluginFile *)std::calloc(1, sizeof(PluginFile));
+    if (!file) {
+        std::free(data);
+        return (void *)(intptr_t)-1;
+    }
+    file->vtable = &kPluginFileVtable;
+    file->data = data;
+    file->size = length;
+    file->position = 0;
+    if (out) {
+        *(void **)out = file;
+    }
+    return (void *)(intptr_t)0;
+}
+
+/* Every slot reports its own number, so the calls the game makes can
+ * be read off the log. */
+#define SLOT(n) \
+    static void *fs_slot_##n(void *self, void *a, void *b, void *c) { \
+        std::fprintf(stderr, "[port] file system slot %d called\n", n); \
+        (void)self; (void)a; (void)b; (void)c; \
+        return nullptr; \
+    }
+
+SLOT(6)
+SLOT(7)
+SLOT(9)
+SLOT(10)
+SLOT(11)
+SLOT(12)
+SLOT(13)
+SLOT(14)
+SLOT(15)
+SLOT(16)
+SLOT(18)
+SLOT(19)
+SLOT(21)
+SLOT(22)
+SLOT(23)
+SLOT(24)
 
 FileSystemVtable kFileSystemVtable = {
-    plugin_init,        /* 0: the plugin's initialiser */
-    (void *(*)(void *, void *, void *, void *))g_sub_interface, /* 1 */
+    (void *(*)(void *))g_init_table, /* 0: the game dereferences this once more */
+    (void *(*)(void *))g_start_table, /* 1: the game dereferences this once more */
     fs_query_interface, /* 2 */
     fs_add_ref,         /* 3 */
     fs_release,         /* 4 */
     fs_slot5,           /* 5: the path */
-    fs_stub,            /* 6 */
-    fs_stub,            /* 7 */
-    fs_read_file,       /* 8: read a whole file */
-    fs_stub,            /* 9 */
-    fs_stub,            /* 10 */
-    fs_stub,            /* 11 */
-    fs_stub,            /* 12 */
-    fs_stub,            /* 13 */
+    fs_slot_6, fs_slot_7, fs_read_file_slot,
+    fs_slot_9, fs_slot_10, fs_slot_11, fs_slot_12,
+    fs_slot_13, fs_slot_14, fs_slot_15, fs_slot_16,
+    fs_file_size,        /* 17: the file's size */
+    fs_slot_18, fs_slot_19,
+    fs_file_open,        /* 20: open the file */
+    fs_slot_21, fs_slot_22, fs_slot_23, fs_slot_24,
 };
 
 /* ------------------------------------------------------------------ *
@@ -157,12 +349,14 @@ int g_plugin_init_calls = 0;
  * plugin's initialiser.  The descriptor is the method table, and the
  * game's own wrapper forwards its slots 5 to 13 into it. */
 void *g_plugin_object[2] = {nullptr, nullptr};
-void *g_handle[2] = {g_plugin_object, nullptr};
+void *g_handle[2] = {g_handle_table, nullptr};
 
 /* The game calls the factory as factory(interface_id, &out). */
 int plugin_factory(uint32_t interface_id, void **out) {
     if (interface_id == 0x1000301 && out) {
         g_fileSystem.refcount = 1;
+        std::fprintf(stderr, "[port] factory -> object %p, descriptor %p\n",
+            (void *)&g_plugin_object, (void *)&kFileSystemVtable);
         *out = &g_plugin_object;
         return 0;
     }
@@ -192,12 +386,19 @@ int FUN_000bd658() {
 /* The game's plugin loader.  The corpus' version of these two did not
  * decompile, so the port provides its own. */
 void *FUN_000bc7d6(int flags) {
-    (void)flags;
-    g_sub_interface[0] = (void *)fs_start;
-    g_start_table[0] = (void *)fs_start;
-    g_plugin_object[0] = &kFileSystemVtable;
-    g_plugin_object[1] = g_start_table;
-    g_handle[0] = g_plugin_object;
+    /* The SDK's loader is reference counted: a non-zero argument loads
+     * the plugin, a zero one hands back the plugin that is already
+     * loaded.  The port has one plugin and it is always there, so the
+     * two differ only in the count. */
+    if (flags != 0) {
+        g_start_table[0] = (void *)fs_start;
+        g_init_table[0] = (void *)plugin_init;
+        g_plugin_object[0] = &kFileSystemVtable;
+        g_handle[0] = g_handle_table;
+        std::fprintf(stderr, "[port] handle %p table %p A0 %p A1 %p B0 %p\n",
+            (void *)g_handle, (void *)g_handle_table, (void *)g_init_table,
+            (void *)g_start_table, (void *)g_start_table[0]);
+    }
     return g_handle;
 }
 

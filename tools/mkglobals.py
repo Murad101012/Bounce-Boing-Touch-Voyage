@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""
+Emit the port's global data.
+
+The corpus refers to the original image's globals by name: DAT_xxxxxxxx
+for the words Ghidra could not name, and PTR_xxx for the vtables.  The
+port compiles the corpus from source, so those names need real
+definitions.
+
+  * PTR_xxx is a vtable.  The original table holds addresses in the
+    original image; the port's table must hold the port's own function
+    addresses, or every virtual call jumps into nowhere.
+
+  * DAT_xxxxxxxx inside the text section is a data blob the code
+    section holds - a string, a jump table, a pointer array.  The corpus
+    only ever takes its address, so the port needs those bytes at the
+    original offset, with the original image's addresses inside them
+    rewritten to the port's.
+
+  * DAT_xxxxxxxx inside the data section is one of the game's own
+    variables and keeps its initial value.
+
+The text section's data is copied into one array, so the port's copy
+holds the original bytes and the words inside it are fixed up in place.
+"""
+import os
+import re
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import e32parse as E
+
+
+def load_corpus(corpus_dir):
+    """Address -> the function the corpus defines there."""
+    out = {}
+    for f in os.listdir(corpus_dir):
+        m = re.match(r"^([0-9a-f]{8})_(.+)\.c$", f)
+        if m:
+            out[int(m.group(1), 16)] = m.group(2)
+    return out
+
+
+def load_addrmap(path):
+    """Address -> the port's symbol, from tools/mkaddrmap.py."""
+    out = {}
+    if not os.path.exists(path):
+        return out
+    for line in open(path):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        addr, _, sym = line.partition("\t")
+        if addr and sym:
+            out[int(addr, 16)] = sym
+    return out
+
+
+def main():
+    if len(sys.argv) < 5:
+        print(__doc__)
+        print("usage: mkglobals.py <e32> <legacy-dir> <out.c> <out.h> "
+              "[addrmap.tsv] [datatypes.h]")
+        return 1
+    e32_path, legacy_dir, out_c, out_h = sys.argv[1:5]
+
+    h = E.parse(e32_path)
+    code = h["payload"][h["code_offset"]:h["code_offset"] + h["code_size"]]
+    data = h["payload"][h["data_offset"]:h["data_offset"] + h["data_size"]]
+    cb, cs = h["code_base"], h["code_size"]
+    db, ds = h["data_base"], h["data_size"]
+
+    corpus_dir = os.path.join(legacy_dir, "Bounce3D")
+    if not os.path.isdir(corpus_dir) and len(sys.argv) > 8:
+        corpus_dir = sys.argv[8]
+    corpus = load_corpus(corpus_dir)
+    if len(sys.argv) > 5:
+        corpus.update(load_addrmap(sys.argv[5]))
+
+    # ---- the names the corpus uses ----
+    # They come from Ghidra's data type header, which lists every DAT_
+    # the decompiler invented, and from the decompiled corpus itself,
+    # which is where the PTR_ vtable names come from.
+    dats = {}          # name -> address
+    ptrs = {}          # name -> vtable address
+    if len(sys.argv) > 6 and os.path.exists(sys.argv[6]):
+        for line in open(sys.argv[6]):
+            m = re.match(r"extern\s+(\w+)\s+(DAT_[0-9a-f]+)\s*;", line)
+            if m:
+                dats[m.group(2)] = int(m.group(2)[4:], 16)
+    # The vtable names only appear in the corpus' code, as the address
+    # of the table taken from the object.  The name ends with that
+    # address.
+    for d in sorted(os.listdir(corpus_dir)):
+        if not d.endswith(".c"):
+            continue
+        text = open(os.path.join(corpus_dir, d), errors="replace").read()
+        for m in re.finditer(r"&(PTR_[A-Za-z0-9_]+)", text):
+            name = m.group(1)
+            tail = re.search(r"_([0-9a-f]{6,8})$", name)
+            if tail:
+                ptrs[name] = int(tail.group(1), 16)
+
+    # A DAT_ that is not word aligned, or that has a neighbour one
+    # byte away, is a byte-sized flag rather than a word.  The
+    # classification matches the one in mklegacy.py: both use the
+    # addresses the decompiler's own data type header lists, so the
+    # two runs must see the same set.
+    byte_sized = set()
+    if len(sys.argv) > 7 and os.path.exists(sys.argv[7]):
+        for line in open(sys.argv[7]):
+            m = re.match(r"extern\s+(uint8_t|uint32_t)\s+(DAT_[0-9a-f]+)\s*;", line)
+            if m and m.group(1) == "uint8_t":
+                byte_sized.add(m.group(2))
+    else:
+        for name in list(dats):
+            addr = dats[name]
+            if addr % 4:
+                byte_sized.add(name)
+                continue
+            for other in dats:
+                if other != name and 0 < abs(dats[other] - addr) <= 2:
+                    byte_sized.add(name)
+                    break
+        # A DAT_ the corpus uses in a bitwise expression is a
+        # byte-sized flag as well.
+        for d in sorted(os.listdir(corpus_dir)):
+            if not d.endswith(".c"):
+                continue
+            text = open(os.path.join(corpus_dir, d), errors="replace").read()
+            for m in re.finditer(r"(DAT_[0-9a-f]+)\s*[|&^]\s*(DAT_[0-9a-f]+)",
+                                 text):
+                for g in m.groups():
+                    if g in dats:
+                        byte_sized.add(g)
+
+    # ---- the vtables -------------------------------------------------
+    # The original table's slots hold the original image's addresses.
+    # Each one that names a function the corpus defines becomes that
+    # function's address in the port; the rest become the shared
+    # unresolved stub, so a call that reaches one is visible rather than
+    # fatal.
+    #
+    # A table ends where the next one begins: a zero word, or the next
+    # table's negative offset-to-top.
+    lines = ["/* Generated by tools/mkglobals.py - do not edit. */",
+             '#include "legacy.h"',
+             '#include "port_globals.h"',
+             "",
+             "/* A vtable slot whose function the corpus does not have.",
+             "   Calling it is a gap in the port, not a crash. */",
+             "void *port_unresolved_vfunc(void) {",
+             "    return 0;",
+             "}",
+             "",
+             "/* The vtables.  Each entry is the port's own function; the",
+             "   original table held the original image's addresses. */",
+             ""]
+    unresolved = []
+    slot_counts = {}
+    for name in sorted(ptrs):
+        addr = ptrs[name]
+        slots = []
+        for i in range(256):
+            w = struct.unpack("<I", code[addr - cb + i * 4:
+                                         addr - cb + i * 4 + 4])[0]
+            if w == 0 or not (cb <= w < cb + cs):
+                break
+            target = w & ~1
+            sym = corpus.get(target)
+            if sym is None:
+                unresolved.append((name, i, w))
+                slots.append("(void *)port_unresolved_vfunc")
+            else:
+                slots.append("(void *)%s" % sym)
+        slot_counts[name] = max(len(slots), 1)
+        lines.append("void *const %s[%d] = {%s};" %
+                     (name, slot_counts[name],
+                      ", ".join(slots) if slots else "0"))
+        lines.append("")
+
+    # ---- the words ---------------------------------------------------
+    # The text section's data is copied into one array.  The words the
+    # corpus takes the address of live inside it.
+    #
+    # A table of function pointers lives in the code section too, and
+    # the corpus treats it as a vtable.  The original table holds the
+    # original image's addresses, so the port has to write the port's
+    # own addresses there instead.  A table is a run of words that all
+    # name a function the corpus has; a string is not.
+    # The tables of function pointers the code section holds are
+    # patched at startup, because a byte array cannot hold the port's
+    # own addresses.  A table is a run of words that all name a
+    # function the corpus has; a string is not.
+    patches = []
+    word = 0
+    while word < cs // 4:
+        run = []
+        while word + len(run) < cs // 4:
+            v = struct.unpack_from("<I", code, (word + len(run)) * 4)[0]
+            target = v & ~1
+            if not (cb <= target < cb + cs) or target not in corpus:
+                break
+            run.append(target)
+        if run:
+            # A table ends where a zero word follows it.
+            after = word + len(run)
+            terminated = (after * 4 < cs and
+                          struct.unpack_from("<I", code, after * 4)[0] == 0)
+            if len(run) >= 3 or (len(run) >= 2 and terminated):
+                for i, target in enumerate(run):
+                    patches.append((word + i, corpus[target]))
+        word += max(len(run), 1)
+
+    lines.append("/* The code section's data.  The corpus takes the address")
+    lines.append("   of the blobs inside it; the tables of function")
+    lines.append("   pointers it finds there are patched at startup. */")
+    lines.append("unsigned char g_text_data[%d] = {" % cs)
+    for i in range(0, cs, 16):
+        chunk = code[i:i + 16]
+        lines.append("    " + ", ".join("0x%02x" % b for b in chunk) + ",")
+    lines.append("};")
+    lines.append("")
+    lines.append("/* The tables in the code section, and the port's own")
+    lines.append("   functions that take their place. */")
+    lines.append("struct TextPatch { unsigned int offset; void *target; };")
+    lines.append("static const struct TextPatch kTextPatches[] = {")
+    for off, sym in patches:
+        lines.append("    {0x%08x, (void *)%s}," % (off * 4, sym))
+    lines.append("};")
+    lines.append("")
+    lines.append("void port_patch_text_data(void)")
+    lines.append("{")
+    lines.append("    size_t i;")
+    lines.append("    for (i = 0; i < sizeof(kTextPatches) / sizeof(kTextPatches[0]); i++) {")
+    lines.append("        *(void **)(g_text_data + kTextPatches[i].offset) =")
+    lines.append("            kTextPatches[i].target;")
+    lines.append("    }")
+    lines.append("}")
+    lines.append("")
+
+    lines.append("/* The game's own variables. */")
+    for name in sorted(dats, key=lambda n: dats[n]):
+        addr = dats[name]
+        if db <= addr < db + ds:
+            v = struct.unpack("<I", data[addr - db:addr - db + 4])[0]
+            if name in byte_sized:
+                lines.append("uint8_t %s = 0x%02x;" % (name, v & 0xff))
+            else:
+                lines.append("uint32_t %s = 0x%08x;" % (name, v))
+
+    # A DAT_ inside the text section names a blob the code section
+    # holds - a string, most of the time.  The corpus only ever takes
+    # its address, so it has to point at the original bytes.  The blob
+    # is copied whole, so the string keeps its length and its
+    # terminator.
+    lines.append("")
+    lines.append("/* The blobs the text section holds, as pointers into it. */")
+    for name in sorted(dats, key=lambda n: dats[n]):
+        addr = dats[name]
+        if cb <= addr < cb + cs:
+            lines.append("const char *const %s = (const char *)(g_text_data + %d);"
+                         % (name, addr - cb))
+
+    with open(out_c, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+    # ---- the header --------------------------------------------------
+    with open(out_h, "w") as fh:
+        fh.write("/* Generated by tools/mkglobals.py - do not edit. */\n")
+        fh.write("#ifndef PORT_GLOBALS_H\n#define PORT_GLOBALS_H\n")
+        fh.write("#include <stdint.h>\n\n")
+        fh.write("extern unsigned char g_text_data[];\n")
+        fh.write("extern void port_patch_text_data(void);\n")
+        fh.write("extern void *port_unresolved_vfunc(void);\n\n")
+        for name in sorted(dats, key=lambda n: dats[n]):
+            addr = dats[name]
+            if db <= addr < db + ds:
+                if name in byte_sized:
+                    fh.write("extern uint8_t %s;\n" % name)
+                else:
+                    fh.write("extern uint32_t %s;\n" % name)
+        fh.write("\n")
+        for name in sorted(dats, key=lambda n: dats[n]):
+            addr = dats[name]
+            if cb <= addr < cb + cs:
+                fh.write("extern const char *const %s;\n" % name)
+        fh.write("\n")
+        for name in sorted(ptrs):
+            fh.write("extern void *const %s[%d];\n" % (name, slot_counts[name]))
+        fh.write("\n#endif\n")
+
+    print("globals: %d vtables, %d words (%d in the data section)" %
+          (len(ptrs), len(dats), sum(1 for a in dats.values()
+                                     if db <= a < db + ds)))
+    if unresolved:
+        print("unresolved vtable slots: %d" % len(unresolved))
+        for n, i, w in unresolved[:12]:
+            print("   %s[%d] = 0x%08x" % (n, i, w))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)
