@@ -1,5 +1,11 @@
 # Port plan — *Bounce Boing Voyage* (N-Gage 2.0) → native Linux, then Android
 
+## Working rules
+
+The rules for working on this project - what the user has decided, how
+to commit, and the errors the decompiler makes - are in
+[AGENTS.md](AGENTS.md).  Read it first.
+
 ## Goal
 
 A faithful, native build of the game: same gameplay, same levels, same feel —
