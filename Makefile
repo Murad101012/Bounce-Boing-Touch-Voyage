@@ -197,6 +197,7 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp $(BUILD)/globals.c \
 	@find $(PORT_OBJ) -maxdepth 1 -name '*.o' -delete
 	@rm -f $(PORT_OBJ)/link.txt $(PORT_OBJ)/errors.txt
 	@cp $(ELFDIR)/Bounce3D.port.elf $(ELFDIR)/Bounce3D.elf
+	@rm -rf $(PORT_OBJ)/stubs $(PORT_OBJ)/forwarders
 	@python3 $(TOOLS)/mkstubs.py $(LEGACY)/Bounce3D $(PORT_OBJ)/stubs
 	@python3 $(TOOLS)/mkforwarders.py $(SISGAME)/Bounce3D.exe \
 	    $(PORT_OBJ)/forwarders $(LEGACY)/Bounce3D

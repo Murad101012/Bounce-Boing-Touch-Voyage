@@ -33,8 +33,12 @@ IMPORT_NAME = re.compile(r"^[A-Za-z0-9_]+_ord\d+$")
 # the organ define the same symbol.
 ORGAN_ORDINALS = (
     "runtime_ord", "ngiutil_ord", "ArenaEnv_ord", "BBVdl_ord",
-    "libpthread_ord",
+    "libpthread_ord", "libc_ord", "libstdcpp_ord",
 )
+
+# The ARM C++ runtime's ordinals are provided by the generated glue,
+# which knows what each of them is.
+ABI_ORDINALS = ("dfpaeabi_ord", "drtaeabi_ord")
 
 
 def main():
@@ -58,6 +62,8 @@ def main():
         if not IMPORT_NAME.match(symbol):
             continue
         if symbol.startswith(ORGAN_ORDINALS):
+            continue
+        if symbol.startswith(ABI_ORDINALS):
             continue
         with open(os.path.join(dst, name), "w") as fh:
             fh.write('#include "legacy.h"\n\n')

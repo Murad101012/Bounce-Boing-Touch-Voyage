@@ -24,6 +24,12 @@ import sys
 # runtime's own versions are not available on a modern toolchain, so
 # the ones the game needs are written out here.
 IMPLEMENT = {
+    "__ngage_vec_ctor": """    int i;
+    for (i = 0; i < n; i++) {
+        ctor((char *)obj + i * sz, (char *)obj + i * sz);
+    }
+    return obj;
+""",
     "__aeabi_memcpy": "    return memcpy(dst, src, n);\n",
     "__aeabi_memcpy2": "    return memcpy(dst, src, 2);\n",
     "__aeabi_memcpy4": "    return memcpy(dst, src, 4);\n",
@@ -158,6 +164,11 @@ IMPLEMENT = {
 }
 
 HELPERS = {
+    # The game passes the destructor before the constructor, the other
+    # way round from the ARM runtime's own helper.
+    "__ngage_vec_ctor": ("void *",
+        "void *obj, int n, int sz, void (*dtor)(void *), void (*ctor)(void *, void *)",
+        "obj, n, sz, dtor, ctor"),
     "__aeabi_memcpy": ("void *", "void *dst, void *src, unsigned int n", "dst, src, n"),
     "__aeabi_memcpy2": ("void *", "void *dst, void *src", "dst, src"),
     "__aeabi_memcpy4": ("void *", "void *dst, void *src", "dst, src"),
@@ -285,7 +296,7 @@ DRTAEABI_OVERRIDE = {
     # (object, source, count, size, constructor, destructor)
     135: "__cxa_vec_cctor",
     # (object, count, size, constructor, destructor)
-    143: "__aeabi_vec_ctor_nocookie_nocookie",
+    143: "__ngage_vec_ctor",
     # (object, count, size, constructor)
     144: "__aeabi_vec_ctor_nocookie_nodtor",
     # (count, size, constructor, destructor, cookie)

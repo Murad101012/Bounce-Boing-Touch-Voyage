@@ -139,7 +139,14 @@ arguments the corpus passes:
 | 198 | `__cxa_atexit` | function, object |
 
 The vector constructors are the ones that matter: the game's own
-string pool registers its destructor through one of them.
+string pool registers its destructor through one of them.  The game
+passes the **destructor before the constructor**, the other way round
+from the ARM runtime's own helper, and the generator follows the
+game.
+
+The generated glue only took effect once the port build stopped
+regenerating the corpus' own stubs for these ordinals: the stubs and
+the glue define the same symbols, and the stubs were winning.
 
 ### The C++ standard library
 
