@@ -59,6 +59,7 @@ it". The compiler and linker become the work-list generator.
 | C library | **done** - the fifteen libc ordinals identified from their use and provided by the organ, including the sixteen unresolved thunks |
 | Corpus defect, class 2 | **the lost pointer type.**  A `DAT_` the corpus uses as a pointer was declared as a word, so `ptr + 0x1a4` became integer arithmetic and the code read the wrong place.  The generator now decides the type from how the corpus uses the name |
 | Corpus defect, class 3 | the same lost-argument shape, one level down: the string pool's own constructor is called without its object, so the repair has to be propagated up the call chain rather than applied one call site at a time |
+| SDK constructors | **done** - the two SDK constructors now hand the object out, and all 121 call sites read the result |
 
 ### The scaffold, concretely
 

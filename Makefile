@@ -217,6 +217,8 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp $(BUILD)/globals.c \
 	      # The plugin loader and the protected SDK file system step \
 	      # did not decompile; the organ provides them. \
 	      */000bc7d6_*|*/000bc97e_*|*/000bd34e_*|*/000bd658_*) continue;; \
+	      # The SDK's object constructors, which the organ provides. \
+	      */00064d78_*|*/00064d8c_*) continue;; \
 	    esac; \
 	    $(CC) $(CCFLAGS) -I$(LEGACY) -c $$f -o $(PORT_OBJ)/`basename $$f .c`.o \
 	        2>>$(PORT_OBJ)/errors.txt || true; \

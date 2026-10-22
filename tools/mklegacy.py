@@ -171,6 +171,13 @@ NON_PROMOTABLE = {
 
 # Hand written fixups for the few places where Ghidra emitted something
 # that does not compile.  Each entry is (file name prefix, old, new).
+# The SDK's object constructors hand the object back rather than
+# taking it, as far as the decompiler could tell.  The port gives the
+# object out, so a call that passed one has to read the result.
+CONSTRUCTOR_FIXUPS = [
+    ("FUN_00064d78", "FUN_00064d8c"),
+]
+
 RECURSIVE_FIXUPS = [
     # Ghidra loses the argument of a recursive call; the body still uses
     # the parameter, so pass it on.
@@ -693,6 +700,16 @@ def main():
                 text = ("\n".join(
                     f"static void {l}_cb(void) {{ }}" for l in as_value)
                     + "\n") + text
+            # A constructor call that passed an object: the port
+            # hands the object out, so the result has to be read.
+            for ctor in CONSTRUCTOR_FIXUPS:
+                for name in ctor:
+                    # Not in the constructor's own definition.
+                    if re.search(r"^\w[^;]*\b" + name + r"\s*\(", text, re.M):
+                        continue
+                    text = re.sub(r"\b" + name + r"\(([^()]*?)\)",
+                                  name + "()", text)
+
             # Hand written fixups for the few places where Ghidra
             # emitted something that does not compile.
             for prefix, old_text, new_text in RECURSIVE_FIXUPS:

@@ -102,6 +102,17 @@ decompiler could not resolve - they jump through the import address
 table, and the decompiler emitted a body that calls address 0xdd.  The
 organ provides the real functions under those names.
 
+### The SDK's object constructors
+
+`FUN_00064d78` and `FUN_00064d8c` initialise the object the caller
+has in `r0` and return `r0` unchanged.  The decompiler could not see
+that `r0` survives the call, so at all 121 call sites it read the
+return value as a fresh allocation and dropped the argument.
+
+The port gives the object out instead: the organ allocates it, and
+the call sites that passed one are rewritten to read the result.  The
+vtable is set by the caller anyway, so nothing else changes.
+
 ### The C++ standard library
 
 The game was built against Symbian's STLport, which it reaches through

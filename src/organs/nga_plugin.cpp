@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -408,6 +409,29 @@ void *FUN_000bc97e(int which) {
      * this returns a table holding the factory. */
     static void *factory_table[1] = {(void *)plugin_factory};
     return factory_table;
+}
+
+/* ------------------------------------------------------------------ *
+ * The SDK's object constructors.
+ *
+ * These initialise the object the caller has in r0 and return r0
+ * unchanged.  The decompiler could not see that r0 survives the
+ * call, so at every call site it read the return value as a fresh
+ * allocation and dropped the argument.
+ *
+ * The port therefore gives the object out instead: the call sites
+ * read the result, and the ones that passed an argument are rewritten
+ * to read the result too.  The vtable is set by the caller anyway.
+ * ------------------------------------------------------------------ */
+
+void *FUN_00064d78(void) {
+    void *object = std::calloc(1, 0x100);
+    return object;
+}
+
+void *FUN_00064d8c(void) {
+    void *object = std::calloc(1, 0x100);
+    return object;
 }
 
 } // extern "C"
