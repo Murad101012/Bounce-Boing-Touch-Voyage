@@ -217,7 +217,7 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp $(BUILD)/globals.c \
 	      # The N-Gage platform functions are provided by the organ. \
 	      *runtime_ord*|*ngiutil_ord*|*ArenaEnv_ord*|*BBVdl_ord*) continue;; \
 	      # The SDK's allocator, which the organ provides for real. \
-	      *libpthread_ord*) continue;; \
+	      */000cc*_libpthread_ord1.c|*/000cc*_libpthread_ord12.c|*/000cc*_libpthread_ord21.c) continue;; \
 	      # The C library the organ provides for real. \
 	      *libc_ord*) continue;; \
 	      # The ARM C++ ABI helpers are provided by the generated glue. \

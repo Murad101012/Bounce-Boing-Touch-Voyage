@@ -131,6 +131,15 @@ void libpthread_ord1(void *pointer) {
     std::free(pointer);
 }
 
+/* The SDK's other allocator: a plain allocation, with the size already
+ * scaled by the caller. */
+void *libpthread_ord12(int size) {
+    if (size <= 0) {
+        return nullptr;
+    }
+    return std::malloc((size_t)size);
+}
+
 /* BBVdl is the game's own helper library, and it carries the double
  * precision versions of the same operations. */
 void *BBVdl_ord1(double a, double b) {

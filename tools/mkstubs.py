@@ -33,7 +33,12 @@ IMPORT_NAME = re.compile(r"^[A-Za-z0-9_]+_ord\d+$")
 # the organ define the same symbol.
 ORGAN_ORDINALS = (
     "runtime_ord", "ngiutil_ord", "ArenaEnv_ord", "BBVdl_ord",
-    "libpthread_ord", "libc_ord", "libstdcpp_ord",
+    "libc_ord", "libstdcpp_ord",
+)
+
+# The SDK's allocator: the organ implements these for real.
+ALLOCATOR_ORDINALS = (
+    "libpthread_ord1", "libpthread_ord12", "libpthread_ord21",
 )
 
 # The ARM C++ runtime's ordinals are provided by the generated glue,
@@ -62,6 +67,8 @@ def main():
         if not IMPORT_NAME.match(symbol):
             continue
         if symbol.startswith(ORGAN_ORDINALS):
+            continue
+        if symbol in ALLOCATOR_ORDINALS:
             continue
         if symbol.startswith(ABI_ORDINALS):
             continue

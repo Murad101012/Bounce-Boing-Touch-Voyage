@@ -148,6 +148,13 @@ The generated glue only took effect once the port build stopped
 regenerating the corpus' own stubs for these ordinals: the stubs and
 the glue define the same symbols, and the stubs were winning.
 
+### The SDK's allocator
+
+The game reaches the SDK's allocator through `libpthread` ordinals:
+ordinal 21 allocates and clears, ordinal 12 allocates, ordinal 1
+frees.  The port provides all three; the rest of the ordinals keep
+the corpus' own stubs.
+
 ### The C++ standard library
 
 The game was built against Symbian's STLport, which it reaches through
