@@ -128,6 +128,9 @@ $(LEGACY)/legacy.h: $(ELFDIR)/Bounce3D.elf $(ELFDIR)/Bounce3D.symbols.h \
 	@# corpus can be compiled against them.
 	@python3 $(TOOLS)/mkforwarders.py $(SISGAME)/Bounce3D.exe \
 	    $(BUILD)/forwarders $(DECOMPILED)/Bounce3D
+	@# Repair the SDK's object constructors, which the decompiler
+	@# read as allocating rather than initialising.
+
 	@python3 $(TOOLS)/mkaddrmap.py $(SISGAME)/Bounce3D.exe \
 	    $(DECOMPILED)/Bounce3D $(BUILD)/addrmap.tsv $(BUILD)/forwarders
 	@python3 $(TOOLS)/mkglobals.py $(SISGAME)/Bounce3D.exe $(LEGACY) \
@@ -138,8 +141,12 @@ $(LEGACY)/legacy.h: $(ELFDIR)/Bounce3D.elf $(ELFDIR)/Bounce3D.symbols.h \
 	    $(LEGACY) $(ELFDIR)/Bounce3D.datatypes.h $(BUILD)/code-range.txt \
 	    $(LEGACY)/port_globals.h $(BUILD)/dat-types.txt $(BUILD)/forwarders
 
-$(LEGACY_OBJ)/Bounce3D.stamp: $(LEGACY)/legacy.h
+$(LEGACY_OBJ)/Bounce3D.stamp: $(LEGACY)/legacy.h $(TOOLS)/fixctors.py
 	@mkdir -p $(LEGACY_OBJ)
+	@# Repair the SDK's object constructors, which the decompiler
+	@# read as allocating rather than initialising.
+	@python3 $(TOOLS)/fixctors.py $(SISGAME)/Bounce3D.exe \
+	    $(LEGACY)/Bounce3D $(LEGACY)/Bounce3D
 	@rm -f $(LEGACY_OBJ)/*.o $(LEGACY_OBJ)/errors.txt
 	@for f in $(LEGACY)/Bounce3D/*.c; do \
 	    $(CC) $(CCFLAGS) -I$(LEGACY) -c $$f \
