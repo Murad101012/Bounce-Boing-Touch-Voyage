@@ -39,7 +39,9 @@ it". The compiler and linker become the work-list generator.
 | RTTI → 99 classes / 592 methods | done (game only) |
 | Decompilation | **done** — 3,422 functions across 6 binaries |
 | Import naming | 163/365 exact; 202 ARM-runtime slots unresolved (harmless — see below) |
-| **Compilable scaffold** | **1,982 / 2,057 files compile** (`make legacy`), 77 errors left, all singletons |
+| **Compilable scaffold** | **2,057 / 2,057 files compile** (`make legacy`), zero errors |
+| **Link** | done (`make legacy-link`) - one unresolved symbol, the stack protector helper |
+| **Port surface** | done - 365 imported functions in 13 DLLs, 17 loader data symbols ([docs/port-surface.md](docs/port-surface.md)) |
 | Asset formats (`.hgr` / `.ntx` / `.rsc`) | `.hgr` header + texture names done, scene body pending |
 | Engine interface map | **done** — 99 classes, 171 vtables, the frame loop and the platform API |
 | Port skeleton | **done** — `make port` builds an SDL2 window with the 176×208 RGB565 framebuffer |
@@ -70,13 +72,27 @@ symbols, and pointer/integer operand mismatches. Each is a one-line fix.
 
 ## Strategy: three tracks, in this order
 
-### Track A — finish the compiling scaffold (mechanical)
+### Track A — the compiling scaffold (done)
 
-Finish the 326 remaining files, then **link** it. The linker's undefined
-symbols are the precise list of everything the game needs from the outside
-world. That list *is* the port surface.
+All 2,057 files compile and the corpus links. The linker's undefined
+symbols, together with the game's E32 import table, are the precise list
+of everything the game needs from the outside world. That list *is* the
+port surface, and it is in [docs/port-surface.md](docs/port-surface.md).
 
-Exit criterion: a 32-bit Linux binary that links against stub organs.
+What made it compile:
+
+* the import table's per-DLL ordinal lists, so each import stub gets a
+  name;
+* one unprototyped declaration per function, because Ghidra's inferred
+  arities disagree with its own call sites (an exact prototype would
+  reject thousands of calls);
+* C's rule that an unprototyped declaration's parameters must be
+  promotable, so the handful of `char`/`short` parameters are widened to
+  `int` in the definitions;
+* a `*DAT_` rule that tells a dereference from a multiplication;
+* the three recursive calls Ghidra dropped an argument from.
+
+Exit criterion: met.
 
 ### Track B — types and classes (demoted: no beautification pass)
 

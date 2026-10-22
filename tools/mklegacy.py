@@ -46,6 +46,8 @@ typedef uint64_t undefined8;
 typedef uint64_t undefined;
 typedef uint8_t  byte;
 typedef uint16_t ushort;
+/* Ghidra's placeholder for an unknown base address. */
+typedef uint32_t BADSPACEBASE;
 typedef int64_t  longlong;
 typedef uint64_t ulonglong;
 typedef uint32_t uint;
@@ -122,6 +124,65 @@ DEF_RE = re.compile(
     r"^(?P<ret>[A-Za-z_][\w \*]*?)\s+"
     r"(?P<name>[A-Za-z_]\w*)\s*\((?P<args>[^;{)]*)\)\s*$")
 
+# A definition whose return type is a pointer has no space between the
+# '*' and the function name ("undefined4 *FUN_x("), which DEF_RE cannot
+# match.
+DEF_RE_PTR = re.compile(
+    r"^(?P<ret>[A-Za-z_][\w ]*\*)\s*"
+    r"(?P<name>[A-Za-z_]\w*)\s*\((?P<args>[^;{)]*)\)\s*$")
+
+
+
+def strip_comments(text):
+    """Blank out comments, keeping the text length so offsets still map."""
+    text = re.sub(r"/\*.*?\*/",
+                  lambda m: " " * len(m.group(0)), text, flags=re.S)
+    text = re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), text)
+    return text
+
+
+def split_args(args):
+    """Split a parameter list on the top level commas."""
+    out = []
+    depth = 0
+    cur = ""
+    for ch in args:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur)
+    return out
+
+# Parameter types that are not compatible with the default argument
+# promotions.  A declaration with an empty parameter list is unprototyped,
+# and C then requires every parameter to be promotable, so functions
+# taking these by value need an explicit prototype.
+NON_PROMOTABLE = {
+    "undefined1", "undefined2", "char", "short", "byte", "ushort",
+    "signed char", "unsigned char", "unsigned short",
+}
+
+# Hand written fixups for the few places where Ghidra emitted something
+# that does not compile.  Each entry is (file name prefix, old, new).
+RECURSIVE_FIXUPS = [
+    # Ghidra loses the argument of a recursive call; the body still uses
+    # the parameter, so pass it on.
+    ("00067d18", "FUN_00067d18()", "FUN_00067d18(param_1)"),
+    ("00068a10", "FUN_00068a10()", "FUN_00068a10(param_1)"),
+    ("0006995c", "FUN_0006995c()", "FUN_0006995c(param_1)"),
+    # A stack slot Ghidra wrote with a different name than it declared.
+    ("00050be0", "_uStack_28", "uStack_28"),
+    # A dead store into a symbol Ghidra named after the image file.
+    ("000cc764", "_Bounce3D_elf = SUB42(puVar1,0);", ""),
+]
+
 C_KEYWORDS = {
     "default", "int", "char", "float", "double", "long", "short", "signed",
     "unsigned", "void", "const", "static", "extern", "struct", "union",
@@ -157,11 +218,40 @@ def ctype(tok):
 def parse_defs(text):
     """Return {name: (rettype, [argtypes])} for every function definition."""
     out = {}
+    # Ghidra wraps some signatures: the return type can sit on its own
+    # line and the parameter list can run over several lines.  In a
+    # generated file the signature is everything before the first brace.
+    stripped = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    stripped = re.sub(r"//[^\n]*", " ", stripped)
+    brace = stripped.find("{")
+    if brace > 0:
+        sig = " ".join(stripped[:brace].split())
+        m = re.match(r"^(?P<ret>[A-Za-z_][\w ]*\*?)\s+"
+                     r"(?P<name>[A-Za-z_]\w*)\s*\((?P<args>.*)\)$", sig)
+        if m and m.group("name") not in ("if", "for", "while", "switch",
+                                          "return", "sizeof"):
+            args = m.group("args").strip()
+            arg_types = []
+            if args and args != "void":
+                for a in split_args(args):
+                    a = a.strip()
+                    if not a:
+                        continue
+                    parts = a.replace("*", " * ").split()
+                    if not parts:
+                        continue
+                    if len(parts) >= 2 and re.match(r"^[A-Za-z_]\w*$", parts[-1]) \
+                            and parts[-1] not in FUNC_TYPES:
+                        t = " ".join(parts[:-1])
+                    else:
+                        t = " ".join(parts)
+                    arg_types.append(ctype(t))
+            out.setdefault(m.group("name"), (m.group("ret").strip(), arg_types))
     for line in text.splitlines():
         s = line.strip()
         if not s or s.startswith(("//", "/*", "*", "#")):
             continue
-        m = DEF_RE.match(s)
+        m = DEF_RE.match(s) or DEF_RE_PTR.match(s)
         if not m:
             continue
         name = m.group("name")
@@ -170,7 +260,7 @@ def parse_defs(text):
         args = m.group("args").strip()
         arg_types = []
         if args and args != "void":
-            for a in args.split(","):
+            for a in split_args(args):
                 a = a.strip()
                 if not a:
                     continue
@@ -229,6 +319,40 @@ def main():
                 if re.search(r"\bin_r\d+\b|\bin_stack_[0-9a-f]{8}\b", body):
                     reg_arg_funcs.setdefault(m.group(1), []).append(f)
 
+    # Ghidra's parameter lists do not always match the call sites: a few
+    # functions are called with more arguments than their definition
+    # declares.  Record the widest call so the definition can be widened
+    # to match.
+    arity = {}
+    for name_dir, p in srcs:
+        for f in sorted(os.listdir(p)):
+            if not f.endswith(".c"):
+                continue
+            text = open(os.path.join(p, f), errors="replace").read()
+            for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", text):
+                name = m.group(1)
+                if name not in defs:
+                    continue
+                depth = 0
+                commas = 0
+                end = -1
+                for j in range(m.end() - 1, len(text)):
+                    ch = text[j]
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            end = j
+                            break
+                    elif ch == "," and depth == 1:
+                        commas += 1
+                if end < 0:
+                    continue
+                n = 0 if not text[m.end():end].strip() else commas + 1
+                if n > arity.get(name, 0):
+                    arity[name] = n
+
     # Names that are not functions in the corpus at all.
     for nm in ("CONCAT11", "CONCAT12", "CONCAT22", "CONCAT44", "SBORROW4",
                "CARRY4", "SCARRY4", "ZEXT48", "ZEXT416", "SEXT48",
@@ -252,6 +376,7 @@ def main():
     # thunks, or code the linker resolved elsewhere).
     referenced = set()
     stackvars = set()
+    regvars = set()
     ptrsyms = set()
     for d in sorted(os.listdir(out_dir)):
         pp = os.path.join(out_dir, d)
@@ -266,6 +391,7 @@ def main():
             ptrsyms.update(re.findall(r"&([A-Za-z_]\w*__vfunc_\d+)\b", text))
             ptrsyms.update(re.findall(r"\b(UNK_[0-9a-f]+)\b", text))
             stackvars.update(re.findall(r"\b(stack0x[0-9a-f]+)\b", text))
+            regvars.update(re.findall(r"\b(register0x[0-9a-f]+)\b", text))
     for name in sorted(referenced):
         if name not in defs:
             defs[name] = ("void *", [])
@@ -365,6 +491,9 @@ def main():
         fh.write("\n/* Ghidra stack-offset pseudo variables */\n")
         for name in sorted(stackvars):
             fh.write(f"extern uint32_t {name};\n")
+        fh.write("\n/* Ghidra register pseudo variables */\n")
+        for name in sorted(regvars):
+            fh.write(f"extern void *{name};\n")
         fh.write("\n/* function prototypes */\n")
         for name in sorted(defs):
             ret, args = defs[name]
@@ -382,11 +511,10 @@ def main():
                 # type-checks, and no prototype so any call shape compiles.
                 fh.write(f"extern void *{name}();\n")
                 continue
-            # Ghidra's own parameter types disagree with its call sites
-            # often enough that the parameter list is more noise than
-            # signal. Declare the arguments unprototyped; the corpus has
-            # no floating point literals, so default argument promotions
-            # cannot change the calling convention.
+            # An empty parameter list makes the declaration
+            # unprototyped, which accepts any call shape - the corpus
+            # disagrees with itself about arities often enough that an
+            # exact prototype would reject thousands of call sites.
             fh.write(f"extern {ret} {name}();\n")
         fh.write("\n#endif /* LEGACY_H */\n")
 
@@ -398,6 +526,40 @@ def main():
             # Always rewrite the copy in out_dir, never the source corpus.
             fp = os.path.join(out_dir, name_dir, f)
             text = open(fp, errors="replace").read()
+            # C requires every parameter of a definition to be
+            # compatible with its default argument promotion when the
+            # declaration is unprototyped, so a char or short taken by
+            # value has to become an int.  The corpus disagrees with
+            # itself about arities, so the declaration stays
+            # unprototyped and only the parameter type is widened.
+            brace = strip_comments(text).find("{")
+            if brace > 0:
+                sig = " ".join(strip_comments(text)[:brace].split())
+                m = re.match(r"^(?P<ret>[A-Za-z_][\w ]*\*?)\s+"
+                             r"(?P<name>[A-Za-z_]\w*)\s*\((?P<args>.*)\)$", sig)
+                if m and m.group("name") in defs:
+                    args = m.group("args").strip()
+                    if args and args != "void":
+                        parts = split_args(args)
+                        changed = False
+                        for i, a in enumerate(parts):
+                            t = a.strip()
+                            bits = t.replace("*", " * ").split()
+                            if not bits:
+                                continue
+                            if len(bits) >= 2 and re.match(r"^[A-Za-z_]\w*$", bits[-1]) \
+                                    and bits[-1] not in FUNC_TYPES:
+                                type_text = " ".join(bits[:-1])
+                                name_text = bits[-1]
+                            else:
+                                type_text = " ".join(bits)
+                                name_text = ""
+                            if ctype(type_text) in NON_PROMOTABLE:
+                                parts[i] = ("int " + name_text).strip()
+                                changed = True
+                        if changed:
+                            text = (m.group("ret") + " " + m.group("name")
+                                    + "(" + ", ".join(parts) + ")" + text[brace:])
             # Match the header: every void definition becomes void*,
             # so a bare "return;" has to become "return 0;".
             new_text = re.sub(r"^void\s+([A-Za-z_]\w*)\s*\(",
@@ -412,7 +574,19 @@ def main():
                           r"((uint8_t *)\1)[\2]", text)
             # A DAT_ name is a 4-byte word: cast where it is used as a
             # pointer.
-            text = re.sub(r"\*\s*(DAT_[0-9a-f]+)\b", r"*(int *)\1", text)
+            # A '*' in front of a DAT_ global is a dereference of the
+            # value stored at that address, so it needs a cast.  The one
+            # exception is a multiplication, where the '*' follows an
+            # identifier ("a * DAT_x").
+            def _deref(m):
+                i = m.start() - 1
+                while i >= 0 and text[i].isspace():
+                    i -= 1
+                if i >= 0 and (text[i].isalnum() or text[i] == "_"):
+                    return m.group(0)
+                return "*(int *)" + m.group(1)
+
+            text = re.sub(r"\*\s*(DAT_[0-9a-f]+)\b", _deref, text)
             text = re.sub(r"\b(DAT_[0-9a-f]+)\s*\[", r"((int *)\1)[", text)
             # Labels that Ghidra emitted for a branch into another
             # function have no definition here; add a local placeholder
@@ -442,6 +616,11 @@ def main():
                 text = ("\n".join(
                     f"static void {l}_cb(void) {{ }}" for l in as_value)
                     + "\n") + text
+            # Hand written fixups for the few places where Ghidra
+            # emitted something that does not compile.
+            for prefix, old_text, new_text in RECURSIVE_FIXUPS:
+                if f.startswith(prefix):
+                    text = text.replace(old_text, new_text)
             # Ghidra prints the entry point as "processEntry entry".
             text = re.sub(r"^undefined4\s+processEntry\s+entry\s*\(",
                           "undefined4 entry(", text, flags=re.M)

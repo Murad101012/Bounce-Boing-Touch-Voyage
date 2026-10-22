@@ -37,7 +37,7 @@ DEC_DIRS   := $(addprefix $(DECOMPILED)/,$(E32_BASES:=))
 export JAVA_HOME
 export GHIDRA_INSTALL_DIR := $(GHIDRA)
 
-.PHONY: all extract sis elf rtti decompile legacy port reference ghidra clean distclean check
+.PHONY: all extract sis elf rtti decompile legacy legacy-link port reference ghidra clean distclean check
 
 all: decompile
 
@@ -119,7 +119,7 @@ $(LEGACY)/legacy.h: $(ELFDIR)/Bounce3D.elf $(ELFDIR)/Bounce3D.symbols.h \
 
 $(LEGACY_OBJ)/Bounce3D.stamp: $(LEGACY)/legacy.h
 	@mkdir -p $(LEGACY_OBJ)
-	@rm -f $(LEGACY_OBJ)/*.o
+	@rm -f $(LEGACY_OBJ)/*.o $(LEGACY_OBJ)/errors.txt
 	@for f in $(LEGACY)/Bounce3D/*.c; do \
 	    $(CC) $(CCFLAGS) -I$(LEGACY) -c $$f \
 	        -o $(LEGACY_OBJ)/`basename $$f .c`.o 2>>$(LEGACY_OBJ)/errors.txt; \
@@ -127,6 +127,20 @@ $(LEGACY_OBJ)/Bounce3D.stamp: $(LEGACY)/legacy.h
 	@echo "legacy objects: `ls $(LEGACY_OBJ)/*.o 2>/dev/null | wc -l` / `ls $(LEGACY)/Bounce3D/*.c | wc -l`"
 	@echo "remaining errors: `grep -c 'error:' $(LEGACY_OBJ)/errors.txt 2>/dev/null || echo 0`"
 	@touch $@
+
+# ------------------------------------------------------------- legacy link --
+# Link the scaffold.  The linker's undefined symbols are the precise list
+# of everything the game needs from the outside world: that list is the
+# port surface.
+LEGACY_BIN := $(BUILD)/legacy.elf
+
+legacy-link: $(LEGACY_OBJ)/Bounce3D.stamp
+	@echo "--- undefined symbols (the port surface) ---"
+	@$(CC) -m32 -nostdlib -Wl,--unresolved-symbols=ignore-all \
+	    -Wl,-e,entry $(LEGACY_OBJ)/*.o -o $(LEGACY_BIN) 2>$(LEGACY_OBJ)/link.txt || true
+	@grep -oE "undefined reference to .[^']+" $(LEGACY_OBJ)/link.txt \
+	    | cut -c 26- | sort -u > $(BUILD)/port-surface.txt || true
+	@echo "port surface: `wc -l < $(BUILD)/port-surface.txt` symbols"
 
 # ----------------------------------------------------------------- port --
 # The Linux port itself.  SDL2 provides the window, the keyboard and the
