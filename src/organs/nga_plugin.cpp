@@ -35,12 +35,10 @@ namespace {
  * ------------------------------------------------------------------ */
 
 struct FileSystemVtable {
-    /* The descriptor *is* the method table.  The game reaches slot 0
-     * through the created object - it dereferences it once more, so
-     * slot 0 holds a table rather than a function.  Slot 1 is called
-     * directly by the game's own wrapper, and the wrapper forwards its
-     * own slots 5 to 13 here.  Slot 5 gives the path and slot 8 reads
-     * a file. */
+    /* The descriptor *is* the method table.  Slot 0 is the plugin's
+     * initialiser and slot 1 starts it; the game calls both through
+     * the table directly.  Slot 5 gives the path and slot 8 reads a
+     * file. */
     void *(*init_table)(void *self);
     void *(*start_table)(void *self);
     void *(*query_interface)(void *self, uint32_t id, void **out);
@@ -74,6 +72,50 @@ struct FileSystem {
 };
 
 FileSystem g_fileSystem;
+
+/* The game builds its paths as Symbian UTF-16 strings.  The harness and
+ * the port's own calls use narrow strings, so detect which one this is
+ * and convert the wide form to UTF-8. */
+std::string narrow_path(const void *path) {
+    if (!path) return {};
+    const uint16_t *units = (const uint16_t *)path;
+    unsigned int count = 0;
+    unsigned int ascii = 0;
+    for (; count < 32; ++count) {
+        const uint16_t c = units[count];
+        if (!c) break;
+        if ((c & 0xff00) == 0) ++ascii;
+    }
+    if (count < 2 || ascii * 2 < count) {
+        return std::string((const char *)path);
+    }
+    std::string out;
+    for (unsigned int i = 0; i < count; ++i) {
+        uint32_t cp = units[i];
+        if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < count) {
+            const uint32_t low = units[++i];
+            if (low >= 0xdc00 && low <= 0xdfff) {
+                cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+            }
+        }
+        if (cp < 0x80) {
+            out.push_back((char)cp);
+        } else if (cp < 0x800) {
+            out.push_back((char)(0xc0 | (cp >> 6)));
+            out.push_back((char)(0x80 | (cp & 0x3f)));
+        } else if (cp < 0x10000) {
+            out.push_back((char)(0xe0 | (cp >> 12)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3f)));
+            out.push_back((char)(0x80 | (cp & 0x3f)));
+        } else {
+            out.push_back((char)(0xf0 | (cp >> 18)));
+            out.push_back((char)(0x80 | ((cp >> 12) & 0x3f)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3f)));
+            out.push_back((char)(0x80 | (cp & 0x3f)));
+        }
+    }
+    return out;
+}
 
 /* The plugin's own initialiser: the game calls it through the
  * descriptor before it uses anything else. */
@@ -127,9 +169,10 @@ int fs_read_file(void *self, const char *name, void **bytes, int *size) {
     if (!name || !bytes || !size) {
         return -1;
     }
+    const std::string name8 = narrow_path(name);
     void *data = nullptr;
     int length = 0;
-    if (!nga::assets::read(name, &data, &length)) {
+    if (!nga::assets::read(name8.c_str(), &data, &length)) {
         return -1;
     }
     *bytes = data;
@@ -235,33 +278,46 @@ void *plugin_file_stub(PluginFile *self, void *a, void *b, void *c) {
 }
 
 const PluginFileVtable kPluginFileVtable = {
-    plugin_file_stub,
-    plugin_file_release,
-    plugin_file_stub, plugin_file_stub, plugin_file_stub, plugin_file_stub,
-    plugin_file_stub, plugin_file_stub, plugin_file_stub, plugin_file_stub,
-    plugin_file_stub, plugin_file_stub, plugin_file_stub, plugin_file_stub,
-    plugin_file_stub,
-    plugin_file_read,
-    plugin_file_stub, plugin_file_stub, plugin_file_stub, plugin_file_stub,
-    plugin_file_size,
+    plugin_file_stub,   /* 0 */
+    plugin_file_release,/* 1: release */
+    plugin_file_stub,   /* 2 */
+    plugin_file_stub,   /* 3 */
+    plugin_file_stub,   /* 4 */
+    plugin_file_stub,   /* 5 */
+    plugin_file_stub,   /* 6 */
+    plugin_file_stub,   /* 7 */
+    plugin_file_stub,   /* 8 */
+    plugin_file_stub,   /* 9 */
+    plugin_file_stub,   /* 10 */
+    plugin_file_stub,   /* 11 */
+    plugin_file_stub,   /* 12 */
+    plugin_file_stub,   /* 13 */
+    plugin_file_read,   /* 14 (0x38): read */
+    plugin_file_stub,   /* 15 */
+    plugin_file_stub,   /* 16 */
+    plugin_file_stub,   /* 17 */
+    plugin_file_stub,   /* 18 */
+    plugin_file_size,   /* 19 (0x4c): size */
 };
 
-/* The tables the game reaches through the plugin handle and through the
- * descriptor.  The game dereferences both once more than a plain vtable
- * call, so these hold tables rather than functions. */
-void *g_start_table[1] = {nullptr};
-void *g_init_table[1] = {nullptr};
-void *g_handle_table[2] = {g_init_table, g_start_table};
+/* The table the game reaches through the plugin handle.  The game's
+ * own ARM code does handle->table[0]() and handle->table[1](), so the
+ * entries are the functions themselves. */
+void *g_handle_table[2] = {
+    (void *)plugin_init,
+    (void *)fs_start,
+};
 
 /* The plugin's "how big is the file" slot.  The game asks for the
  * size before it opens the file, so the port reads the file twice:
  * once for the size and once for the contents. */
 void *fs_file_size(void *self, void *path, void *out, void *unused) {
     (void)self;
-    std::fprintf(stderr, "[port] file size of \"%s\"\n", (const char *)path);
+    const std::string path8 = narrow_path(path);
+    std::fprintf(stderr, "[port] file size of \"%s\"\n", path8.c_str());
     void *data = nullptr;
     int length = 0;
-    if (!nga::assets::read((const char *)path, &data, &length)) {
+    if (!nga::assets::read(path8.c_str(), &data, &length)) {
         return (void *)(intptr_t)-1;
     }
     std::free(data);
@@ -275,9 +331,10 @@ void *fs_file_size(void *self, void *path, void *out, void *unused) {
  * the game then reads through. */
 void *fs_file_open(void *self, void *path, void *out, void *unused) {
     (void)self;
+    const std::string path8 = narrow_path(path);
     void *data = nullptr;
     int length = 0;
-    if (!nga::assets::read((const char *)path, &data, &length)) {
+    if (!nga::assets::read(path8.c_str(), &data, &length)) {
         return (void *)(intptr_t)-1;
     }
     PluginFile *file = (PluginFile *)std::calloc(1, sizeof(PluginFile));
@@ -322,8 +379,8 @@ SLOT(23)
 SLOT(24)
 
 FileSystemVtable kFileSystemVtable = {
-    (void *(*)(void *))g_init_table, /* 0: the game dereferences this once more */
-    (void *(*)(void *))g_start_table, /* 1: the game dereferences this once more */
+    (void *(*)(void *))plugin_init, /* 0 */
+    (void *(*)(void *))fs_start,    /* 1 */
     fs_query_interface, /* 2 */
     fs_add_ref,         /* 3 */
     fs_release,         /* 4 */
@@ -392,23 +449,50 @@ void *FUN_000bc7d6(int flags) {
      * loaded.  The port has one plugin and it is always there, so the
      * two differ only in the count. */
     if (flags != 0) {
-        g_start_table[0] = (void *)fs_start;
-        g_init_table[0] = (void *)plugin_init;
         g_plugin_object[0] = &kFileSystemVtable;
         g_handle[0] = g_handle_table;
-        std::fprintf(stderr, "[port] handle %p table %p A0 %p A1 %p B0 %p\n",
-            (void *)g_handle, (void *)g_handle_table, (void *)g_init_table,
-            (void *)g_start_table, (void *)g_start_table[0]);
+        std::fprintf(stderr, "[port] handle %p table %p init %p start %p\n",
+            (void *)g_handle, (void *)g_handle_table,
+            (void *)g_handle_table[0], (void *)g_handle_table[1]);
     }
     return g_handle;
 }
 
 void *FUN_000bc97e(int which) {
     (void)which;
-    /* The game dereferences the result once more before calling it, so
-     * this returns a table holding the factory. */
-    static void *factory_table[1] = {(void *)plugin_factory};
-    return factory_table;
+    return (void *)plugin_factory;
+}
+
+/* The game wrapper's "open the file" method (wrapper slot 20).
+ *
+ * The original asks the descriptor for the file's size, then for the
+ * file object, and wraps that file in its own stream object.  The
+ * stream side is one of the protected SDK functions that does not
+ * decompile (FUN_000bd8ce); for now the port returns the file object
+ * itself, which has the read and size methods the caller needs. */
+void *FUN_000bc6d8(void *self, void *path, void **out, void *unused) {
+    (void)unused;
+    void *descriptor = *(void **)((char *)self + 8);
+    if (!descriptor) {
+        return (void *)(intptr_t)-1;
+    }
+    void **vtable = *(void ***)descriptor;
+    int size = 0;
+    void *rc = ((void *(*)(void *, void *, void *, void *))vtable[17])(
+        descriptor, path, &size, nullptr);
+    if ((intptr_t)rc != 0) {
+        return rc;
+    }
+    void *file = nullptr;
+    rc = ((void *(*)(void *, void *, void *, void *))vtable[20])(
+        descriptor, path, &file, nullptr);
+    if ((intptr_t)rc != 0) {
+        return rc;
+    }
+    if (out) {
+        *out = file;
+    }
+    return (void *)(intptr_t)0;
 }
 
 /* ------------------------------------------------------------------ *

@@ -39,7 +39,15 @@ replaces both.  The interface turned out to be:
   object around it;
 * the file object the descriptor returns has its own table.  The game
   uses three of its slots: `0x04` releases the file, `0x38` reads from
-  it and `0x4c` asks for its size.
+  it and `0x4c` asks for its size.  The port's file table therefore
+  has the reader at index 14 and the size at index 19, not at 15 and
+  20;
+* wrapper slot 20 is a real method in the game image, not one of the
+  tiny forwarding stubs.  It asks the descriptor for the size and then
+  for the file, and the SDK's own next step wraps the file in a stream
+  (`FUN_000bd8ce`, protected and not decompilable).  The port currently
+  returns the file object itself; the stream wrapper remains to be
+  replaced.
 
 So the organ serves:
 
@@ -52,7 +60,9 @@ So the organ serves:
 The wrapper's forwarding stubs are four to ten bytes long and the
 decompiler folded them into the function before them, so the corpus
 has no file for them.  `tools/mkforwarders.py` writes them from the
-original image's own code.
+original image's own code.  It only emits functions that end in a
+tail branch: wrapper slot 20 contains calls and real work, and
+overwriting it with a stub broke file opening.
 
 ### The vtables and the game's globals (`tools/mkglobals.py`)
 
@@ -84,14 +94,15 @@ ordinals were identified from the way the corpus calls them.
 | --- | --- | --- |
 | 31 | memcpy | four arguments, the last a flag |
 | 182 | strchr | a string and a character |
-| 187 | fread | a file, a size and a count |
-| 193 | sprintf | a buffer, a size, a format and a value |
+| 185 | strtok | a string, separators, then a null pointer |
+| 187 | fread | a file, a size and a count (probably `strtol`; see below) |
+| 193 | UTF-16 `sprintf` | a 16-bit buffer, a size, a 16-bit format and a value |
 | 216 | malloc | one size |
 | 221, 232 | rand, random | a byte with no arguments |
 | 239 | usleep | a delay in microseconds |
-| 248 | strcat | a destination and a source |
-| 259 | strcpy | a destination and a source |
-| 270 | strtok | a string it walks |
+| 248 | UTF-16 `strcat` | a 16-bit destination and source |
+| 259 | UTF-16 `strcpy` | a 16-bit destination and source |
+| 270 | UTF-16 `strlen` | a 16-bit string, returns its length |
 | 348 | fclose | a file |
 | 349 | fopen | a path and a mode |
 | 350 | fprintf | a file, a format and a value |
@@ -101,6 +112,25 @@ The corpus also reaches sixteen of these through thunks the
 decompiler could not resolve - they jump through the import address
 table, and the decompiler emitted a body that calls address 0xdd.  The
 organ provides the real functions under those names.
+
+One thunk is not what its neighbour suggests.  The image's import
+layout puts `thunk_EXT_FUN_00000168` next to ord 352 (`free`), but every
+use of it asks for the length of a C string: the result is compared
+with a buffer size, added to a pointer, or passed as a copy length.  It
+is `strlen`, and the organ implements it as `strlen`; ord 352 remains
+`free`.  The corpus also calls `libc_ord352()` with no arguments at the
+places where it frees a pooled string, which is a separate lost-argument
+defect and is still open.
+
+The game's strings are Symbian UTF-16, not narrow C strings.  The
+path formatter at `DAT_0006a124` is the bytes `25 00 73 00` (`"%s"`),
+and the destination is a 16-bit buffer.  `libc_ord193`, `248` and
+`259` therefore use 16-bit units; Linux `wchar_t` cannot stand in
+because it is 32-bit here.  `libc_ord270` returns the length of a
+16-bit string.  `libc_ord187` is still the one doubtful mapping: its
+call sites pass `(string, 0, 10)`, which looks like `strtol`, but a
+thunk also calls the same ordinal with a character argument, so the
+thunk's own ordinal needs checking before that one is switched.
 
 ### The SDK's object constructors
 
@@ -223,7 +253,9 @@ implements it.
 
 Two of the SDK's functions in the game are protected and do not
 decompile at all (`FUN_000bd34e`, the file system's "open" step, and
-`FUN_000bd658` around it); the port replaces them.
+`FUN_000bd658` around it); the port replaces them.  The wrapper's own
+open step (`FUN_000bc6d8`) is a real function, but the decompiler has
+no file for it; the port provides it in `src/organs/nga_plugin.cpp`.
 
 ### The ARM C++ ABI helpers
 

@@ -61,10 +61,12 @@ typedef uint64_t uint48;
 typedef int8_t   int3;
 typedef int16_t  int5;
 typedef int32_t  int6;
-/* Ghidra renders every indirect call through a "code *" pointer. The
+/* Ghidra renders every indirect call through a "code *" pointer.  The
+ * decompiled casts are "(code **)" for a slot and "(code *)" for a
+ * function pointer, so "code" itself must be a function type.  The
  * return type has to be a pointer, not void: many of those calls feed a
  * result to the caller, and the real return type varies per target. */
-typedef void *(*code)();
+typedef void *code();
 
 /* Symbian P.I.P.S compatibility macros used by the decompiled code.
  * CONCAT2/CONCAT22/CONCAT3 and SBORROW4 are deliberately NOT defined
@@ -291,6 +293,36 @@ def parse_defs(text):
                 arg_types.append(ctype(t))
         out[name] = (ctype(m.group("ret")), arg_types)
     return out
+
+
+# Ghidra sometimes renders the "walk to the end of a string" loop as a
+# copy back into the buffer:
+#
+#     pcVar = local;
+#     while (local[0] != '\0') {
+#         ...
+#         pcVar = pcVar + 1;
+#         local[0] = *pcVar;
+#     }
+#
+# The original ARM compares the advancing pointer, not the buffer.  The
+# decompiler's version empties the string, so restore the pointer test.
+_PATH_LOOP = re.compile(
+    r"(?P<p>[A-Za-z_]\w*)\s*=\s*(?P<local>[A-Za-z_]\w*)\s*;\s*\n"
+    r"(?P<indent>[ \t]*)while\s*\(\s*(?P=local)\s*\[0\]\s*!=\s*'\\0'\s*\)\s*\{\n"
+    r"(?P<body>(?:[^\n]*\n)*?)"
+    r"(?P=indent)  (?P=local)\s*\[0\]\s*=\s*\*(?P=p)\s*;\s*\n"
+    r"(?P=indent)\}\n"
+)
+
+
+def fix_decompiler_loops(text):
+    def repl(m):
+        return ("%s = %s;\n%swhile (*%s != '\\0') {\n%s%s}\n" %
+                (m.group("p"), m.group("local"), m.group("indent"),
+                 m.group("p"), m.group("body"), m.group("indent")))
+
+    return _PATH_LOOP.sub(repl, text)
 
 
 def main():
@@ -652,6 +684,19 @@ def main():
                 text = new_text.replace("return;", "return 0;")
             if "#include \"legacy.h\"" not in text:
                 text = '#include "legacy.h"\n' + text
+            # A code-section DAT_ is a pointer to the blob (the port
+            # copies the code section into g_text_data).  Ghidra writes
+            # "&DAT_x" when the original instruction loads the blob's
+            # address; the pointer is already that address, so the "&"
+            # would make it point at the pointer variable instead.
+            def _code_blob(m):
+                name = m.group(1)
+                if code_range and code_range[0] <= int(name[4:], 16) < code_range[0] + code_range[1]:
+                    return name
+                return m.group(0)
+
+            text = re.sub(r"&\s*(DAT_[0-9a-f]+)\b", _code_blob, text)
+            text = fix_decompiler_loops(text)
             # Ghidra's synthetic struct members ("_2_2_") name a byte at
             # a byte offset inside the containing word.
             text = re.sub(r"\b([A-Za-z_]\w*)\._([0-9]+)_[0-9]+_\b",

@@ -99,6 +99,10 @@ def main():
                 branch = "pop"
                 break
 
+        if branch is None:
+            # Not a stub: the body has calls or other work in it
+            # (FUN_000bc6d8 is the wrapper's open method).
+            continue
         if branch == "pop":
             # The tail call: the target is loaded into a register and
             # branched to after the frame is restored.

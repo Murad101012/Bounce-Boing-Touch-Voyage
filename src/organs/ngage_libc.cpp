@@ -11,6 +11,7 @@
  * reference export list does not apply.
  */
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,16 +31,68 @@ char *libc_ord182(const char *text, int character) {
     return strchr(const_cast<char *>(text), character);
 }
 
+/* ord 185: (string, separators) - the next token. */
+char *libc_ord185(char *text, const char *separators) {
+    return strtok(text, separators);
+}
+
 /* ord 187: (file, size, count) - reads from a file. */
 unsigned int libc_ord187(FILE *file, unsigned int size, unsigned int count) {
     return (unsigned int)fread(0, size, count, file);
 }
 
-/* ord 193: (buffer, size, format, ...) - formats into a buffer. */
-int libc_ord193(char *buffer, unsigned int size, const char *format, ...) {
+/* ord 193: (buffer, size, format, ...) - formats a UTF-16 buffer.
+ *
+ * The game's paths are Symbian UTF-16 strings.  The format is a UTF-16
+ * "%s" and the argument is the game's narrow string; glibc's
+ * vswprintf cannot be used directly because Linux wchar_t is 32-bit
+ * while the N-Gage's units are 16-bit. */
+static int utf16_format(uint16_t *buffer, unsigned int size,
+                        const uint16_t *format, va_list ap) {
+    unsigned int n = 0;
+    while (*format) {
+        uint16_t c = *format++;
+        if (c == '%' && *format == 's') {
+            const char *text = va_arg(ap, const char *);
+            ++format;
+            while (text && *text) {
+                if (n + 1 < size) buffer[n] = (unsigned char)*text;
+                ++n;
+                ++text;
+            }
+        } else if (c == '%' && *format == '%') {
+            ++format;
+            if (n + 1 < size) buffer[n] = '%';
+            ++n;
+        } else if (c == '%' && (*format == 'd' || *format == 'u' ||
+                                *format == 'x')) {
+            const int width = *format++;
+            char tmp[32];
+            int value;
+            if (width == 'd') value = va_arg(ap, int);
+            else value = (int)va_arg(ap, unsigned int);
+            const int len = (width == 'x')
+                ? snprintf(tmp, sizeof(tmp), "%x", (unsigned)value)
+                : snprintf(tmp, sizeof(tmp), (width == 'd') ? "%d" : "%u",
+                           value);
+            for (int i = 0; i < len; ++i) {
+                if (n + 1 < size) buffer[n] = (unsigned char)tmp[i];
+                ++n;
+            }
+        } else {
+            if (n + 1 < size) buffer[n] = c;
+            ++n;
+        }
+    }
+    if (size) buffer[n < size ? n : size - 1] = 0;
+    return (int)n;
+}
+
+int libc_ord193(uint16_t *buffer, unsigned int size,
+                const uint16_t *format, ...) {
     va_list ap;
     va_start(ap, format);
-    const int n = vsnprintf(buffer, size, format, ap);
+    const int n = utf16_format(buffer, size, format, ap);
     va_end(ap);
     return n;
 }
@@ -64,19 +117,28 @@ int libc_ord239(unsigned int microseconds) {
     return usleep(microseconds);
 }
 
-/* ord 248: (dest, src) - appends to a string. */
-char *libc_ord248(char *dest, const char *src) {
-    return strcat(dest, src);
+/* ord 248: (dest, src) - appends a UTF-16 string. */
+uint16_t *libc_ord248(uint16_t *dest, const uint16_t *src) {
+    uint16_t *out = dest;
+    while (*dest) ++dest;
+    while ((*dest++ = *src++) != 0) {}
+    return out;
 }
 
-/* ord 259: (dest, src) - copies a string. */
-char *libc_ord259(char *dest, const char *src) {
-    return strcpy(dest, src);
+/* ord 259: (dest, src) - copies a UTF-16 string. */
+uint16_t *libc_ord259(uint16_t *dest, const uint16_t *src) {
+    uint16_t *out = dest;
+    while ((*dest++ = *src++) != 0) {}
+    return out;
 }
 
-/* ord 270: (string) - walks a string, splitting it into tokens. */
-char *libc_ord270(char *text) {
-    return strtok(text, " \t\n");
+/* ord 270: (string) - length of a UTF-16 string. */
+unsigned int libc_ord270(const uint16_t *text) {
+    unsigned int length = 0;
+    if (text) {
+        while (text[length]) ++length;
+    }
+    return length;
 }
 
 /* ord 348: (file) - closes a file. */
@@ -144,11 +206,11 @@ int thunk_EXT_FUN_000000f8(unsigned int microseconds) {
     return libc_ord239(microseconds);
 }
 
-char *thunk_EXT_FUN_00000102(char *dest, const char *src) {
+uint16_t *thunk_EXT_FUN_00000102(uint16_t *dest, const uint16_t *src) {
     return libc_ord248(dest, src);
 }
 
-char *thunk_EXT_FUN_0000010e(char *dest, const char *src) {
+uint16_t *thunk_EXT_FUN_0000010e(uint16_t *dest, const uint16_t *src) {
     return libc_ord259(dest, src);
 }
 
@@ -171,6 +233,12 @@ int thunk_EXT_FUN_00000160(FILE *file, const char *format, ...) {
     return n;
 }
 
-void thunk_EXT_FUN_00000168(void *pointer) { libc_ord352(pointer); }
+/* This thunk is not ord 352.  The corpus uses it wherever it needs the
+ * length of a C string: the result is compared with a buffer size, added
+ * to a pointer, or passed as a copy length.  The import table's naming
+ * puts it next to ord 352, but the function is strlen. */
+unsigned int thunk_EXT_FUN_00000168(const char *text) {
+    return text ? (unsigned int)std::strlen(text) : 0;
+}
 
 } // extern "C"

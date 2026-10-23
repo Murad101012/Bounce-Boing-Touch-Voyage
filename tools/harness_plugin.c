@@ -53,15 +53,23 @@ int main(int argc, char **argv) {
     const int rc20 = slot20(DAT_00400140, name, &file);
     printf("open -> rc = %d, file = %p\n", rc20, file);
     /* The game's own file opener: it builds the path, asks the file
-     * system for the size and the file, and reads the bytes. */
-    extern int FUN_00069cc8(void *stream, const char *name);
+     * system for the size and the file, and reads the bytes.
+     *
+     * Its second argument is not a C string.  The game passes a string
+     * object, i.e. a pointer to the pool's integer id, so intern the
+     * leaf name first.  FUN_00064dd0 initialises the pool if needed. */
+    extern int *FUN_00064dd0(int *out, const char *text);
+    extern int FUN_00069cc8(void *stream, int *name_id);
     printf("--- the game's own file opener ---\n");
+    int name_id = -1;
+    FUN_00064dd0(&name_id, "bounce.hgr");
+    printf("interned id = %d\n", name_id);
     /* The game's callers hand the opener a stream object they have
      * already allocated; it is 0x8c bytes of their own stack. */
     unsigned char stream[0x100];
     memset(stream, 0, sizeof(stream));
-    const int rc_game = FUN_00069cc8(stream, "bounce.hgr");
-    printf("the game's file opener -> %d\n", rc_game);
+    const int rc_game = FUN_00069cc8(stream, &name_id);
+    printf("the game's file opener -> %p\n", (void *)(intptr_t)rc_game);
 
     if (rc20 == 0 && file) {
         /* The file object holds the bytes: read them through it. */

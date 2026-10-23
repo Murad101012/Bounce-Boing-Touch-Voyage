@@ -186,7 +186,13 @@ port-link: $(PORT_OBJ)/Bounce3D.stamp
 $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp $(BUILD)/globals.c \
                                  $(TOOLS)/mkglobals.py $(TOOLS)/mkforwarders.py \
                                  $(TOOLS)/mkaddrmap.py $(TOOLS)/mkstubs.py \
-                                 $(TOOLS)/mkabi.py
+                                 $(TOOLS)/mkabi.py \
+                                 $(ROOT)/src/organs/ngage_platform.cpp \
+                                 $(ROOT)/src/organs/nga_plugin.cpp \
+                                 $(ROOT)/src/organs/nga_assets.cpp \
+                                 $(ROOT)/src/organs/ngage_libc.cpp \
+                                 $(ROOT)/src/organs/nga_assets.h \
+                                 $(ROOT)/src/nga/nga.h
 	@mkdir -p $(PORT_OBJ)
 	@# Rebuild the ELF with the data words the decompiler named after
 	@# their address, so the corpus' global references resolve.

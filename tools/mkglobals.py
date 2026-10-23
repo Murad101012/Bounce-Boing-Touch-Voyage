@@ -200,6 +200,11 @@ def main():
     NOT_POINTERS = {
         "DAT_00400000", "DAT_00400058", "DAT_004000f8", "DAT_00400160",
     }
+    # A pointer the corpus adds *byte* offsets to.  Ghidra prints the
+    # offset from the original ARM instruction, so the C type must not
+    # scale it.  DAT_00400234 is the string pool: its fields are at
+    # +0x1a4 and +0x190, not +0x690 and +0x640.
+    BYTE_POINTERS = {"DAT_00400234"}
     pointer_words = set()
     for name in list(dats):
         if name in byte_sized:
@@ -282,6 +287,8 @@ def main():
             # Uninitialised, but the corpus uses it: a zeroed word.
             if name in byte_sized:
                 lines.append("uint8_t %s = 0;" % name)
+            elif name in BYTE_POINTERS:
+                lines.append("char *%s = 0;" % name)
             elif name in pointer_words:
                 lines.append("int *%s = 0;" % name)
             else:
@@ -291,6 +298,8 @@ def main():
             v = struct.unpack("<I", data[addr - db:addr - db + 4])[0]
             if name in byte_sized:
                 lines.append("uint8_t %s = 0x%02x;" % (name, v & 0xff))
+            elif name in BYTE_POINTERS:
+                lines.append("char *%s = (char *)0x%08x;" % (name, v))
             elif name in pointer_words:
                 lines.append("int *%s = (int *)0x%08x;" % (name, v))
             else:
@@ -326,6 +335,8 @@ def main():
             if db + ds <= addr < bss_end:
                 if name in byte_sized:
                     fh.write("extern uint8_t %s;\n" % name)
+                elif name in BYTE_POINTERS:
+                    fh.write("extern char *%s;\n" % name)
                 elif name in pointer_words:
                     fh.write("extern int *%s;\n" % name)
                 else:
@@ -333,6 +344,8 @@ def main():
             elif db <= addr < db + ds:
                 if name in byte_sized:
                     fh.write("extern uint8_t %s;\n" % name)
+                elif name in BYTE_POINTERS:
+                    fh.write("extern char *%s;\n" % name)
                 elif name in pointer_words:
                     fh.write("extern int *%s;\n" % name)
                 else:

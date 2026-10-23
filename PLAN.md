@@ -52,13 +52,16 @@ it". The compiler and linker become the work-list generator.
 | Engine interface map | **done** — 99 classes, 171 vtables, the frame loop and the platform API |
 | Port skeleton | **done** — `make port` builds an SDL2 window with the 176×208 RGB565 framebuffer |
 | Vtables and globals | **done** — 132 vtables and 312 globals rebuilt for the port (`tools/mkglobals.py`) |
-| Plugin subsystem | **working** — the game's own loader reaches the port's file system; the file's size and the open both work |
-| Organ replacement | in progress — the file system works; the OS layer (`SysNGI`) is next |
+| Plugin subsystem | **working** — the game's own loader, wrapper and opener reach the port's file system; the wide path is converted, the size/open work, and a read returns `hgrf` |
+| Organ replacement | in progress — the file system works; its protected stream wrapper and the OS layer (`SysNGI`) are next |
 | Corpus defect, class 1 | **the lost first argument.**  A function that initialises the object in `r0` and returns `r0` unchanged loses its parameter in the decompilation, because the decompiler cannot see that `r0` survives the call.  ~80 call sites of `FUN_00064d78` are affected.  The first one (in the file opener) is fixed; the rest need the same treatment, propagated up the call chain |
-| Next organ | the C++ standard library - the game uses Symbian's STLport through seven `libstdcpp` ordinals; the host's libstdc++ provides the same API |
+| Next organ | the OS layer (`SysNGI`/`CRuntime`), then the C++ standard library - the game uses Symbian's STLport through seven `libstdcpp` ordinals |
 | C library | **done** - the fifteen libc ordinals identified from their use and provided by the organ, including the sixteen unresolved thunks |
-| Corpus defect, class 2 | **the lost pointer type.**  A `DAT_` the corpus uses as a pointer was declared as a word, so `ptr + 0x1a4` became integer arithmetic and the code read the wrong place.  The generator now decides the type from how the corpus uses the name |
+| Corpus defect, class 2 | **the lost pointer type.**  A `DAT_` the corpus uses as a pointer was declared as a word, so scalar C addition scaled by the pointee.  `DAT_00400234` is the string pool and needs *byte* offsets; `tools/mkglobals.py` now has a `BYTE_POINTERS` set for such names |
 | Corpus defect, class 3 | the same lost-argument shape, one level down: the string pool's own constructor is called without its object, so the repair has to be propagated up the call chain rather than applied one call site at a time |
+| Corpus defect, class 4 | **the miscast function pointer.**  `typedef void *(*code)()` made `(**(code **)slot)()` a double dereference; it must be a function type, `typedef void *code()` |
+| Corpus defect, class 5 | **the rewritten string loop.**  Ghidra turns the walk over a path into `local[0] = *pc`, which empties the string; `tools/mklegacy.py` restores the advancing-pointer test |
+| Corpus defect, class 6 | **the code-blob address.**  A code-section `DAT_` is already a pointer into the copied text; `&DAT_x` made it point at the pointer variable.  The generator now drops the `&` for those names |
 | SDK constructors | **done** - the two SDK constructors now hand the object out, and all 121 call sites read the result |
 
 ### The scaffold, concretely
@@ -66,7 +69,7 @@ it". The compiler and linker become the work-list generator.
 `tools/mklegacy.py` turns the corpus into a compilable C project:
 
 * placeholder types → real C types (`undefined4` → `uint32_t`, `code` → a
-  pointer-returning function pointer, …);
+  pointer-returning function *type*, …);
 * one prototype per function, taken from the definitions themselves so
   declarations and definitions cannot disagree;
 * every `void` function becomes `void *`, so both value uses and statement
@@ -78,9 +81,9 @@ it". The compiler and linker become the work-list generator.
   `CARRY4`, …) — 480 call sites — declared and stubbed in `pseudo_ops.c`;
 * Symbian P.I.P.S macros (`SLOAD*`/`SSTORE*`) provided.
 
-Remaining errors are 554, in five small classes: Ghidra struct-field
-synthetics (`->_2_2_`), cross-function `LAB_` references, a few undeclared
-symbols, and pointer/integer operand mismatches. Each is a one-line fix.
+The generator now builds all 2,057 objects with zero errors.  The remaining
+work is no longer compile errors; it is the defect classes above and the
+missing organs.
 
 ---
 
