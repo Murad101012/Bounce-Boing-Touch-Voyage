@@ -97,9 +97,11 @@ int libc_ord193(uint16_t *buffer, unsigned int size,
     return n;
 }
 
-/* ord 216: (size) - allocates. */
-void *libc_ord216(unsigned int size) {
-    return malloc(size);
+/* ord 216: (time_t *) - the current time.  The corpus loses the return
+ * type, but every call site either ignores it or passes the struct tm
+ * from ord 216's companion to strftime. */
+time_t libc_ord216(time_t *out) {
+    return time(out);
 }
 
 /* ord 221: a random byte. */
@@ -187,16 +189,11 @@ unsigned int thunk_EXT_FUN_000000be(FILE *file, unsigned int size,
     return libc_ord187(file, size, count);
 }
 
-int thunk_EXT_FUN_000000d8(char *buffer, unsigned int size, const char *format,
-                            ...) {
-    va_list ap;
-    va_start(ap, format);
-    const int n = vsnprintf(buffer, size, format, ap);
-    va_end(ap);
-    return n;
+struct tm *thunk_EXT_FUN_000000d8(const time_t *time_value) {
+    return localtime(time_value);
 }
 
-void *thunk_EXT_FUN_000000dc(unsigned int size) { return libc_ord216(size); }
+void *thunk_EXT_FUN_000000dc(unsigned int size) { return malloc(size); }
 
 int thunk_EXT_FUN_000000e8(void) { return libc_ord221(); }
 
@@ -219,18 +216,19 @@ void *thunk_EXT_FUN_00000154(void *dest, const void *src, unsigned int count,
     return libc_ord31(dest, src, count, flag);
 }
 
-int thunk_EXT_FUN_0000015c(FILE *file) { return libc_ord348(file); }
+char *thunk_EXT_FUN_0000015c(char *text, unsigned long argument) {
+    if (argument < 0x10000) {
+        return strchr(text, (int)argument);
+    }
+    return strcat(text, (const char *)argument);
+}
 
 FILE *thunk_EXT_FUN_0000015e(const char *path, const char *mode) {
     return libc_ord349(path, mode);
 }
 
-int thunk_EXT_FUN_00000160(FILE *file, const char *format, ...) {
-    va_list ap;
-    va_start(ap, format);
-    const int n = vfprintf(file, format, ap);
-    va_end(ap);
-    return n;
+char *thunk_EXT_FUN_00000160(char *dest, const char *src) {
+    return strcpy(dest, src);
 }
 
 /* This thunk is not ord 352.  The corpus uses it wherever it needs the

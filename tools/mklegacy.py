@@ -745,6 +745,7 @@ def main():
                 text = ("\n".join(
                     f"static void {l}_cb(void) {{ }}" for l in as_value)
                     + "\n") + text
+
             # A constructor call that passed an object: the port
             # hands the object out, so the result has to be read.
             for ctor in CONSTRUCTOR_FIXUPS:

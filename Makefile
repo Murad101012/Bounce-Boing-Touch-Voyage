@@ -37,7 +37,7 @@ DEC_DIRS   := $(addprefix $(DECOMPILED)/,$(E32_BASES:=))
 export JAVA_HOME
 export GHIDRA_INSTALL_DIR := $(GHIDRA)
 
-.PHONY: all extract sis elf rtti decompile legacy legacy-link port-link harness port reference ghidra clean distclean check
+.PHONY: all extract sis elf rtti decompile legacy legacy-link port-link harness boot port reference ghidra clean distclean check
 
 all: decompile
 
@@ -113,7 +113,8 @@ $(DECOMPILED)/%/INDEX.tsv: $(ELFDIR)/%.elf $(ELFDIR)/%.rtti.json $(ROOT)/ghidra-
 # arguments, and the corpus contains no floating point literals.
 LEGACY     := $(BUILD)/legacy
 LEGACY_OBJ := $(BUILD)/legacy-obj
-CCFLAGS    := -std=gnu17 -m32 -funsigned-char -fno-strict-aliasing -O0 -w \
+CCFLAGS    := -std=gnu17 -m32 -funsigned-char -fno-strict-aliasing -O0 \
+              -fno-stack-protector -w \
               -Wno-int-conversion -Wno-incompatible-pointer-types \
               -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
 
@@ -191,6 +192,7 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp $(BUILD)/globals.c \
                                  $(ROOT)/src/organs/nga_plugin.cpp \
                                  $(ROOT)/src/organs/nga_assets.cpp \
                                  $(ROOT)/src/organs/ngage_libc.cpp \
+                                 $(ROOT)/src/organs/nga_runtime.cpp \
                                  $(ROOT)/src/organs/nga_assets.h \
                                  $(ROOT)/src/nga/nga.h
 	@mkdir -p $(PORT_OBJ)
@@ -226,13 +228,19 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp $(BUILD)/globals.c \
 	      */000cc*_libpthread_ord1.c|*/000cc*_libpthread_ord12.c|*/000cc*_libpthread_ord21.c) continue;; \
 	      # The C library the organ provides for real. \
 	      *libc_ord*) continue;; \
+	      # The ARM soft-float conversions the game imports through \
+	      # its C++ runtime. \
+	      *libstdcpp_ord*) continue;; \
+	      # The runtime factory and time services are provided by the \
+	      # runtime organ. \
+	      */000cc*_libm_ord*) continue;; \
 	      # The ARM C++ ABI helpers are provided by the generated glue. \
 	      */000cc*_dfpaeabi_ord*|*/000cc*_drtaeabi_ord*) continue;; \
 	      # The plugin loader and the protected SDK file system step \
 	      # did not decompile; the organ provides them. \
 	      */000bc7d6_*|*/000bc97e_*|*/000bd34e_*|*/000bd658_*) continue;; \
 	      # The SDK's object constructors, which the organ provides. \
-	      */00064d78_*|*/00064d8c_*) continue;; \
+	      */00064d78_*|*/00064d8c_*|*/00064dc4_*) continue;; \
 	    esac; \
 	    $(CC) $(CCFLAGS) -I$(LEGACY) -c $$f -o $(PORT_OBJ)/`basename $$f .c`.o \
 	        2>>$(PORT_OBJ)/errors.txt || true; \
@@ -257,6 +265,8 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp $(BUILD)/globals.c \
 	    -o $(PORT_OBJ)/nga_assets.o
 	@$(CXX) -m32 $(PORT_CFLAGS) -c $(PORT_DIR)/organs/ngage_libc.cpp \
 	    -o $(PORT_OBJ)/ngage_libc.o
+	@$(CXX) -m32 $(PORT_CFLAGS) -c $(PORT_DIR)/organs/nga_runtime.cpp \
+	    -o $(PORT_OBJ)/nga_runtime.o
 	@# The corpus defines a few symbols twice (the same function emitted
 	@# under two names by the decompiler); let the linker pick one.
 	@$(CC) -m32 -no-pie -Wl,--unresolved-symbols=ignore-all \
@@ -272,6 +282,16 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp $(BUILD)/globals.c \
 # A harness for the port's plugin layer: it calls the game's own plugin
 # bootstrap and asks the file system for one of the game's assets.
 harness: $(BUILD)/harness
+
+# A harness that boots the game's own GameMain through the runtime organ.
+boot: $(BUILD)/boot-harness
+
+$(BUILD)/boot-harness: $(PORT_OBJ)/Bounce3D.stamp $(TOOLS)/harness_boot.c
+	@$(CC) $(CCFLAGS) -I$(LEGACY) -c $(TOOLS)/harness_boot.c \
+	    -o $(PORT_OBJ)/harness_boot.o
+	@$(CC) -m32 -no-pie -Wl,--unresolved-symbols=ignore-all \
+	    -Wl,--allow-multiple-definition $(PORT_OBJ)/*.o -o $@ \
+	    -lstdc++ -lm 2>/dev/null || true
 
 $(BUILD)/harness: $(PORT_OBJ)/Bounce3D.stamp $(TOOLS)/harness_plugin.c
 	@$(CC) $(CCFLAGS) -I$(LEGACY) -c $(TOOLS)/harness_plugin.c \

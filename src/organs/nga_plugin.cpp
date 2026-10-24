@@ -509,12 +509,12 @@ void *FUN_000bc6d8(void *self, void *path, void **out, void *unused) {
  * ------------------------------------------------------------------ */
 
 void *FUN_00064d78(void) {
-    void *object = std::calloc(1, 0x100);
+    void *object = std::calloc(1, 0x200);
     return object;
 }
 
 void *FUN_00064d8c(void) {
-    void *object = std::calloc(1, 0x100);
+    void *object = std::calloc(1, 0x200);
     return object;
 }
 

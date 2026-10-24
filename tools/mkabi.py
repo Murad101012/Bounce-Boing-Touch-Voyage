@@ -39,15 +39,7 @@ IMPLEMENT = {
     "__aeabi_memclr": "    return memset(dst, 0, n);\n",
     "__aeabi_memclr4": "    return memset(dst, 0, 4);\n",
     "__aeabi_memclr8": "    return memset(dst, 0, 8);\n",
-    "__aeabi_idivmod": """    int q = n / d;
-    if (rem) {
-        *rem = n % d;
-    }
-    if (quo) {
-        *quo = q;
-    }
-    return 0;
-""",
+    "__aeabi_idivmod": "    return (void *)(n / d);\n",
     "__aeabi_uidivmod": """    unsigned int q = n / d;
     if (rem) {
         *rem = n % d;
@@ -154,6 +146,16 @@ IMPLEMENT = {
     }
     return mem;
 """,
+    "__aeabi_vec_new3": """    void *mem = alloc(n * sz + pad);
+    int i;
+    if (mem == 0) {
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        ctor((char *)mem + i * sz);
+    }
+    return mem;
+""",
     "__cxa_vec_new3": """    void *mem = calloc(n ? n : 1, sz);
     int i;
     for (i = 0; i < n; i++) {
@@ -164,11 +166,9 @@ IMPLEMENT = {
 }
 
 HELPERS = {
-    # The game passes the destructor before the constructor, the other
-    # way round from the ARM runtime's own helper.
     "__ngage_vec_ctor": ("void *",
-        "void *obj, int n, int sz, void (*dtor)(void *), void (*ctor)(void *, void *)",
-        "obj, n, sz, dtor, ctor"),
+        "void *obj, int n, int sz, void (*ctor)(void *, void *), void (*dtor)(void *)",
+        "obj, n, sz, ctor, dtor"),
     "__aeabi_memcpy": ("void *", "void *dst, void *src, unsigned int n", "dst, src, n"),
     "__aeabi_memcpy2": ("void *", "void *dst, void *src", "dst, src"),
     "__aeabi_memcpy4": ("void *", "void *dst, void *src", "dst, src"),
@@ -178,7 +178,7 @@ HELPERS = {
     "__aeabi_memclr": ("void *", "void *dst, unsigned int n", "dst, n"),
     "__aeabi_memclr4": ("void *", "void *dst", "dst"),
     "__aeabi_memclr8": ("void *", "void *dst", "dst"),
-    "__aeabi_idivmod": ("void *", "int n, int d, int *rem, int *quo", "n, d, rem, quo"),
+    "__aeabi_idivmod": ("void *", "int n, int d", "n, d"),
     "__aeabi_uidivmod": ("void *", "unsigned int n, unsigned int d, unsigned int *rem, unsigned int *quo",
                          "n, d, rem, quo"),
     "__aeabi_ldivmod": ("void *", "long long n, long long d, long long *rem, long long *quo",
@@ -216,6 +216,8 @@ HELPERS = {
     "__cxa_vec_new2": ("void *", "int n, int sz, void (*ctor)(void *, void *), void (*dtor)(void *)",
                        "n, sz, ctor, dtor"),
     "__cxa_vec_new": ("void *", "int n, int sz, void (*ctor)(void *, void *)", "n, sz, ctor"),
+    "__aeabi_vec_new3": ("void *", "unsigned int n, unsigned int sz, unsigned int pad, void (*ctor)(void *), void (*dtor)(void *), void *(*alloc)(unsigned int), void (*dealloc)(void *)",
+                         "n, sz, pad, ctor, dtor, alloc, dealloc"),
     "__cxa_vec_new3": ("void *", "int n, int sz, void (*ctor)(void *, void *), void (*dtor)(void *), void *cookie",
                        "n, sz, ctor, dtor, cookie"),
     # The double precision floating point helpers.
@@ -311,6 +313,9 @@ DRTAEABI_OVERRIDE = {
 
 DFPAEABI_OVERRIDE = {
     8: "__cxa_throw",
+    # The corpus labels this thunk dfpaeabi_ord20, but the import
+    # slot it jumps through holds drtaeabi ordinal 135.
+    20: "__aeabi_idivmod",
     41: "__cxa_allocate_exception",
     3: "__aeabi_memcpy",
     27: "__aeabi_memmove",

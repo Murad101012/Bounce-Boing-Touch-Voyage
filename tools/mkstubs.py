@@ -36,6 +36,11 @@ ORGAN_ORDINALS = (
     "libc_ord", "libstdcpp_ord",
 )
 
+# The N-Gage runtime: the organ implements the factory and the clock.
+RUNTIME_ORDINALS = (
+    "libm_ord31", "libm_ord44", "libm_ord146", "libm_ord148",
+)
+
 # The SDK's allocator: the organ implements these for real.
 ALLOCATOR_ORDINALS = (
     "libpthread_ord1", "libpthread_ord12", "libpthread_ord21",
@@ -67,6 +72,8 @@ def main():
         if not IMPORT_NAME.match(symbol):
             continue
         if symbol.startswith(ORGAN_ORDINALS):
+            continue
+        if symbol in RUNTIME_ORDINALS:
             continue
         if symbol in ALLOCATOR_ORDINALS:
             continue

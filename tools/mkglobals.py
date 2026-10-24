@@ -31,6 +31,35 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e32parse as E
 
+# Function pointer tables the automatic scan cannot see because the
+# target functions are too small for the decompiler corpus.
+MANUAL_TEXT_PATCHES = {
+    0x000f06c4: "FUN_0005a370",
+    0x000f06c8: "FUN_0005a374",
+}
+MANUAL_TEXT_DECLS = (
+    "void FUN_0005a370(void);",
+    "void *FUN_0005a374(void *);",
+    "void *port_loading_screen_init(void *, void *);",
+    "void *port_loading_screen_noop(void *);",
+)
+
+# A code-section table the automatic scanner stops early on because a
+# slot names a function the corpus does not contain.
+MANUAL_VTABLES = {
+    "PTR_LoadingScreenScene__vfunc_0_000f0460": [
+        "LoadingScreenScene__vfunc_0",
+        "LoadingScreenScene__vfunc_1",
+        "port_loading_screen_init",
+        "LoadingScreenScene__vfunc_3",
+        "LoadingScreenScene__vfunc_4",
+        "LoadingScreenScene__vfunc_5",
+        "LoadingScreenScene__vfunc_6",
+        "port_loading_screen_noop",
+        "port_loading_screen_noop",
+    ],
+}
+
 
 def load_corpus(corpus_dir):
     """Address -> the function the corpus defines there."""
@@ -111,6 +140,9 @@ def main():
             tail = re.search(r"_([0-9a-f]{6,8})$", name)
             if tail:
                 ptrs[name] = int(tail.group(1), 16)
+    # The manual tables below replace the scanner's partial version.
+    for name in MANUAL_VTABLES:
+        ptrs.pop(name, None)
 
     # A DAT_ that is not word aligned, or that has a neighbour one
     # byte away, is a byte-sized flag rather than a word.  The
@@ -190,6 +222,12 @@ def main():
                       ", ".join(slots) if slots else "0"))
         lines.append("")
 
+    for name, slots in MANUAL_VTABLES.items():
+        lines.append("void *const %s[%d] = {%s};" %
+                     (name, len(slots),
+                      ", ".join("(void *)%s" % slot for slot in slots)))
+        lines.append("")
+
     # ---- the words ---------------------------------------------------
     # A DAT_ the corpus uses as a pointer is one: the game's own
     # variables hold pointers, and the corpus does pointer arithmetic
@@ -263,10 +301,14 @@ def main():
     lines.append("")
     lines.append("/* The tables in the code section, and the port's own")
     lines.append("   functions that take their place. */")
+    for decl in MANUAL_TEXT_DECLS:
+        lines.append(decl)
     lines.append("struct TextPatch { unsigned int offset; void *target; };")
     lines.append("static const struct TextPatch kTextPatches[] = {")
     for off, sym in patches:
         lines.append("    {0x%08x, (void *)%s}," % (off * 4, sym))
+    for addr, sym in sorted(MANUAL_TEXT_PATCHES.items()):
+        lines.append("    {0x%08x, (void *)%s}," % (addr - cb, sym))
     lines.append("};")
     lines.append("")
     lines.append("void port_patch_text_data(void)")
@@ -358,6 +400,10 @@ def main():
         fh.write("\n")
         for name in sorted(ptrs):
             fh.write("extern void *const %s[%d];\n" % (name, slot_counts[name]))
+        for name, slots in MANUAL_VTABLES.items():
+            fh.write("extern void *const %s[%d];\n" % (name, len(slots)))
+        fh.write("\nvoid *port_loading_screen_init(void *, void *);\n")
+        fh.write("void *port_loading_screen_noop(void *);\n")
         fh.write("\n#endif\n")
 
     print("globals: %d vtables, %d words (%d in the data section)" %

@@ -140,6 +140,27 @@ void *libpthread_ord12(int size) {
     return std::malloc((size_t)size);
 }
 
+/* The C++ runtime's soft-float conversions. */
+void *libstdcpp_ord453(int value) {
+    return bits((float)value);
+}
+
+void *libstdcpp_ord450(int value) {
+    return bits((double)value);
+}
+
+void *libstdcpp_ord986(unsigned int value) {
+    return bits((double)value);
+}
+
+void *libstdcpp_ord988(unsigned int value) {
+    return bits((float)value);
+}
+
+void *libstdcpp_ord990(unsigned long long value) {
+    return bits((float)value);
+}
+
 /* BBVdl is the game's own helper library, and it carries the double
  * precision versions of the same operations. */
 void *BBVdl_ord1(double a, double b) {
