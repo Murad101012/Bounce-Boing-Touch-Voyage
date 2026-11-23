@@ -1,0 +1,45 @@
+dll	ordinal	name	signature	handler	status	evidence
+BBVdl	1	release?	unknown	ctx->r0 = 0	emulated	C113D/C1149 cleanup calls
+BBVdl	3	create_object?	unknown	hle_alloc(4)	emulated	0x5BE60, 0xC10AF, 0xC10ED
+BBVdl	4	get_export?	(void *object, const char *name)	HLE_CALL_BASE + id*8	emulated	boot 0x5BE78; C108C 0xC10BB/0xC1105
+libc	31	memcpy?	(void *dst, const void *src, size_t n)	byte copy	emulated	handler copies n bytes
+libc	216	time?	time_t *out	time(NULL)	emulated	writes 32-bit host time
+libc	221	malloc?	(void *p)	bytes=ctx->r0; hle_alloc(bytes)	emulated	allocation handler
+libc	340	sprintf	(char *dst, const char *fmt, ...)	guest_sprintf	emulated	C108C formats "1".."6" with "%d"; names now resolve
+libc	352	free?	unknown	ctx->r0 = 0	stub	non-zero result would break cleanup
+libc	397	tanf	(float)	float tanf(float)	emulated	verified differential handler
+libpthread	12	setstacksize?	unknown	ctx->r0 = 0	stub	pthread attr path
+libpthread	21	pthread_create	(pthread_t*, attr*, start, arg)	register/synchronous call	emulated	0x4F1E8; guest 0x4E910
+libstdcpp	986	free?	unknown	ctx->r0 = 0	stub	paired with 990/992 alloc
+libstdcpp	990	alloc?	(size_t)	hle_alloc	emulated	operator new path
+libstdcpp	992	alloc?	(size_t)	hle_alloc	emulated	operator new path
+drtaeabi	135	uidivmod	(uint32_t num, uint32_t den)	quotient/remainder	emulated	ARM EABI helper
+drtaeabi	143	vector ctor?	(dst, count, size, ctor)	call ctor per element	emulated	guest callback path
+drtaeabi	144	vector dtor?	unknown	no-op	emulated	ARM EABI helper
+drtaeabi	146	memcpy?	(dst, src, n)	byte copy	emulated	ARM EABI helper
+drtaeabi	147	memcpy?	(dst, src, n)	byte copy	emulated	ARM EABI helper
+drtaeabi	167	memcpy?	(dst, src, n)	byte copy	emulated	ARM EABI helper
+drtaeabi	177	malloc?	(size_t)	hle_alloc	emulated	ARM EABI helper
+drtaeabi	194	vector ctor?	(dst, count, size, ctor)	call ctor per element	emulated	guest callback path
+drtaeabi	200	vector new?	(count, size, padding, ctor)	allocate/call ctor	emulated	guest callback path
+drtrvct2_2	28	__ARM_switch8	(index in r3, lr table)	HLE switch8	emulated	0xCC6BC and many callers
+dfpaeabi	20	dmul	(double, double)	product in r0/r1	emulated	0x6660C acc*10 in FUN_000662E4; was mislabeled udivmod
+dfpaeabi	25	float to int	(float)	int32	emulated	ARM EABI helper
+dfpaeabi	29	fmul	(float, float)	product	emulated	ARM EABI helper
+dfpaeabi	37	fmul?	(float, float)	product	emulated	not yet distinguished from fdiv
+dfpaeabi	42	int to float	(uint32_t)	float	emulated	signedness unverified
+libm	67	fadd	(float, float)	sum	emulated	ARM EABI helper
+libz	5	strncmp?	(const char*, const char*, size_t)	byte compare	emulated	0x65604 suffix check via FUN_0006558C
+libc	350	strcmp (not fprintf)	(const char*, const char*)	byte compare	emulated	0x6F4E8+ format chain; manual port thunk 0x15e proves strcmp
+libc	401	tolower	(int)	lowercase	emulated	0x6F4CC extension lowercase in FUN_0006F484
+libc	364	strncmp (as libz_ord5)	(const char*, const char*, size_t)	byte compare	emulated	0x65604 suffix check in FUN_0006558C
+libc	348	strchr-or-strcat (as thunk 0x15c)	(char*, arg)	dispatched by arg size	emulated	0x65F94 .ntx append in FUN_00065EF8
+libpthread	1	free	(void*)	no-op	emulated	manual port allocator trio
+libpthread	12	malloc OR setstacksize	shape-dispatched	alloc or no-op	emulated	.prs parser malloc vs 0x4F1B0 attr path (r0>=0x10000000)
+libpthread	21	calloc OR pthread_create	shape-dispatched	alloc or sync guest call	emulated	0x4F1E8 thread shape (handle+r2=code) vs allocator shape (small r0)
+euser	613	pthread_create	(handle, attr, start, arg)	synchronous guest call	emulated	0x4F160 spawns FUN_0004E910 loader
+libc	191	isspace (as thunk 0xBE)	(int)	ASCII whitespace test	emulated	0x6DAC4 .prs comment stripper; always-0 caused fatal format recursion
+libc	402	toupper	(int)	ASCII uppercase	emulated	0x65D0C token normalize in FUN_00065C8C; missing killed .prs parse
+libc	185	isdigit (as thunk 0xB8)	(int)	ASCII digit test	emulated	0x665CC digit scan in FUN_000662E4; missing zeroed every parsed number
+dfpaeabi	2	u64 compare (flags)	(u64, u64)	APSR N/Z/C/V; regs preserved	emulated	0x66638 clamp in FUN_000662E4; caller branches on C/Z directly
+dfpaeabi	3	u64 compare (flags)	(u64, u64)	APSR N/Z/C/V; regs preserved	emulated	0x66620 clamp in FUN_000662E4; caller branches on C/Z directly
