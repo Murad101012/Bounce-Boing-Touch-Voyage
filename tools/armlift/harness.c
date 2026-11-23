@@ -883,6 +883,21 @@ static void guest_utf16_sprintf(Context *ctx, uint32_t dest, uint32_t size, uint
 }
 
 static void hle_import(Context *ctx, const ImportInfo *import) {
+    if (getenv("HLE_LIBM_TRACE")) {
+        if (!strcmp(import->dll, "libm") && import->ordinal == 4) {
+            uint32_t p = ctx->r[9];
+            union { double d; uint64_t u; } v; v.u = 0;
+            for (int i = 0; i < 8; i++) v.u |= (uint64_t)host_read8(ctx, p + i) << (8 * i);
+            char s[33]; int i; for (i = 0; i < 32; i++) { uint8_t c = host_read8(ctx, p + i); if (c < 32 || c > 126) break; s[i] = (char)c; } s[i] = 0;
+            union { double d; uint64_t u; } a; a.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+            fprintf(stderr, "libm4: r9=0x%08X [r9]=%g asstr=\"%s\" arg=%g lr=0x%08X\n", p, v.d, s, a.d, ctx->r[14]);
+        }
+        if (!strcmp(import->dll, "libm") && import->ordinal == 122) {
+            union { double d; uint64_t u; } a, b;
+            a.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0]; b.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+            fprintf(stderr, "libm122: a=%g b=%g lr=0x%08X\n", a.d, b.d, ctx->r[14]);
+        }
+    }
     if (!strcmp(import->dll, "runtime") && import->ordinal == 10) { hle_factory(ctx); return; }
     if (!strcmp(import->dll, "runtime") && import->ordinal == 11) {
         hle_time_us += 16667;
@@ -1138,23 +1153,89 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
         ctx->r[1] = denominator ? numerator % denominator : 0;
         return;
     }
+    if (!strcmp(import->dll, "libm")) {
+        union { double d; uint64_t u; } x, y, r;
+        if (import->ordinal == 122) {
+            /* pow: strtod exponent scaling calls pow(10.0, exp) at
+               0x66794/0x66FAC/0x66B48 (always exp=0.0 in the .prs files,
+               so the scale is a 1.0 no-op there). */
+            x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+            y.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+            r.d = pow(x.d, y.d);
+            ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+            return;
+        }
+        if (import->ordinal == 4) {
+            /* fabs (single double arg; r2/r3 dead at both call sites):
+               the NEG path of FUN_000662E4 returns -libm4(magnitude).
+               fabs is the only single-arg candidate exact for every
+               input (floor/trunc/round corrupt negative fractions);
+               all observed calls pass 1.0. */
+            x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+            r.d = fabs(x.d);
+            ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+            return;
+        }
+    }
     if (!strcmp(import->dll, "dfpaeabi")) {
         union { float f; uint32_t u; } a, b;
+        union { double d; uint64_t u; } x, y, r;
         switch (import->ordinal) {
+        case 8: {
+            /* d2iz (decomp mislabels it as a throw at 6e354's call site
+               0xCC554 because the same name appears in error paths — but
+               those go through the 0xCC5F4 trampoline, which is
+               drtaeabi_ord191, not this). Truncates toward zero. */
+            x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+            ctx->r[0] = (uint32_t)(int32_t)x.d;
+            return;
+        }
+        case 41: {
+            /* i2d (int32 in r0 to double in r0/r1): the second half of
+               6e354's integer round-trip check. */
+            ctx->r[1] = 0;
+            r.d = (double)(int32_t)ctx->r[0];
+            ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+            return;
+        }
+        case 1: {
+            /* dcmpeq (decomp BBVdl_ord1/ord9 family): Z=1 iff equal. 6e354
+               uses moveq after it to accept the int only on exact
+               round-trip. N/C follow the natural order; only Z is consumed. */
+            x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+            y.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+            ctx->n = (x.d < y.d) ? 1 : 0;
+            ctx->z = (x.d == y.d) ? 1 : 0;
+            ctx->c = (x.d >= y.d) ? 1 : 0;
+            return;
+        }
+        case 12: {
+            /* dadd: the digit accumulator in strtod FUN_000662E4
+               (0x66744: acc = acc + digit-double). Unhandled it zeroed
+               every parsed value, tripping every range check. */
+            union { double d; uint64_t u; } x, y, r;
+            x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+            y.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+            r.d = x.d + y.d;
+            ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+            return;
+        }
         case 2:
         case 3: {
-            /* Unsigned 64-bit compare (decomp BBVdl_ord1/ord3): the double
-               parser FUN_000662E4 clamps against +-DBL_MAX through here and
-               branches on C/Z directly (bls/bhi/bhs with no intervening
-               cmp), so the contract is flag-setting, like a CMP pair. r0-r3
-               are preserved: no observed caller uses a return value. */
+            /* Reversed-operand unsigned subtract with flag result (decomp
+               BBVdl_ord1/ord3): FUN_000662E4 passes (acc, bound) but the
+               digit switch at 0x66698 is reachable only via bhi@0x6663C
+               and the normal path falls through bls@0x66624 — both demand
+               flags as if computing (bound - acc): C = no borrow. The
+               forward (acc-bound) form dead-ends every parse at the
+               finalizer, which is exactly the observed stall. */
             uint64_t x = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
             uint64_t y = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
-            uint64_t r = x - y;
+            uint64_t r = y - x;
             ctx->n = (uint8_t)(r >> 63);
             ctx->z = (r == 0);
-            ctx->c = (x >= y);
-            ctx->v = (uint8_t)((((x ^ y) & (x ^ r)) >> 63) & 1u);
+            ctx->c = (y >= x);
+            ctx->v = (uint8_t)((((y ^ x) & (y ^ r)) >> 63) & 1u);
             return;
         }
         case 20: {
@@ -1503,9 +1584,36 @@ int main(int argc, char **argv) {
     }
 
     printf("run: 0x%08X thumb=%u budget=%u\n", start & ~1u, ctx.thumb, budget);
-    active_context = &ctx;
-    code(&ctx);
-    active_context = NULL;
+    long rounds = 1;
+    if (getenv("NGA_BUDGET_ROUNDS")) { rounds = atol(getenv("NGA_BUDGET_ROUNDS")); if (rounds < 1) rounds = 1; }
+    /* The host stack (and with it the guest call chain) is gone whenever
+       code() returns, but the guest stack in memory still holds every
+       return address: each resumed function returns to its guest caller
+       via r15, so re-dispatching from r15 reconstructs the chain. */
+    long refills = 0;
+    for (long iter = 0; ; iter++) {
+        active_context = &ctx;
+        code(&ctx);
+        active_context = NULL;
+        if (ctx.exit == EXIT_BUDGET && refills + 1 < rounds) {
+            refills++;
+            ctx.budget = (int32_t)budget;
+            ctx.exit = EXIT_NONE;
+            printf("resume: refill %ld pc=0x%08X\n", refills + 1, ctx.r[15] & ~1u);
+            fflush(stdout);
+        } else if (ctx.exit == EXIT_BUDGET) {
+            break;
+        } else if (ctx.exit == EXIT_NONE && ctx.r[15] != RETURN_SENTINEL &&
+                   iter < 1000000) {
+            /* Leaf returned to its guest caller: keep going. Anything else
+               (UNWIND, sentinel) ends the run exactly as before. */
+        } else {
+            break;
+        }
+        uint32_t key2 = (ctx.r[15] & ~1u) | ctx.thumb;
+        code = host_lookup(&ctx, key2);
+        if (!code) { fprintf(stderr, "resume: no code at 0x%08X\n", ctx.r[15]); break; }
+    }
     if (getenv("NGA_DUMP_END") && hle_framebuffer) dump_framebuffer_png(&ctx, 9999);
     printf("stop: exit=%u thumb=%u budget=%d hle=%d n=%u z=%u c=%u v=%u\n",
            ctx.exit, ctx.thumb, ctx.budget, harness.hle_count, ctx.n, ctx.z, ctx.c, ctx.v);

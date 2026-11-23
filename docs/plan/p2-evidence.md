@@ -255,3 +255,28 @@ the boot + early loading screen only; full 1-2 minute captures have to
 wait for the loader gate. Wall-clock time() is now pinned
 (`NGA_FIXED_TIME`, default fixed) after runs diverged on it — required
 for reproducible debugging; restore a real clock with boot offset in P4.
+
+## 2026-11-23 — .prs integer tail fixed, first Loading capture, stall found
+
+- Slot table beats labels: raw slot bytes show `0xCC558=dfpaeabi#8`
+  (not 41) and `0xCC5F8=drtaeabi#191` (not dfpaeabi#8). Trust raw slots.
+- `FUN_0006E354` is a double→int round-trip check: `ord8=d2iz`,
+  `ord41=i2d`, `ord1=dcmpeq` (Z iff equal), `moveq` takes the int.
+  Verified live: 30.0→30, 1000.0→1000. The error-path "throw" is
+  drtaeabi_ord191 (still unhandled/no-op), never dfpaeabi_ord8.
+- `libm_ord122=pow` (exponent scaling, always exp=0.0 in the .prs set),
+  `libm_ord4=fabs` (NEG path returns `-fabs(magnitude)`; all observed
+  calls pass 1.0, i.e. the four `CONSTANT -1` fields).
+- Harness now refills an exhausted budget and re-dispatches from r15
+  (`NGA_BUDGET_ROUNDS`, guest stack holds the return chain), because one
+  INT32_MAX round (~1250 ticks) cannot cover loading. 8 rounds ≈ 17B
+  guest insns ≈ 654 frames; 16 rounds ≈ 34B ≈ 1283 frames.
+- Visual proof: splash → PEGI 3+ → Loading screen with advancing bar,
+  saved under `tmp/fb-seq/` (0.2 s spacing). Loader opens 40 files
+  (splashes, fonts, localization, load_*, icons, menu_*, bounce.prs,
+  particle_bounce.ntx) then goes silent while vfunc4 keeps drawing
+  Loading: with the synchronous pthread model, `hle_call_guest`
+  restores exit/budget and swallows a mid-loader budget exhaustion, so
+  the main thread spins on the gate. Next: resumable guest calls
+  (or per-tick loader slices) instead of wider budgets.
+- Temp, env-gated only: `HLE_LIBM_TRACE` in harness.c.
