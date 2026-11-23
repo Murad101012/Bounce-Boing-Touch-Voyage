@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <math.h>
 
@@ -414,9 +415,7 @@ static void fb_chunk(FILE *f, const char *type, const uint8_t *data, size_t len)
     for (size_t i = 0; i < len; i++) c = fb_crc_table[(c ^ data[i]) & 0xFF] ^ (c >> 8);
     fb_put32(f, c ^ 0xFFFFFFFFu);
 }
-static void dump_framebuffer_png(Context *ctx, int frame_no) {
-    char path[64];
-    snprintf(path, sizeof(path), "tmp/fb-%d.png", frame_no);
+static void dump_framebuffer_png_to(Context *ctx, const char *path) {
     FILE *f = fopen(path, "wb");
     if (!f) { fprintf(stderr, "fb dump: cannot open %s\n", path); return; }
     static const uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
@@ -467,6 +466,11 @@ static void dump_framebuffer_png(Context *ctx, int frame_no) {
     fb_chunk(f, "IEND", NULL, 0);
     fclose(f);
     fprintf(stderr, "fb dump: %s\n", path);
+}
+static void dump_framebuffer_png(Context *ctx, int frame_no) {
+    char path[64];
+    snprintf(path, sizeof(path), "tmp/fb-%d.png", frame_no);
+    dump_framebuffer_png_to(ctx, path);
 }
 static void call_telephony_bind(Context *ctx) {
     if (ctx->r[1]) for (int i = 0; i < 32; i++) host_write8(ctx, ctx->r[1] + (uint32_t)i, 0);
@@ -895,7 +899,12 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
         return;
     }
     if (!strcmp(import->dll, "libc") && import->ordinal == 216) {
-        uint32_t value = (uint32_t)time(NULL);
+        /* Fixed timestamp for deterministic replays. The loader thread's
+           fate (fault vs unwind) varied run to run; wall-clock time() is
+           the only nondeterministic input, so pin it while debugging.
+           P4 can restore a real clock with a fixed boot offset. */
+        const char *fixed = getenv("NGA_FIXED_TIME");
+        uint32_t value = fixed ? (uint32_t)strtoul(fixed, NULL, 0) : 1767225600u;
         if (ctx->r[0]) guest_write32(ctx->r[0], value);
         ctx->r[0] = value;
         return;
@@ -1321,6 +1330,21 @@ static Code host_lookup(Context *ctx, uint32_t address) {
             dump_done = 1;
             if (hle_framebuffer) dump_framebuffer_png(ctx, dump_blits);
             else fprintf(stderr, "fb dump: no framebuffer yet\n");
+        }
+    }
+    if (getenv("NGA_DUMP_SEQ")) {
+        /* Frame sequence: dump every Nth vfunc4 tick into tmp/fb-seq/.
+           One tick = 33.3ms game time, so N=6 gives 0.2s spacing. */
+        static int seq_tick;
+        static int seq_no;
+        static int seq_made;
+        int step = atoi(getenv("NGA_DUMP_SEQ"));
+        if (aligned == 0x3B034u && step > 0 && ++seq_tick % step == 0 && hle_framebuffer) {
+            char path[64];
+            if (!seq_made) { mkdir("tmp/fb-seq", 0755); seq_made = 1; }
+            snprintf(path, sizeof(path), "tmp/fb-seq/fb-%05d.png", ++seq_no);
+            dump_framebuffer_png_to(ctx, path);
+            fprintf(stderr, "fb seq: %s (tick %d)\n", path, seq_tick);
         }
     }
     for (uint32_t i = 0; i < recomp_entry_count; i++) {

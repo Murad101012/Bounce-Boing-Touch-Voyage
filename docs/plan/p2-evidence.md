@@ -243,3 +243,15 @@ white patterned background with the orange/blue N-Gage logo, correct
 colors. Proves the NTX decode, 2D blitter, dims, stride, and surface
 binding end to end. Tick-based capture was too early (ticks run ahead
 of the first draw); blit-count and end-of-run triggers work.
+
+`NGA_DUMP_SEQ=N` dumps every Nth vfunc4 tick to `tmp/fb-seq/fb-%05d.png`
+(N=6 is 0.2s of game time at 33.3ms/tick). Two hard limits found while
+capturing: (1) each frame's software blits cost ~2M guest instructions,
+so a 2.1B budget caps a single run at a few hundred ticks; (2) budgets
+above ~9M let the loader thread reach its known `.prs` error path and
+fault, while small budgets cut the thread early (exit swallowed) and the
+main loop keeps drawing the loading screen. Net: per-run captures cover
+the boot + early loading screen only; full 1-2 minute captures have to
+wait for the loader gate. Wall-clock time() is now pinned
+(`NGA_FIXED_TIME`, default fixed) after runs diverged on it — required
+for reproducible debugging; restore a real clock with boot offset in P4.
