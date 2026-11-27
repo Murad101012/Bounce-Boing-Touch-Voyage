@@ -54,9 +54,14 @@ $(PARTS)/part3_Game.sis: $(NGAGE) $(TOOLS)/ngage_extract.py
 # Parse the SISX container and write out the embedded game files.
 sis: $(SISGAME)/Bounce3D.exe
 
-$(SISGAME)/Bounce3D.exe: $(PARTS)/part3_Game.sis $(TOOLS)/sisparse.py
+$(SISGAME)/Bounce3D.exe: $(PARTS)/part3_Game.sis $(TOOLS)/sisparse.py $(TOOLS)/repair_hgr.py
 	@mkdir -p $(SISGAME)
 	python3 $(TOOLS)/sisparse.py $(PARTS)/part3_Game.sis $(SISGAME)
+	python3 $(TOOLS)/repair_hgr.py --sis $(PARTS)/part3_Game.sis --write $(SISGAME)
+
+.PHONY: repair-hgr
+repair-hgr: $(PARTS)/part3_Game.sis $(TOOLS)/repair_hgr.py
+	python3 $(TOOLS)/repair_hgr.py --sis $(PARTS)/part3_Game.sis --write $(SISGAME)
 
 # -------------------------------------------------------------------- elf --
 # E32Image -> ELF32 ARM so Ghidra can analyse it, with import stubs and
