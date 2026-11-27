@@ -12,3 +12,5 @@ roms/
 
 # Scratch space: downloads, intermediate files, experiment output.
 tmp/
+tools/armlift/target/
+

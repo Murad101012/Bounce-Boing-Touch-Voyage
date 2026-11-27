@@ -280,3 +280,41 @@ for reproducible debugging; restore a real clock with boot offset in P4.
   the main thread spins on the gate. Next: resumable guest calls
   (or per-tick loader slices) instead of wider budgets.
 - Temp, env-gated only: `HLE_LIBM_TRACE` in harness.c.
+
+## 2026-11-23 — loader completes: ord6 compare, nanosleep pump, gate +0x9b=1
+
+- Root cause of the two failing check-id validations (expected `0xF14E4`/
+  marker 4, reader returned file bytes): the `.hgr` camera-chunk loop
+  exited after 1 of 2 cameras, so the tag read landed mid-chunk on
+  `Camera02`'s name (`00 08 43 61`). The loop exits early because
+  `dfpaeabi_ord6` at `8E510` left C clear (our HLE was a no-op `r0=0`):
+  C=0 falls through, clobbers the loop counter with a `63E1C` pointer,
+  and the bound check fails. Device-correct behavior needs C=1 there.
+- `dfpaeabi_ord6` is the reversed-operand sibling of ord5
+  (C=(r1>=r0)): the 8E510 site needs C=1 for field>=lower-bound, and
+  1282/1377 observed ord6 sites are `(x, 0)` zero-checks, meaningless
+  under a forward reading (always true). ord5 stays forward
+  (8CBAC scene check + 83C90 min/max evidence unchanged).
+- All 10 `.hgr` chunk tags now verify (`00`–`09`, 0 mismatches) and tag
+  `04` reads at file offset 26772 as authored.
+- Second stall was a single-threaded deadlock, not missing data: the
+  worker's `3B8A4` spin-waits (`nanosleep`, libc_248) for scene+0x61==0,
+  which only vfunc4 clears at state 6, but vfunc4 ticks only on the main
+  thread, which is blocked inside the synchronous nested worker call.
+  Fix: `libc_248` pumps the loading scene's vfunc4 (bounded; `hle_call_guest`
+  saves/restores regs) as a stand-in for the concurrent main thread, and
+  nested `hle_call_guest` refills an exhausted budget (max 3) so the loader
+  thread can finish instead of dying at INT32_MAX with the main spin unseen.
+- `FUN_0004e37c` now runs all stages through `4E4A4` and the game reaches
+  the main-loop wait at `0x30338`; no fault, deterministic end state
+  (`hle=293757`, identical across runs and across the probe cleanup).
+- Post-loading frames are black/static (61 identical dumps): nothing is
+  drawn yet because drawing needs the main loop, which waits on the OS
+  layer (events/vsync at `0x30328`–`0x30358`). That is P4 work.
+- Contracts: `dfpaeabi_ord5` (forward) and `ord6` (reversed) plus
+  `libc_248` (nanosleep + vfunc4 pump) rows appended to
+  `tools/armlift/imports_contract.tsv`.
+- All session TEMP probes removed (generated code + harness); kept only
+  the ord6 handler, the 248 pump, nested refills, and the scene stash.
+  Remaining known risk: `drtaeabi_ord191` (C++ throw) is still a no-op
+  fallthrough — dormant (no throws observed since the tags pass).

@@ -4,6 +4,9 @@
 #include <cstring>
 #include <ctime>
 
+extern char *DAT_00400134;
+extern "C" void *FUN_0005b630(int sysngi);
+
 namespace {
 
 struct Object {
@@ -263,16 +266,37 @@ Object g_audio_stream = {(void *)g_audio_stream_vtable, 1, 0x801};
 
 Object g_other[8];
 unsigned int g_other_count = 0;
-intptr_t runtime_frames = -1;
-intptr_t frame_count = 0;
+intptr_t runtime_ms = -1;
+struct timespec boot_start;
+bool boot_started = false;
+intptr_t idle_count = 0;
+bool focus_sent = false;
 
 void idle_pump(void *, void *state, void *wakeup, void *, void *, void *) {
     (void)state;
     (void)wakeup;
-    ++frame_count;
-    if (runtime_frames >= 0 && frame_count >= runtime_frames) {
-        std::fprintf(stderr, "[port] stopping after %ld frames\n",
-                     (long)frame_count);
+    ++idle_count;
+    if (!focus_sent && DAT_00400134) {
+        focus_sent = true;
+        if (*(int *)(DAT_00400134 + 0x20)) {
+            FUN_0005b630((int)DAT_00400134);
+        } else {
+            *(unsigned char *)(DAT_00400134 + 0x19) = 1;
+        }
+    }
+    if (runtime_ms < 0) return;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (!boot_started) {
+        boot_start = now;
+        boot_started = true;
+        return;
+    }
+    intptr_t elapsed = (intptr_t)(now.tv_sec - boot_start.tv_sec) * 1000
+        + (now.tv_nsec - boot_start.tv_nsec) / 1000000;
+    if (elapsed >= runtime_ms) {
+        std::fprintf(stderr, "[port] stopping after %ld ms (%ld idle calls)\n",
+                     (long)elapsed, (long)idle_count);
         std::_Exit(0);
     }
 }
@@ -329,6 +353,13 @@ extern "C" void *port_loading_screen_noop(void *self) {
     return self;
 }
 
+extern "C" void *port_attraction_scene_set_app(void *self, void *app) {
+    if (self) {
+        *(void **)((char *)self + 8) = app;
+    }
+    return self;
+}
+
 extern "C" void *port_renderer_create() {
     return g_fake_renderer;
 }
@@ -348,8 +379,8 @@ int libm_ord146(uint32_t id, void **out) {
     static bool initialized = false;
     if (!initialized) {
         initialized = true;
-        const char *frames = std::getenv("NGA_BOOT_FRAMES");
-        if (frames) runtime_frames = std::strtol(frames, nullptr, 0);
+        const char *ms = std::getenv("NGA_BOOT_MS");
+        if (ms) runtime_ms = std::strtol(ms, nullptr, 0);
         connect_objects();
     }
     if (!out) return -1;
@@ -394,6 +425,20 @@ void *libc_ord72(void) {
 void *FUN_00064dc4(void *object) {
     if (object) *(uint32_t *)object = 0xffffffffu;
     return object;
+}
+
+extern "C" void port_animation_frame_ctor(void *object) {
+    (void)object;
+}
+
+extern "C" void *FUN_000d0af4(void *object);
+
+/* The deleting destructor at 0xd0adc: the corpus only has the
+ * non-deleting body at 0xd0af4, so provide the wrapper here. */
+extern "C" void FUN_000d0adc(void *object) {
+    if (!object) return;
+    FUN_000d0af4(object);
+    std::free(object);
 }
 
 }

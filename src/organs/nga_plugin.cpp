@@ -44,7 +44,7 @@ struct FileSystemVtable {
     void *(*query_interface)(void *self, uint32_t id, void **out);
     uint32_t (*add_ref)(void *self);
     uint32_t (*release)(void *self);
-    void *(*slot5)(void *self);
+    void *(*slot5)(void *self, void *path, void *b, void *c);
     void *(*slot6)(void *self, void *a, void *b, void *c);
     void *(*slot7)(void *self, void *a, void *b, void *c);
     void *(*read_file)(void *self, void *name, void *bytes, void *size);
@@ -81,7 +81,7 @@ std::string narrow_path(const void *path) {
     const uint16_t *units = (const uint16_t *)path;
     unsigned int count = 0;
     unsigned int ascii = 0;
-    for (; count < 32; ++count) {
+    for (; count < 4096; ++count) {
         const uint16_t c = units[count];
         if (!c) break;
         if ((c & 0xff00) == 0) ++ascii;
@@ -159,9 +159,11 @@ uint32_t fs_release(void *self) {
     return (uint32_t)--fs->refcount;
 }
 
-void *fs_slot5(void *self) {
-    (void)self;
-    return (void *)nga::assets::root();
+/* Slot 5 starts a directory search.  The game passes the Symbian
+ * path in the second argument and expects zero for success. */
+void *fs_slot5(void *self, void *path, void *b, void *c) {
+    (void)self; (void)path; (void)b; (void)c;
+    return nullptr;
 }
 
 int fs_read_file(void *self, const char *name, void **bytes, int *size) {
@@ -267,6 +269,34 @@ void *plugin_file_read(PluginFile *self, void *buffer, void *count_arg,
     return (void *)(intptr_t)count;
 }
 
+/* The stream read slot the game's wrapper calls: the count is in/out
+ * and the return value is a status code. */
+void *plugin_file_read_stream(PluginFile *self, void *buffer,
+                              void *count_ptr, void *unused) {
+    (void)unused;
+    if (!count_ptr) {
+        return (void *)(intptr_t)-1;
+    }
+    int count = *(int *)count_ptr;
+    if (!self || !self->data || count <= 0) {
+        *(int *)count_ptr = 0;
+        return nullptr;
+    }
+    const int left = self->size - self->position;
+    if (left <= 0) {
+        *(int *)count_ptr = 0;
+        return nullptr;
+    }
+    if (count > left) {
+        count = left;
+    }
+    std::memcpy(buffer, (const char *)self->data + self->position,
+                (size_t)count);
+    self->position += count;
+    *(int *)count_ptr = count;
+    return nullptr;
+}
+
 void *plugin_file_size(PluginFile *self, void *a, void *b, void *c) {
     (void)a; (void)b; (void)c;
     return self ? (void *)(intptr_t)self->size : nullptr;
@@ -286,7 +316,7 @@ const PluginFileVtable kPluginFileVtable = {
     plugin_file_stub,   /* 5 */
     plugin_file_stub,   /* 6 */
     plugin_file_stub,   /* 7 */
-    plugin_file_stub,   /* 8 */
+    plugin_file_read_stream, /* 8 (0x20): read */
     plugin_file_stub,   /* 9 */
     plugin_file_stub,   /* 10 */
     plugin_file_stub,   /* 11 */
@@ -298,6 +328,7 @@ const PluginFileVtable kPluginFileVtable = {
     plugin_file_stub,   /* 17 */
     plugin_file_stub,   /* 18 */
     plugin_file_size,   /* 19 (0x4c): size */
+    plugin_file_stub,   /* 20 (0x50): close */
 };
 
 /* The table the game reaches through the plugin handle.  The game's
@@ -352,6 +383,15 @@ void *fs_file_open(void *self, void *path, void *out, void *unused) {
     return (void *)(intptr_t)0;
 }
 
+/* The working directory: the game copies this UTF-16 string into its
+ * file-search object.  The port resolves every name through the asset
+ * organ, so the value only has to be a valid empty root. */
+void *fs_slot6(void *self, void *a, void *b, void *c) {
+    static const uint16_t root[] = {'\\', 0};
+    (void)self; (void)a; (void)b; (void)c;
+    return (void *)root;
+}
+
 /* Every slot reports its own number, so the calls the game makes can
  * be read off the log. */
 #define SLOT(n) \
@@ -361,7 +401,6 @@ void *fs_file_open(void *self, void *path, void *out, void *unused) {
         return nullptr; \
     }
 
-SLOT(6)
 SLOT(7)
 SLOT(9)
 SLOT(10)
@@ -385,7 +424,7 @@ FileSystemVtable kFileSystemVtable = {
     fs_add_ref,         /* 3 */
     fs_release,         /* 4 */
     fs_slot5,           /* 5: the path */
-    fs_slot_6, fs_slot_7, fs_read_file_slot,
+    fs_slot6, fs_slot_7, fs_read_file_slot,
     fs_slot_9, fs_slot_10, fs_slot_11, fs_slot_12,
     fs_slot_13, fs_slot_14, fs_slot_15, fs_slot_16,
     fs_file_size,        /* 17: the file's size */

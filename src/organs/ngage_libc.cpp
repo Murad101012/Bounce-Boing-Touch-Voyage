@@ -10,6 +10,8 @@
  * They are not the ROM's libc - the phone shipped its own - so the
  * reference export list does not apply.
  */
+#include <cctype>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -104,14 +106,14 @@ time_t libc_ord216(time_t *out) {
     return time(out);
 }
 
-/* ord 221: a random byte. */
-int libc_ord221(void) {
-    return rand() & 0xff;
+/* ord 221: (character) - lower-case conversion. */
+int libc_ord221(int character) {
+    return std::tolower((unsigned char)character);
 }
 
-/* ord 232: a random byte, from the other generator. */
-int libc_ord232(void) {
-    return random() & 0xff;
+/* ord 232: (character) - upper-case conversion. */
+int libc_ord232(int character) {
+    return std::toupper((unsigned char)character);
 }
 
 /* ord 239: (microseconds) - waits. */
@@ -132,6 +134,37 @@ uint16_t *libc_ord259(uint16_t *dest, const uint16_t *src) {
     uint16_t *out = dest;
     while ((*dest++ = *src++) != 0) {}
     return out;
+}
+
+/* ord 390: (squared length) - the float square root.  The game passes
+ * and receives the IEEE-754 bit pattern because the whole corpus uses the
+ * soft-float ABI. */
+uint32_t libc_ord390(uint32_t bits) {
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    value = std::sqrt(value);
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+/* ord 397: (angle) - tangent.  The camera builders pass half the
+ * field of view and then divide by the result. */
+uint32_t libc_ord397(uint32_t bits) {
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    value = std::tan(value);
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+/* ord 440: (tangent) - arc tangent.  The camera constructor converts
+ * the far-plane ratio back into an angle and doubles it. */
+uint32_t libc_ord440(uint32_t bits) {
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    value = std::atan(value);
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
 }
 
 /* ord 270: (string) - length of a UTF-16 string. */
@@ -180,13 +213,17 @@ void libc_ord352(void *pointer) {
  * and the function behind that ordinal from the way the corpus uses it.
  * ------------------------------------------------------------------ */
 
-char *thunk_EXT_FUN_000000b8(const char *text, int character) {
-    return libc_ord182(text, character);
+/* Import thunk 0xb8 is a one-argument ctype predicate, not strchr. */
+int thunk_EXT_FUN_000000b6(int character) {
+    return std::isalpha((unsigned char)character) != 0;
 }
 
-unsigned int thunk_EXT_FUN_000000be(FILE *file, unsigned int size,
-                                    unsigned int count) {
-    return libc_ord187(file, size, count);
+int thunk_EXT_FUN_000000b8(int character) {
+    return std::isdigit((unsigned char)character) != 0;
+}
+
+int thunk_EXT_FUN_000000be(int character) {
+    return std::isspace((unsigned char)character) != 0;
 }
 
 struct tm *thunk_EXT_FUN_000000d8(const time_t *time_value) {
@@ -195,9 +232,15 @@ struct tm *thunk_EXT_FUN_000000d8(const time_t *time_value) {
 
 void *thunk_EXT_FUN_000000dc(unsigned int size) { return malloc(size); }
 
-int thunk_EXT_FUN_000000e8(void) { return libc_ord221(); }
+int thunk_EXT_FUN_000000e8(const void *left, const void *right,
+                            unsigned int count) {
+    return memcmp(left, right, count);
+}
 
-int thunk_EXT_FUN_000000ee(void) { return libc_ord232(); }
+int thunk_EXT_FUN_000000ee(void *value) {
+    (void)value;
+    return 0;
+}
 
 int thunk_EXT_FUN_000000f8(unsigned int microseconds) {
     return libc_ord239(microseconds);
@@ -223,8 +266,13 @@ char *thunk_EXT_FUN_0000015c(char *text, unsigned long argument) {
     return strcat(text, (const char *)argument);
 }
 
-FILE *thunk_EXT_FUN_0000015e(const char *path, const char *mode) {
-    return libc_ord349(path, mode);
+/* The game uses this import wherever it compares two C strings,
+ * including the resource extension checks.  It is strcmp, not fopen. */
+int thunk_EXT_FUN_0000015e(const char *left, const char *right) {
+    if (!left || !right) {
+        return left ? 1 : (right ? -1 : 0);
+    }
+    return std::strcmp(left, right);
 }
 
 char *thunk_EXT_FUN_00000160(char *dest, const char *src) {

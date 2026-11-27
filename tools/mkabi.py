@@ -146,12 +146,14 @@ IMPLEMENT = {
     }
     return mem;
 """,
-    "__aeabi_vec_new3": """    void *mem = alloc(n * sz + pad);
+    "__aeabi_vec_new3": """    void *mem = calloc(n ? n : 1, sz);
     int i;
+    (void)pad;
+    (void)dtor;
     if (mem == 0) {
         return 0;
     }
-    for (i = 0; i < n; i++) {
+    for (i = 0; i < n && ctor; i++) {
         ctor((char *)mem + i * sz);
     }
     return mem;
@@ -379,6 +381,26 @@ def main():
         for ordinal in ordinals:
             name = (DFPAEABI_OVERRIDE.get(ordinal) if lib == "dfpaeabi"
                     else DRTAEABI_OVERRIDE.get(ordinal))
+            if name is None and lib == "dfpaeabi" and ordinal == 1:
+                # __aeabi_cfcmple-style flag compare: CF=1 when a <= b.
+                # The callers branch directly on the flags, so keep the
+                # comparison in the flags and also return the predicate.
+                out.write("/* dfpaeabi#1: __aeabi_cfcmple-style float compare */\n")
+                out.write("__asm__(\n")
+                out.write('".text\\n"\n')
+                out.write('".globl dfpaeabi_ord1\\n"\n')
+                out.write('".type dfpaeabi_ord1,@function\\n"\n')
+                out.write('"dfpaeabi_ord1:\\n"\n')
+                out.write('"  movd 4(%esp), %xmm0\\n"\n')
+                out.write('"  movd 8(%esp), %xmm1\\n"\n')
+                out.write('"  ucomiss %xmm0, %xmm1\\n"\n')
+                out.write('"  cmc\\n"\n')
+                out.write('"  setb %al\\n"\n')
+                out.write('"  movzbl %al, %eax\\n"\n')
+                out.write('"  ret\\n"\n')
+                out.write('".size dfpaeabi_ord1, .-dfpaeabi_ord1\\n"\n')
+                out.write(");\n\n")
+                continue
             if name is None and lib == "dfpaeabi":
                 spec = DFPAEABI_GUESS.get(ordinal)
                 if spec is not None:

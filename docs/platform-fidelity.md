@@ -31,8 +31,9 @@ extern char display_buffer_rgb565[];
 > point.  Its 3D arithmetic is **IEEE-754 single precision**, and the game
 > itself contains no floating point instructions at all: every float
 > operation is delegated to the platform's maths API
-> (`ngiutil#14` = multiply, `runtime#12` = add, `ngiutil#13` = subtract,
-> `ngiutil#17` = divide, `runtime#11` = float to int).  The identity matrix
+> (`ngiutil#14` = multiply, `runtime#12` = add, `ngiutil#13` = divide,
+> `ngiutil#17` = divide-family, `runtime#10` = float to int32,
+> `runtime#11` = float to int16).  The identity matrix
 > is stored as three `0x3F800000` words, i.e. `1.0f`.  See
 > [formats/n-gage2-platform.md](formats/n-gage2-platform.md).
 

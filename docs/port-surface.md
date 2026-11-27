@@ -49,9 +49,12 @@ Function symbols referenced: 1749
 | `libpthread` | 11 | threads |
 | `libz` | 1 | zlib, for the compressed assets |
 
-The 231 `drtaeabi` entries are the ARM C++ ABI (`__aeabi_*`) and the three
-`drtrvct2_2` ones are the ARM runtime's vector helpers; on a modern
-toolchain these are provided by libstdc++ and libgcc, so they need no work.
+The 231 `drtaeabi` entries are the ARM C++ ABI (`__aeabi_*`). The five
+`drtrvct2_2` entries are mostly ARM runtime helpers; ordinal 28 is
+`__ARM_switch8`, which dispatches through a byte table next to its return
+address and is implemented in the recompilation harness. On a modern toolchain
+these are provided by libstdc++ and libgcc, so they need no work in the native
+port.
 
 The `runtime`/`ngiutil`/`ArenaEnv` nine are the only genuinely
 N-Gage-specific code, and all of them are float arithmetic plus a tick

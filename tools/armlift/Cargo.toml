@@ -1,0 +1,14 @@
+[package]
+name = "armlift"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "E32 frontend for the 3dsrecomp ARM lifter"
+
+[dependencies]
+recomp-arm = { path = "vendor/3dsrecomp" }
+
+[[bin]]
+name = "armlift"
+path = "src/main.rs"

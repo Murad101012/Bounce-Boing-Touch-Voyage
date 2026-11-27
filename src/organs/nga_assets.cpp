@@ -36,8 +36,20 @@ bool read(const char *name, void **data, int *length) {
         return false;
     }
 
-    const std::string path = std::string(root()) + "/" + leaf;
+    std::string path = std::string(root()) + "/" + leaf;
     FILE *fh = std::fopen(path.c_str(), "rb");
+    if (!fh) {
+        /* Texture names in the scripts still carry their authoring
+         * extension; the shipped mobile assets are NTX files. */
+        const size_t dot = leaf.find_last_of('.');
+        if (dot != std::string::npos &&
+            (leaf.compare(dot, std::string::npos, ".tga") == 0 ||
+             leaf.compare(dot, std::string::npos, ".TGA") == 0)) {
+            const std::string alt = leaf.substr(0, dot) + ".ntx";
+            path = std::string(root()) + "/" + alt;
+            fh = std::fopen(path.c_str(), "rb");
+        }
+    }
     if (!fh) {
         return false;
     }

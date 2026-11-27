@@ -188,25 +188,29 @@ modern toolchain supplies that runtime.
 
 ## Port plan
 
-See `PLAN.md` for the staged plan: complete the corpus, then swap the
-internal organs (Symbian OS → POSIX, ARM C++ runtime → modern toolchain,
-Nokia's N3D engine → OpenGL, N-Gage audio/input/file I/O → modern
-equivalents).
+The active plan is **static ARM32 recompilation plus HLE**, in the style of
+LAS Recomp and the BOTW Android port. The game's ARM code is translated ahead
+of time into C and compiled natively; the original 32-bit data layout, vtables
+and asset loaders are preserved in a guest address space; Symbian/N-Gage
+services are replaced by HLE.
 
-### The compilable scaffold
+See [`PLAN.md`](PLAN.md) for the short plan and
+[`docs/plan/`](docs/plan/README.md) for the detailed architecture, lifter,
+graphics, workflow, tooling, layout and risk documents. The previous manual
+decompilation plan is archived at
+[`docs/plan/archive/manual-decomp-plan.md`](docs/plan/archive/manual-decomp-plan.md).
 
-`tools/mklegacy.py` turns the decompiled corpus into a compilable 32-bit C
-project, which is the base the port is built on:
+The decompiled corpus remains useful as a map and as fallback evidence. Its
+scaffold is still built by:
 
 ```bash
 make legacy        # -> build/legacy/  and  build/legacy-obj/
 ```
 
-1,982 of 2,057 game functions compile as-is. The reasons that works: the
-corpus contains **zero** floating point literals, so every value is
-integer-typed and the x86-64 SysV ABI passes arguments exactly like ARM
-AAPCS; and the original is 32-bit, so the scaffold is built with `-m32` to
-keep pointers 32-bit.
+but it is no longer the intended runtime. The key graphics finding is that
+`NRenderer16_2000afc0.dll` is a software rasterizer and imports only three
+`scppnwdl` pixel-layer functions, so the renderer can be recompiled with a very
+small host boundary.
 
 ## Asset formats still to decode
 

@@ -8,13 +8,23 @@ they have to be done.
 `make port-link` links the corpus with the organs and reports what is
 still missing, so the list stays honest.
 
+## Current boot status
+
+The latest harness run reaches the splash-screen texture lookups and then
+crashes while constructing animation-property vector elements
+(`FUN_000ce844` via `FUN_000d5d20`).  The next milestone is
+`FUN_0004e37c` setting the loader-ready byte at manager `+0x9b`.
+[porting-playbook.md](porting-playbook.md) has the current stack, the
+constructor/vector mismatch behind it, and the debug recipe.
+
 ## Done
 
 ### The N-Gage platform maths (`src/organs/ngage_platform.cpp`)
 
 The nine functions the game imports from `runtime`, `ngiutil` and
 `ArenaEnv`, plus the three double precision helpers the game ships in
-its own `BBVdl` library.  All of them are float arithmetic or a timer.
+its own `BBVdl` library.  All of them are float arithmetic or
+float-to-integer conversion; there is no platform timer.
 See [formats/n-gage2-platform.md](formats/n-gage2-platform.md).
 
 The calling convention is soft float: the game has no floating point
@@ -152,6 +162,16 @@ writes `r0` between the function's entry and the constructor call,
 the constructor is being handed the caller's own `r0`, and the
 function has to use its parameter.
 
+**Current gap.**  Some constructors that the port treats as allocating
+are called by the ARM vector helper `drtaeabi#146` (`__aeabi_vec_new3`)
+as if they were in-place element constructors.  `FUN_000ce750` is the
+current example: it allocates through the port's `FUN_00064d78` and
+returns the new object, while the vector helper calls it once per element
+and discards the result.  The vector elements are therefore uninitialised,
+which crashes the animation-property copy in `FUN_000ce844`.  See the
+playbook before changing this; the two constructor conventions have to be
+separated deliberately.
+
 ### The ARM C++ runtime
 
 The game links the N-Gage's own build of the ARM C++ runtime, which
@@ -164,7 +184,7 @@ arguments the corpus passes:
 | 135 | `__cxa_vec_cctor` | object, source, count, size, constructor, destructor |
 | 143 | `__aeabi_vec_ctor_nocookie_nocookie` | object, count, size, constructor, destructor |
 | 144 | `__aeabi_vec_ctor_nocookie_nodtor` | object, count, size, constructor |
-| 146 | `__aeabi_vec_new3` | count, size, constructor, destructor, cookie |
+| 146 | `__aeabi_vec_new3` | count, element size, padding, constructor, destructor, allocator, deallocator |
 | 155 | `__cxa_begin_catch` | exception |
 | 198 | `__cxa_atexit` | function, object |
 
@@ -172,7 +192,9 @@ The vector constructors are the ones that matter: the game's own
 string pool registers its destructor through one of them.  The game
 passes the **destructor before the constructor**, the other way round
 from the ARM runtime's own helper, and the generator follows the
-game.
+game.  `drtaeabi#146` also receives only the first four arguments at
+some loader call sites, so the generated helper must not depend on the
+allocator/deallocator arguments being present.
 
 The generated glue only took effect once the port build stopped
 regenerating the corpus' own stubs for these ordinals: the stubs and
@@ -204,7 +226,11 @@ whole corpus touch the Symbian window API, so this is small:
 * the screen (176x208, RGB565),
 * the sound.
 
-Replaced by the SDL2 host in `src/host/`.
+**Status: not started.**  The current harness uses a dummy renderer that
+reports success but draws nothing, plus simplified file/timing stubs, so
+the engine can finish loading without a window or GPU.  Replacing these
+with the SDL2 host in `src/host/` is the next major phase after the loader
+milestone.
 
 ### The plugin subsystem
 

@@ -28,15 +28,21 @@ precision floats** passed in general purpose registers: the game contains
 no VFP instructions at all, so the platform DLLs do every floating point
 operation.
 
+> **Corrected 2026-10-28.** `runtime#10` is not a timer. It converts a
+> soft-float value in `eax` to a 32-bit integer; the old timestamp reading
+> came from decompiled calls that discarded the argument. See
+> [../porting-playbook.md](../porting-playbook.md) for the current boot
+> context.
+
 | symbol | signature | meaning | evidence |
 |--------|-----------|---------|----------|
 | `runtime#9`  | `(double, double)` | double-precision formatting helper | called with `DBL_MAX` (`0x7FEFFFFFFF...`) as the second double inside the number formatter `FUN_000662e4` |
-| `runtime#10` | `() -> int` | tick / millisecond timer | 224 call sites, always zero-argument, result compared against a stored timestamp with a 10..20 unit window |
+| `runtime#10` | `(float) -> int32` | **float-to-int32 conversion** | 224 call sites; `FUN_0008cbac` feeds it the `1.0f` perspective-correction value, and other sites use the result as an array index or percentage. Earlier "tick timer" reading was wrong. |
 | `runtime#11` | `(float) -> int16` | float to integer conversion | used by `FUN_00061cb8` to narrow a float into a short/byte |
 | `runtime#12` | `(float, float) -> float` | **add** | `FUN_00079350` sums four products into one value |
-| `ngiutil#13` | `(float, float) -> float` | **subtract** | called as `1.0f - t` with `t` clamped to `[0,1]` |
+| `ngiutil#13` | `(float, float) -> float` | **divide** | `FUN_000181fc` computes ratios; earlier "subtract" reading was wrong |
 | `ngiutil#14` | `(float, float) -> float` | **multiply** | `FUN_00079350` computes `a[i] * b[i]` for a 4x4 matrix times vector |
-| `ngiutil#17` | `(float, float) -> float` | **divide** | `FUN_000181fc` computes ratios and normalises by `1.0f` |
+| `ngiutil#17` | `(float, float) -> float` | divide-family; distinction from #13 unresolved | 51 call sites; implemented as divide, but the two ordinals have not been behaviourally separated |
 | `ArenaEnv#1` | - | platform/arena bootstrap | 20 call sites, in the scene setup path |
 | `ArenaEnv#2` | `(float, float) -> float` | **multiply** (component-wise scale) | `FUN_000181fc` scales a 3-vector by a matrix row: `f(v.x, m0)`, `f(v.y, m1)`, `f(v.z, m2)` |
 
@@ -61,8 +67,9 @@ Two consequences for the port:
 * The Arena (online) parts are dead weight -- `ArenaEnv#1`/`#2` are maths,
   not networking -- so the online feature set really is confined to the
   `NAF*` / `ngi*` client libraries that the *game* never links.
-* The maths API has to be reimplemented; it is four float operations plus
-  a timer and a float-to-int conversion.
+* The maths API has to be reimplemented; it is four float operations,
+  two float-to-int conversions (`runtime#10` to int32, `runtime#11` to
+  int16), and the double formatter `runtime#9`.
 
 ## E32 export table format
 

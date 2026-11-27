@@ -226,6 +226,8 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp $(BUILD)/globals.c \
 	      *runtime_ord*|*ngiutil_ord*|*ArenaEnv_ord*|*BBVdl_ord*) continue;; \
 	      # The SDK's allocator, which the organ provides for real. \
 	      */000cc*_libpthread_ord1.c|*/000cc*_libpthread_ord12.c|*/000cc*_libpthread_ord21.c) continue;; \
+	      # Thread creation, which the organ provides for the loader worker. \
+	      */000cc*_euser_ord613.c) continue;; \
 	      # The C library the organ provides for real. \
 	      *libc_ord*) continue;; \
 	      # The ARM soft-float conversions the game imports through \
@@ -235,7 +237,7 @@ $(PORT_OBJ)/Bounce3D.stamp: $(LEGACY_OBJ)/Bounce3D.stamp $(BUILD)/globals.c \
 	      # runtime organ. \
 	      */000cc*_libm_ord*) continue;; \
 	      # The ARM C++ ABI helpers are provided by the generated glue. \
-	      */000cc*_dfpaeabi_ord*|*/000cc*_drtaeabi_ord*) continue;; \
+	      *_dfpaeabi_ord*|*_drtaeabi_ord*) continue;; \
 	      # The plugin loader and the protected SDK file system step \
 	      # did not decompile; the organ provides them. \
 	      */000bc7d6_*|*/000bc97e_*|*/000bd34e_*|*/000bd658_*) continue;; \

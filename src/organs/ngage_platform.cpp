@@ -18,9 +18,11 @@
 #include "../nga/nga.h"
 
 #include <ctime>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <pthread.h>
 
 namespace {
 
@@ -37,22 +39,6 @@ void *bits(double value) {
     return (void *)(uintptr_t)u;
 }
 
-struct timespec g_start;
-bool g_started = false;
-
-uint32_t tick_ms() {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    if (!g_started) {
-        g_start = now;
-        g_started = true;
-        return 0;
-    }
-    const long long ms = (long long)(now.tv_sec - g_start.tv_sec) * 1000
-        + (now.tv_nsec - g_start.tv_nsec) / 1000000;
-    return (uint32_t)ms;
-}
-
 } // namespace
 
 /* The corpus is C, so the organs it calls have to have C linkage.
@@ -67,11 +53,13 @@ void *runtime_ord9(double a, double b) {
     return bits(a < b ? a : b);
 }
 
-/* runtime#10: the platform tick, in milliseconds.  Every timed
- * behaviour in the game - animations, action delays, the frame pacing -
- * is measured against it. */
-void *runtime_ord10() {
-    return (void *)(uintptr_t)tick_ms();
+/* runtime#10: float to a 32 bit integer.  The corpus declares the
+ * import without a parameter and keeps the float result of the previous
+ * platform call in eax, so the conversion reads eax directly. */
+__attribute__((naked)) void *runtime_ord10() {
+    __asm__ volatile("movd %eax, %xmm0\n\t"
+                     "cvttss2si %xmm0, %eax\n\t"
+                     "ret");
 }
 
 /* runtime#11: float to a 16 bit integer. */
@@ -84,9 +72,10 @@ void *runtime_ord12(float a, float b) {
     return bits(a + b);
 }
 
-/* ngiutil#13: float subtract. */
+/* ngiutil#13: float divide.  Camera code computes the reciprocal of a
+ * vector length with this call before scaling the components. */
 void *ngiutil_ord13(float a, float b) {
-    return bits(a - b);
+    return bits(a / b);
 }
 
 /* ngiutil#14: float multiply.  The game builds every dot product and
@@ -140,6 +129,26 @@ void *libpthread_ord12(int size) {
     return std::malloc((size_t)size);
 }
 
+/* euser#613: create a thread.  The game uses this for the resource
+ * loading worker, which calls each queued scene's load slot. */
+int euser_ord613(void *thread, void *attr, void *(*start)(void *), void *arg) {
+    (void)attr;
+    return pthread_create((pthread_t *)thread, nullptr, start, arg);
+}
+
+/* libc#98 and libc#92: pthread attribute setup/teardown.  The loader
+ * passes no attributes to the thread, so these are bookkeeping only. */
+void *libc_ord98(void *attr, int stack_size) {
+    (void)attr;
+    (void)stack_size;
+    return nullptr;
+}
+
+void *libc_ord92(void *attr) {
+    (void)attr;
+    return nullptr;
+}
+
 /* The C++ runtime's soft-float conversions. */
 void *libstdcpp_ord453(int value) {
     return bits((float)value);
@@ -170,5 +179,36 @@ void *BBVdl_ord1(double a, double b) {
 void *BBVdl_ord3(double a, double b) {
     return bits(a * b);
 }
+
+/* BBVdl#4: float to double.  The corpus calls this with a float bit
+ * pattern and formats the returned 64-bit double. */
+void *BBVdl_ord4(float value) {
+    return bits((double)value);
+}
+
+/* libc#371: pow(base, exponent), used by the number parser for the
+ * decimal scale factor. */
+void *libc_ord371(double base, double exponent) {
+    return bits(std::pow(base, exponent));
+}
+
+/* libstdcpp#992: float less-than predicate used by the geometry bounds
+ * code.  Callers branch directly on the comparison flags (CF=1 when
+ * a < b), so the helper must leave those flags intact as well as return
+ * 0/1 in eax. */
+__asm__(
+".text\n"
+".globl libstdcpp_ord992\n"
+".type libstdcpp_ord992,@function\n"
+"libstdcpp_ord992:\n"
+"  movd 4(%esp), %xmm0\n"
+"  movd 8(%esp), %xmm1\n"
+"  ucomiss %xmm1, %xmm0\n"
+"  cmc\n"
+"  setb %al\n"
+"  movzbl %al, %eax\n"
+"  ret\n"
+".size libstdcpp_ord992, .-libstdcpp_ord992\n"
+);
 
 } // extern "C"

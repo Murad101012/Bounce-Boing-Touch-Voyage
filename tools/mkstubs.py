@@ -41,6 +41,12 @@ RUNTIME_ORDINALS = (
     "libm_ord31", "libm_ord44", "libm_ord146", "libm_ord148",
 )
 
+# Platform calls the organ implements for real even though they are not
+# in the SDK ordinals above.
+PLATFORM_ORDINALS = (
+    "euser_ord613",
+)
+
 # The SDK's allocator: the organ implements these for real.
 ALLOCATOR_ORDINALS = (
     "libpthread_ord1", "libpthread_ord12", "libpthread_ord21",
@@ -74,6 +80,8 @@ def main():
         if symbol.startswith(ORGAN_ORDINALS):
             continue
         if symbol in RUNTIME_ORDINALS:
+            continue
+        if symbol in PLATFORM_ORDINALS:
             continue
         if symbol in ALLOCATOR_ORDINALS:
             continue

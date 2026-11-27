@@ -102,9 +102,8 @@ void *CONCAT11(int a, int b) {
 void *CONCAT22(int a, int b) {
     return (void *)(uint32_t)((uint32_t)a | ((uint32_t)b << 16));
 }
-void *CONCAT44(int a, int b) {
-    return (void *)(uint64_t)((uint64_t)(uint32_t)a
-                              | ((uint64_t)(uint32_t)b << 32));
+unsigned long long CONCAT44(uint32_t hi, uint32_t lo) {
+    return ((unsigned long long)hi << 32) | (unsigned long long)lo;
 }
 void *ZEXT48(int x)  { return (void *)(uint64_t)(uint32_t)x; }
 void *ZEXT416(int x) { return (void *)(uint32_t)x; }
@@ -325,6 +324,14 @@ def fix_decompiler_loops(text):
     return _PATH_LOOP.sub(repl, text)
 
 
+# Imported functions whose real return type is wider than a pointer.
+# The decompiler's stub is typed void, and mklegacy turns that into a
+# 32-bit pointer, but the call sites read the full 64-bit result.
+PROTOTYPE_OVERRIDES = {
+    "libm_ord148": "extern unsigned long long libm_ord148();",
+}
+
+
 def main():
     src_dir, sym_header, out_dir = sys.argv[1], sys.argv[2], sys.argv[3]
     dat_header = sys.argv[4] if len(sys.argv) > 4 else None
@@ -410,7 +417,8 @@ def main():
                     arity[name] = n
 
     # Names that are not functions in the corpus at all.
-    for nm in ("CONCAT11", "CONCAT12", "CONCAT22", "CONCAT44", "SBORROW4",
+    defs["CONCAT44"] = ("unsigned long long", [])
+    for nm in ("CONCAT11", "CONCAT12", "CONCAT22", "SBORROW4",
                "CARRY4", "SCARRY4", "ZEXT48", "ZEXT416", "SEXT48",
                "SUB84", "SUB164", "halt_baddata", "LZCOUNT", "LZDECOMPRESS",
                "DIVIDE", "MODULO", "memset", "memcpy"):
@@ -528,8 +536,15 @@ def main():
     # The port's globals file decides the final type of the data
     # section's words, because it is the one that defines them.  Its
     # list is authoritative for the byte-sized flags.
+    dat_array_names = set()
     if globals_types and os.path.exists(globals_types):
         for line in open(globals_types):
+            ma = re.match(r"extern\s+const\s+char\s*\*const\s+"
+                          r"(DAT_[0-9a-f]+)\[\d*\];", line)
+            if ma:
+                dat_array_names.add(ma.group(1))
+                dat_types[ma.group(1)] = "const char *const"
+                continue
             head, _, rest = line.partition("DAT_")
             name = rest.split(";")[0].strip()
             t = head.replace("extern", "", 1).strip()
@@ -584,7 +599,7 @@ def main():
         fh.write("\n/* global data (types from the Ghidra symbol table) */\n")
         seen = set()
         for name, t in globals_:
-            if name in seen or name in defs:
+            if name in seen or name in defs or name in dat_array_names:
                 continue
             if name in C_KEYWORDS:
                 continue
@@ -625,7 +640,10 @@ def main():
                 # signature lives on the device, not in the image. Give
                 # them a pointer return so a consumed result still
                 # type-checks, and no prototype so any call shape compiles.
-                fh.write(f"extern void *{name}();\n")
+                if name in PROTOTYPE_OVERRIDES:
+                    fh.write(PROTOTYPE_OVERRIDES[name] + "\n")
+                else:
+                    fh.write(f"extern void *{name}();\n")
                 continue
             # An empty parameter list makes the declaration
             # unprototyped, which accepts any call shape - the corpus

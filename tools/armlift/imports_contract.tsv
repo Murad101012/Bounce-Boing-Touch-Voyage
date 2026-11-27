@@ -41,5 +41,9 @@ euser	613	pthread_create	(handle, attr, start, arg)	synchronous guest call	emula
 libc	191	isspace (as thunk 0xBE)	(int)	ASCII whitespace test	emulated	0x6DAC4 .prs comment stripper; always-0 caused fatal format recursion
 libc	402	toupper	(int)	ASCII uppercase	emulated	0x65D0C token normalize in FUN_00065C8C; missing killed .prs parse
 libc	185	isdigit (as thunk 0xB8)	(int)	ASCII digit test	emulated	0x665CC digit scan in FUN_000662E4; missing zeroed every parsed number
-dfpaeabi	2	u64 compare (flags)	(u64, u64)	APSR N/Z/C/V; regs preserved	emulated	0x66638 clamp in FUN_000662E4; caller branches on C/Z directly
-dfpaeabi	3	u64 compare (flags)	(u64, u64)	APSR N/Z/C/V; regs preserved	emulated	0x66620 clamp in FUN_000662E4; caller branches on C/Z directly
+dfpaeabi	2	u64 reversed-compare (flags)	(u64,u64 as Y-X)	APSR from Y-X; regs preserved	emulated	0x66638 clamp in FUN_000662E4; digit switch reachable only via this form
+dfpaeabi	3	u64 reversed-compare (flags)	(u64,u64 as Y-X)	APSR from Y-X; regs preserved	emulated	0x66620 clamp in FUN_000662E4; normal path falls through only in this form
+dfpaeabi	12	dadd	(double, double)	sum in r0/r1	emulated	0x66744 digit accumulate in FUN_000662E4; missing zeroed every value
+dfpaeabi	5	u32 forward-compare (flags)	(u32,u32 as X-Y)	APSR from X-Y (C=(r0>=r1)); regs preserved	emulated	8CBAC scene check + 83C90 min/max loop; forward demanded by both
+dfpaeabi	6	u32 reversed-compare (flags)	(u32,u32 as Y-X)	APSR from Y-X (C=(r1>=r0)); regs preserved	emulated	8CBAC camera loop 8E510: needs C=1 for field>=lower-bound to skip loop-exit clobber; 1282/1377 sites are (x,0) zero-checks, meaningless under forward form
+libc	248	nanosleep	(timespec*, NULL)	r0=0 + pump loading vfunc4 ticks	emulated	3B8A4 load spin-sleep; pump stands in for concurrent main thread (single-threaded model)

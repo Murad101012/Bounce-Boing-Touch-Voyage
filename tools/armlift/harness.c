@@ -6,12 +6,18 @@
 #include "recomp.h"
 
 #include <errno.h>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
+#include <SDL3/SDL.h>
 #include <math.h>
 
 #define PAGE_SHIFT 12
@@ -29,8 +35,8 @@
 #define HLE_CALL_STRIDE 8u
 #define HLE_OBJECT_STRIDE 0x20u
 #define HLE_VTABLE_STRIDE 0x80u
-#define HLE_MAX_OBJECTS 24
-#define HLE_MAX_CALLS 64
+#define HLE_MAX_OBJECTS 32
+#define HLE_MAX_CALLS 128
 #define HEAP_BASE 0x20000000u
 #define HEAP_SIZE 0x04000000u
 
@@ -84,14 +90,20 @@ enum {
     CALL_BACKBUFFER_CREATE,
     CALL_BACKBUFFER_INFO,
     CALL_TELEPHONY_BIND,
+    CALL_SAVE_CREATE,
     CALL_SAVE_OPEN,
+    CALL_SAVE_DELETE,
     CALL_SAVE_SIZE,
+    CALL_SAVE_FILE_READ,
+    CALL_SAVE_FILE_WRITE,
+    CALL_SAVE_FILE_CLOSE,
     CALL_AUDIO_CREATE_STREAM,
     CALL_AUDIO_INFO,
     CALL_RENDERER_CREATE,
     CALL_RENDERER_METHOD,
-    CALL_PLUGIN_SIZE = 30,
+    CALL_PLUGIN_SIZE = 40,
     CALL_PLUGIN_OPEN,
+    CALL_PLUGIN_LICENSE_STATE,
     CALL_PLUGIN_FILE_READ,
     CALL_PLUGIN_FILE_READ_STREAM,
     CALL_PLUGIN_FILE_STATUS,
@@ -101,10 +113,25 @@ enum {
     CALL_BACKBUFFER_GET_SIZE,
     CALL_BACKBUFFER_GET_FORMAT,
     CALL_BACKBUFFER_GET_PIXELS,
+    CALL_GAME_SERVICE_DONE,
+    CALL_AUDIO_STREAM_SET_FORMAT,
+    CALL_AUDIO_STREAM_START,
+    CALL_AUDIO_STREAM_STOP,
+    CALL_AUDIO_STREAM_PAUSE,
+    CALL_AUDIO_BUF_LOCK,
+    CALL_AUDIO_BUF_UNLOCK,
+    CALL_AUDIO_STREAM_PLAY,
 };
 
 extern const Entry recomp_entries[];
 extern const uint32_t recomp_entry_count;
+/* Second image: NRenderer16 software rasterizer, rebased to 0x11000000
+   (tools/armlift/rebase_e32.py). Stage 1: load + map + dispatch. */
+extern const Entry nr_recomp_entries[];
+extern const uint32_t nr_recomp_entry_count;
+static uint8_t *nr_image;
+static size_t nr_image_size;
+static void load_nrenderer(Harness *harness);
 
 static uint8_t *read_pages[PAGE_COUNT];
 static uint8_t *write_pages[PAGE_COUNT];
@@ -112,18 +139,222 @@ static uint8_t *write_pages[PAGE_COUNT];
 static uint32_t guest_read32(uint32_t address);
 static uint32_t hle_alloc(Harness *harness, uint32_t size);
 static Context *active_context;
+static FILE *nga_log_fp;
+static int nga_log_fd = -1;
+static int nga_clean_exit;
+static uint64_t nga_log_t0_ns;
+static uint64_t nga_frame_count;
+static float nga_last_dt;
+
+typedef struct { uint32_t pc, lr, r0, r1; } NgaPcTrace;
+typedef struct { const char *dll; uint32_t ord, lr, r0, r1; } NgaImpTrace;
+typedef struct { int call_id; uint32_t lr, r0, r1, r2; } NgaHleTrace;
+static NgaPcTrace nga_pc_ring[64];
+static uint32_t nga_pc_ring_idx;
+static NgaImpTrace nga_imp_ring[32];
+static uint32_t nga_imp_ring_idx;
+static NgaHleTrace nga_hle_ring[32];
+static uint32_t nga_hle_ring_idx;
+
+static uint64_t nga_monotonic_ns(void);
+
+static void nga_logf(const char *fmt, ...) {
+    if (!nga_log_fp) return;
+    uint64_t now = nga_monotonic_ns();
+    if (!nga_log_t0_ns) nga_log_t0_ns = now;
+    double secs = (double)(now - nga_log_t0_ns) / 1e9;
+    fprintf(nga_log_fp, "[%8.3fs] ", secs);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(nga_log_fp, fmt, ap);
+    va_end(ap);
+    fputc('\n', nga_log_fp);
+    fflush(nga_log_fp);
+}
+
+static void nga_dump_trace_state(FILE *out, const char *reason, const Context *ctx) {
+    if (!out) return;
+    fprintf(out, "=== NGA TRACE DUMP (%s) frames=%llu last_dt=%.6f ===\n",
+            reason, (unsigned long long)nga_frame_count, nga_last_dt);
+    if (ctx) {
+        fprintf(out, "ctx: exit=%u thumb=%u budget=%d n=%u z=%u c=%u v=%u\n",
+                ctx->exit, ctx->thumb, ctx->budget, ctx->n, ctx->z, ctx->c, ctx->v);
+        for (int i = 0; i < 16; i++) {
+            fprintf(out, "  r%-2d=0x%08X%s", i, ctx->r[i], (i % 4 == 3) ? "\n" : "");
+        }
+        if (ctx->user) {
+            Harness *h = (Harness *)ctx->user;
+            fprintf(out, "harness: hle_count=%d objects=%zu heap_used=0x%X/0x%X\n",
+                    h->hle_count, h->object_count, h->heap_next, HEAP_SIZE);
+        }
+    }
+    fprintf(out, "recent guest lookups (oldest -> newest):\n");
+    uint32_t pc_n = nga_pc_ring_idx < 64 ? nga_pc_ring_idx : 64;
+    for (uint32_t i = 0; i < pc_n; i++) {
+        const NgaPcTrace *e = &nga_pc_ring[(nga_pc_ring_idx - pc_n + i) & 63u];
+        fprintf(out, "  pc=0x%08X lr=0x%08X r0=0x%08X r1=0x%08X\n", e->pc, e->lr, e->r0, e->r1);
+    }
+    fprintf(out, "recent imports (oldest -> newest):\n");
+    uint32_t imp_n = nga_imp_ring_idx < 32 ? nga_imp_ring_idx : 32;
+    for (uint32_t i = 0; i < imp_n; i++) {
+        const NgaImpTrace *e = &nga_imp_ring[(nga_imp_ring_idx - imp_n + i) & 31u];
+        fprintf(out, "  %s_ord%u lr=0x%08X r0=0x%08X r1=0x%08X\n",
+                e->dll ? e->dll : "?", e->ord, e->lr, e->r0, e->r1);
+    }
+    fprintf(out, "recent HLE calls (oldest -> newest):\n");
+    uint32_t hle_n = nga_hle_ring_idx < 32 ? nga_hle_ring_idx : 32;
+    for (uint32_t i = 0; i < hle_n; i++) {
+        const NgaHleTrace *e = &nga_hle_ring[(nga_hle_ring_idx - hle_n + i) & 31u];
+        fprintf(out, "  hle=%d lr=0x%08X r0=0x%08X r1=0x%08X r2=0x%08X\n",
+                e->call_id, e->lr, e->r0, e->r1, e->r2);
+    }
+    fflush(out);
+}
+
+static void nga_signal_handler(int sig, siginfo_t *info, void *ucontext) {
+    (void)ucontext;
+    const char *name = strsignal(sig);
+    if (nga_log_fp) {
+        fprintf(nga_log_fp, "\n!!! FATAL SIGNAL %d (%s) si_code=%d si_addr=%p !!!\n",
+                sig, name ? name : "?", info ? info->si_code : 0, info ? info->si_addr : NULL);
+        nga_dump_trace_state(nga_log_fp, "signal", active_context);
+        fprintf(nga_log_fp, "native backtrace:\n");
+        fflush(nga_log_fp);
+    }
+    fprintf(stderr, "\n!!! FATAL SIGNAL %d (%s) si_addr=%p !!!\n",
+            sig, name ? name : "?", info ? info->si_addr : NULL);
+    nga_dump_trace_state(stderr, "signal", active_context);
+    void *bt[48];
+    int nbt = backtrace(bt, 48);
+    if (nga_log_fd >= 0) backtrace_symbols_fd(bt, nbt, nga_log_fd);
+    backtrace_symbols_fd(bt, nbt, STDERR_FILENO);
+    nga_clean_exit = 1;
+    _exit(128 + sig);
+}
+
+static void nga_atexit_handler(void) {
+    if (!nga_clean_exit && nga_log_fp) {
+        nga_logf("UNEXPECTED EXIT via exit() without normal shutdown!");
+        nga_dump_trace_state(nga_log_fp, "atexit", active_context);
+    }
+    if (nga_log_fp) {
+        fclose(nga_log_fp);
+        nga_log_fp = NULL;
+        nga_log_fd = -1;
+    }
+}
+
+static void nga_init_logging(int argc, char **argv) {
+    const char *w = getenv("NGA_WINDOW");
+    const char *l = getenv("NGA_LOG");
+    const char *lp = getenv("NGA_LOG_FILE");
+    int want = (l && l[0] && l[0] != '0') || (w && w[0] && w[0] != '0') || (lp && lp[0]);
+    if (!want) return;
+
+    mkdir("tmp", 0755);
+    const char *path = (lp && lp[0]) ? lp : "tmp/nga-session.log";
+    nga_log_fp = fopen(path, "w");
+    if (!nga_log_fp) return;
+    nga_log_fd = fileno(nga_log_fp);
+    nga_log_t0_ns = nga_monotonic_ns();
+
+    time_t now_t = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now_t, &tm_now);
+    char tbuf[64];
+    strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm_now);
+    nga_logf("SESSION START %s pid=%d", tbuf, (int)getpid());
+    fprintf(nga_log_fp, "  argv:");
+    for (int i = 0; i < argc; i++) fprintf(nga_log_fp, " %s", argv[i]);
+    fprintf(nga_log_fp, "\n  env: NGA_WINDOW=%s NGA_FIXED_TIME=%s NGA_BUDGET_ROUNDS=%s NGA_FPS=%s NGA_REALTIME=%s\n",
+            getenv("NGA_WINDOW") ? getenv("NGA_WINDOW") : "(unset)",
+            getenv("NGA_FIXED_TIME") ? getenv("NGA_FIXED_TIME") : "(unset)",
+            getenv("NGA_BUDGET_ROUNDS") ? getenv("NGA_BUDGET_ROUNDS") : "(unset)",
+            getenv("NGA_FPS") ? getenv("NGA_FPS") : "(unset)",
+            getenv("NGA_REALTIME") ? getenv("NGA_REALTIME") : "(unset)");
+    fflush(nga_log_fp);
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = nga_signal_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    int sigs[] = { SIGSEGV, SIGABRT, SIGFPE, SIGILL, SIGBUS, SIGTERM, SIGHUP };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        sigaction(sigs[i], &sa, NULL);
+    }
+    atexit(nga_atexit_handler);
+}
+
 static void fail(const char *what, uint32_t address) {
     fprintf(stderr, "harness: %s at 0x%08X\n", what, address);
+    nga_logf("FAIL: %s at 0x%08X", what, address);
+    nga_dump_trace_state(nga_log_fp, what, active_context);
+    nga_dump_trace_state(stderr, what, active_context);
+    nga_clean_exit = 1;
     exit(1);
 }
 
 static uint8_t *page_for(uint32_t address, int write) {
+    static int watch_inited = 0;
+    static int watch_on = 0;
+    static uint32_t watch_addr = 0;
+    if (!watch_inited) {
+        watch_inited = 1;
+        const char *w = getenv("HLE_WATCH_ADDR");
+        if (w && w[0]) { watch_on = 1; watch_addr = (uint32_t)strtoul(w, 0, 0); }
+    }
+    if (write && watch_on && address == watch_addr && active_context) {
+        fprintf(stderr, "watch write 0x%08X pc=0x%08X\n", address, active_context->r[15]);
+    }
     uint8_t **pages = write ? write_pages : read_pages;
     uint8_t *page = pages[address >> PAGE_SHIFT];
     if (!page) {
         if (active_context) {
             fprintf(stderr, "fault pc=0x%08X lr=0x%08X\n", active_context->r[15], active_context->r[14]);
             for (int i = 0; i < 14; i += 2) fprintf(stderr, "  r%d=0x%08X r%d=0x%08X\n", i, active_context->r[i], i + 1, active_context->r[i + 1]);
+            uint32_t r7 = active_context->r[7], pm_mask = PAGE_SIZE - 1u;
+            if (r7 >= 0x20000000u && r7 < 0x30000000u && read_pages[(r7 + 0x140u) >> PAGE_SHIFT]) {
+                fprintf(stderr, "  r7 trig: +f0=%d +124=%d +128=%d +13c=%d +140=%d\n",
+                    *(int32_t *)(read_pages[(r7 + 0xf0u) >> PAGE_SHIFT] + ((r7 + 0xf0u) & pm_mask)),
+                    *(int32_t *)(read_pages[(r7 + 0x124u) >> PAGE_SHIFT] + ((r7 + 0x124u) & pm_mask)),
+                    *(int32_t *)(read_pages[(r7 + 0x128u) >> PAGE_SHIFT] + ((r7 + 0x128u) & pm_mask)),
+                    *(int32_t *)(read_pages[(r7 + 0x13cu) >> PAGE_SHIFT] + ((r7 + 0x13cu) & pm_mask)),
+                    *(int32_t *)(read_pages[(r7 + 0x140u) >> PAGE_SHIFT] + ((r7 + 0x140u) & pm_mask)));
+                uint32_t acts = *(uint32_t *)(read_pages[(r7 + 0xecu) >> PAGE_SHIFT] + ((r7 + 0xecu) & pm_mask));
+                if (acts >= 0x20000000u && acts < 0x30000000u && read_pages[acts >> PAGE_SHIFT]) {
+                    for (int ai = 0; ai < 3; ai++) {
+                        uint32_t ap = *(uint32_t *)(read_pages[(acts + ai * 4u) >> PAGE_SHIFT] + ((acts + ai * 4u) & pm_mask));
+                        if (ap >= 0x20000000u && ap < 0x30000000u && read_pages[(ap + 0x10u) >> PAGE_SHIFT]) {
+                            uint32_t tp = *(uint32_t *)(read_pages[(ap + 0x10u) >> PAGE_SHIFT] + ((ap + 0x10u) & pm_mask));
+                            uint32_t dp = *(uint32_t *)(read_pages[(ap + 0x8u) >> PAGE_SHIFT] + ((ap + 0x8u) & pm_mask));
+                            fprintf(stderr, "    act[%d]=0x%08X type=%u data=0x%08X\n", ai, ap, tp, dp);
+                        }
+                    }
+                }
+            }
+            uint32_t sp = active_context->r[1];
+            uint8_t *p1 = (sp < 0x30000000u) ? read_pages[sp >> PAGE_SHIFT] : NULL;
+            if (p1) {
+                uint32_t pm_mask = PAGE_SIZE - 1u;
+                int sid = (int)*(uint32_t *)(p1 + (sp & pm_mask));
+                uint8_t *pm = read_pages[0x00400234u >> PAGE_SHIFT];
+                uint32_t mgr = pm ? *(uint32_t *)(pm + (0x00400234u & pm_mask)) : 0;
+                uint8_t *pt = (mgr && mgr < 0x30000000u) ? read_pages[(mgr + 0x1A4u) >> PAGE_SHIFT] : NULL;
+                uint32_t tab = pt ? *(uint32_t *)(pt + ((mgr + 0x1A4u) & pm_mask)) : 0;
+                uint8_t *ps = (tab && sid >= 0) ? read_pages[(tab + (uint32_t)sid * 4u) >> PAGE_SHIFT] : NULL;
+                uint32_t sptr = ps ? *(uint32_t *)(ps + ((tab + (uint32_t)sid * 4u) & pm_mask)) : 0;
+                uint8_t *pstr = (sptr && sptr < 0x30000000u) ? read_pages[sptr >> PAGE_SHIFT] : NULL;
+                if (pstr) {
+                    fprintf(stderr, "  fault str sid=%d: \"", sid);
+                    for (int i = 0; i < 120; i++) {
+                        uint8_t ch = read_pages[(sptr + (uint32_t)i) >> PAGE_SHIFT][(sptr + (uint32_t)i) & pm_mask];
+                        if (!ch) break;
+                        fputc((ch >= 32 && ch < 127) ? ch : '?', stderr);
+                    }
+                    fprintf(stderr, "\"\n");
+                }
+            }
         }
         fail(write ? "write to unmapped memory" : "read from unmapped memory", address);
     }
@@ -193,19 +424,77 @@ static void host_write32(Context *ctx, uint32_t address, uint32_t value) {
 
 
 static void import_return(Context *ctx);
+static void hle_call_guest3(Context *ctx, uint32_t fn, uint32_t r0, uint32_t r1, uint32_t r2);
 static void hle_call_guest(Context *ctx, uint32_t fn, uint32_t arg);
 static uint32_t hle_input_device;
 static uint32_t hle_display;
 static uint32_t hle_config;
 static uint32_t hle_backbuffer;
 static uint32_t hle_audio_stream;
+static uint32_t hle_audio_buffer;
+static uint32_t nga_audio_cb_obj;
+static uint32_t nga_audio_pcm_addr;
+static uint32_t nga_audio_bytes_written;
+static int nga_audio_playing;
+static int nga_audio_opened;
+static int nga_audio_pending_open;
+static int nga_audio_muted;
+static int nga_fullscreen;
+static SDL_AudioStream *nga_sdl_audio;
+static int nga_sdl_audio_failed;
 static uint32_t hle_display_info;
 static uint32_t hle_plugin_wrapper;
 static uint32_t hle_plugin_file;
 static uint8_t *hle_plugin_data;
 static uint32_t hle_plugin_size;
 static uint32_t hle_plugin_pos;
+static uint32_t hle_save_file;
+static FILE *hle_save_wfh;
+static char hle_save_final_path[4096];
+static char hle_save_tmp_path[4096];
+static uint32_t hle_save_wbytes;
+static uint8_t *hle_save_rbuf;
+static uint32_t hle_save_rsize;
+static uint32_t hle_save_rpos;
+static char hle_save_rname[256];
+uint32_t hle_load_scene = 0;
+static unsigned hle_pump_total = 0;
 static uint64_t hle_time_us;
+static uint64_t nga_clock_base_ns;
+static uint64_t nga_pause_offset_ns;
+static uint64_t nga_next_tick_ns;
+static int nga_floor_patched;
+
+static int nga_realtime_clock(void) {
+    static int inited = 0, enabled = 0;
+    if (!inited) {
+        inited = 1;
+        const char *rt = getenv("NGA_REALTIME");
+        const char *w = getenv("NGA_WINDOW");
+        const char *hg = getenv("NGA_HEADLESS_GLES");
+        if (rt && rt[0] && rt[0] != '0') {
+            enabled = 1;
+        } else {
+            enabled = (w && w[0] && w[0] != '0') &&
+                      !(hg && hg[0] && hg[0] != '0');
+        }
+    }
+    return enabled;
+}
+
+static uint64_t nga_monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t nga_guest_time_us(void) {
+    uint64_t now = nga_monotonic_ns();
+    if (!nga_clock_base_ns) nga_clock_base_ns = now;
+    uint64_t elapsed = (now > nga_clock_base_ns + nga_pause_offset_ns)
+        ? (now - nga_clock_base_ns - nga_pause_offset_ns) : 0ull;
+    return elapsed / 1000ull;
+}
 
 static uint32_t make_hle_object(Harness *harness, uint32_t id, const int *slots, size_t count) {
     if (harness->object_count >= HLE_MAX_OBJECTS) fail("too many HLE objects", id);
@@ -237,9 +526,53 @@ uint32_t hle_plugin_object(void) {
     return hle_plugin_wrapper;
 }
 
+#define NGA_MAX_FB_W 720u
+#define NGA_MAX_FB_H 960u
+static const uint32_t nga_res_widths[3]  = { 240u, 480u, 720u };
+static const uint32_t nga_res_heights[3] = { 320u, 640u, 960u };
+static int nga_res_mode = 0; /* 0=Original 240x320, 1=2x 480x640, 2=3x 720x960 */
+static uint32_t nga_fb_w = 240u, nga_fb_h = 320u;
+static int nga_filter_linear = 0; /* 0=Nearest (Crisp), 1=Linear (Smooth) */
+static int nga_fps_mode = 0; /* 0=30 FPS (Orig), 1=60 FPS, 2=120 FPS, 3=VSync, 4=Uncapped */
+static int nga_win_scale = 2; /* 2=480x640, 3=720x960, 4=960x1280 */
+static int nga_menu_open = 0;
+static int nga_menu_cursor = 0;
+static uint32_t nga_n3d_ctx = 0, nga_n3d_arg1 = 0, nga_n3d_arg2 = 0;
+static uint32_t nga_render_ctx = 0;
+static int gles_ready;
+static int gles_enabled = 1;
+static float gles_cam_err[3];
+static float gles_obj_err[3];
+static float gles_cam_R_flt[9];
+static float gles_cam_T_flt[3];
+static int32_t gles_cam_R_fix[9];
+static int32_t gles_cam_T_fix[3];
+static int gles_cam_err_valid;
+static int gles_n3d_persp = 1;
+static uint32_t gles_n3d_obj = 0;
+static float gles_vp_cx, gles_vp_cy, gles_vp_focal;
+
+static inline float nga_read_f32(uint32_t addr) {
+    union { float f; uint32_t u; } v;
+    v.u = guest_read32(addr);
+    return v.f;
+}
+static inline void nga_write_f32(uint32_t addr, float val) {
+    union { float f; uint32_t u; } v;
+    v.f = val;
+    guest_write32(addr, v.u);
+}
+static inline int32_t nr_mul16_round(int32_t a, int32_t b) {
+    int64_t p = (int64_t)a * (int64_t)b;
+    return (int32_t)((p >> 16) + ((p >> 15) & 1));
+}
+static float gles_active_focal = 200.0f;
+static void gles_submit_2d_sprite(Context *ctx, uint32_t fb_addr, uint32_t fb_w, uint32_t fb_h);
+
 static void hle_init(Harness *harness) {
     static const int idle[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_IDLE_PUMP };
     static const int simple[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE };
+    static const int game_service[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_GAME_SERVICE_DONE };
     static const int input[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_INPUT_COUNT, CALL_INPUT_STATUS, CALL_INPUT_CREATE_DEVICE };
     static const int keypad[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_KEYPAD_GET, CALL_NOOP, CALL_NOOP, CALL_KEYPAD_MAP };
     static const int display_manager[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_DISPLAY_CREATE };
@@ -248,9 +581,30 @@ static void hle_init(Harness *harness) {
     static const int backbuffer_factory[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_BACKBUFFER_CREATE };
     static const int backbuffer[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_BACKBUFFER_GET_SIZE, CALL_BACKBUFFER_GET_FORMAT, CALL_NOOP, CALL_BACKBUFFER_GET_PIXELS, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_BACKBUFFER_INFO };
     static const int telephony[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_TELEPHONY_BIND };
-    static const int save[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_SAVE_OPEN, CALL_NOOP, CALL_SAVE_SIZE };
+    static const int save[] = {
+        CALL_ADD_REF, CALL_RELEASE, CALL_RELEASE, CALL_NOOP, CALL_NOOP,
+        CALL_SAVE_CREATE, CALL_SAVE_OPEN, CALL_SAVE_DELETE, CALL_SAVE_SIZE
+    };
+    static const int save_file_slots[21] = {
+        CALL_ADD_REF, CALL_SAVE_FILE_CLOSE, CALL_NOOP, CALL_NOOP, CALL_NOOP,
+        CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_SAVE_FILE_READ, CALL_NOOP,
+        CALL_NOOP, CALL_SAVE_FILE_WRITE, CALL_NOOP, CALL_NOOP, CALL_NOOP,
+        CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP,
+        CALL_SAVE_FILE_CLOSE
+    };
     static const int audio[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_AUDIO_CREATE_STREAM };
-    static const int audio_stream[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_AUDIO_INFO };
+    static const int audio_stream[] = {
+        CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_NOOP,
+        CALL_AUDIO_INFO, CALL_AUDIO_STREAM_SET_FORMAT,
+        CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP,
+        CALL_AUDIO_STREAM_START, CALL_AUDIO_STREAM_STOP, CALL_AUDIO_STREAM_PLAY, CALL_AUDIO_STREAM_PAUSE
+    };
+    static const int audio_buffer[] = {
+        CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP,
+        CALL_AUDIO_STREAM_SET_FORMAT,
+        CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP,
+        CALL_AUDIO_BUF_LOCK, CALL_NOOP, CALL_AUDIO_BUF_UNLOCK
+    };
 #define OBJECT(id, slots) make_hle_object(harness, id, slots, sizeof(slots) / sizeof(slots[0]))
     OBJECT(0x101, idle);
     OBJECT(0x501, simple);
@@ -259,7 +613,7 @@ static void hle_init(Harness *harness) {
     OBJECT(0x603, keypad);
     OBJECT(0xa01, display_manager);
     OBJECT(0x701, backbuffer_factory);
-    OBJECT(0x1000601, simple);
+    OBJECT(0x1000601, game_service);
     OBJECT(0x1000631, simple);
     OBJECT(0x305, telephony);
     OBJECT(0x1000401, save);
@@ -269,16 +623,31 @@ static void hle_init(Harness *harness) {
     hle_config = OBJECT(0xa01, config);
     hle_backbuffer = OBJECT(0x701, backbuffer);
     hle_audio_stream = OBJECT(0x801, audio_stream);
+    hle_audio_buffer = OBJECT(0x801, audio_buffer);
+    nga_audio_pcm_addr = hle_alloc(harness, 0x1000u);
+    {
+        const char *ew = getenv("NGA_WIN_W"), *eh = getenv("NGA_WIN_H");
+        if (ew && eh && atoi(ew) >= 160 && atoi(eh) >= 160) {
+            int ww = atoi(ew), wh = atoi(eh);
+            uint32_t lw, lh;
+            if (ww >= wh) { lh = 240u; lw = (uint32_t)((240.0 * (double)ww / (double)wh) + 0.5); }
+            else          { lw = 240u; lh = (uint32_t)((240.0 * (double)wh / (double)ww) + 0.5); }
+            lw = (lw + 1u) & ~1u; lh = (lh + 1u) & ~1u;
+            if (lw > NGA_MAX_FB_W) lw = NGA_MAX_FB_W;
+            if (lh > NGA_MAX_FB_H) lh = NGA_MAX_FB_H;
+            nga_fb_w = lw; nga_fb_h = lh;
+        }
+    }
     hle_display_info = HLE_OBJECT_BASE + 0x3000;
     guest_write32(hle_display_info, 0);
-    guest_write32(hle_display_info + 4, 240);
-    guest_write32(hle_display_info + 8, 320);
+    guest_write32(hle_display_info + 4, nga_fb_w);
+    guest_write32(hle_display_info + 8, nga_fb_h);
     guest_write32(hle_display_info + 12, 0);
     static const int plugin_fs[21] = {
         CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_NOOP,
         CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP,
         CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP,
-        CALL_PLUGIN_SIZE, CALL_NOOP, CALL_NOOP, CALL_PLUGIN_OPEN,
+        CALL_PLUGIN_SIZE, CALL_NOOP, CALL_PLUGIN_LICENSE_STATE, CALL_PLUGIN_OPEN,
     };
     static const int plugin_file_slots[21] = {
         CALL_NOOP, CALL_PLUGIN_FILE_CLOSE, CALL_NOOP, CALL_NOOP, CALL_NOOP,
@@ -289,6 +658,7 @@ static void hle_init(Harness *harness) {
     };
     hle_plugin_wrapper = make_hle_object(harness, 0x1000301, plugin_fs, 21);
     hle_plugin_file = make_hle_object(harness, 0x1000302, plugin_file_slots, 21);
+    hle_save_file = make_hle_object(harness, 0x1000402, save_file_slots, 21);
 #undef OBJECT
 }
 
@@ -307,8 +677,10 @@ static void call_release(Context *ctx) {
     }
     ctx->r[0] = 0;
 }
+static uint32_t hle_sys;
 static void call_idle_pump(Context *ctx) {
     uint32_t sys = ctx->r[10];
+    if (sys && host_read8(ctx, sys + 0x18) != 0) hle_sys = sys;
     if (sys && host_read8(ctx, sys + 0x18) != 0 && host_read8(ctx, sys + 0x19) == 0) {
         if (guest_read32(sys + 0x20)) {
             if (getenv("HLE_TRACE")) fprintf(stderr, "focus gained sys=0x%08X app=0x%08X\n", sys, guest_read32(sys + 0x20));
@@ -318,21 +690,31 @@ static void call_idle_pump(Context *ctx) {
     }
     ctx->r[0] = 0;
 }
-static void call_input_count(Context *ctx) { ctx->r[0] = 1; }
+static void call_input_count(Context *ctx) {    { static int n = 0; if (getenv("HLE_INPUT_TRACE") && (++n <= 5 || (n % 500000) == 0)) fprintf(stderr, "input_count #%d\n", n); }
+ ctx->r[0] = 1; }
 static void call_input_status(Context *ctx) {
+    { static int n = 0; if (getenv("HLE_INPUT_TRACE") && (++n <= 5 || (n % 500000) == 0)) fprintf(stderr, "input_status #%d r1=0x%08X r2=0x%08X\n", n, ctx->r[1], ctx->r[2]); }
+    { static unsigned n = 0; if (getenv("HLE_INPUT_TRACE") && (++n <= 3 || n % 200000 == 0)) fprintf(stderr, "input_status #%u r1=0x%08X r2=0x%08X\n", n, ctx->r[1], ctx->r[2]); }
     if (ctx->r[1] == 0 && ctx->r[2]) guest_write32(ctx->r[2], 1);
     ctx->r[0] = ctx->r[1] == 0 ? 0 : 0xffffffffu;
 }
+
 static void call_input_create_device(Context *ctx) {
     if (ctx->r[1] == 0 && ctx->r[2]) guest_write32(ctx->r[2], hle_input_device);
     ctx->r[0] = ctx->r[1] == 0 ? 0 : 0xffffffffu;
 }
 static void call_keypad_get(Context *ctx) {
+    { static int n = 0; if (getenv("HLE_INPUT_TRACE") && (++n <= 5 || (n % 500000) == 0)) fprintf(stderr, "keypad_get #%d r1=0x%08X r2=0x%08X r3=0x%08X lr=0x%08X\n", n, ctx->r[1], ctx->r[2], ctx->r[3], ctx->r[14]); }
+    { static unsigned n = 0; if (getenv("HLE_INPUT_TRACE") && (++n <= 3 || n % 200000 == 0)) fprintf(stderr, "keypad_get #%u r1=0x%08X r2=0x%08X r3=0x%08X\n", n, ctx->r[1], ctx->r[2], ctx->r[3]); }
     if (ctx->r[2]) guest_write32(ctx->r[2], 0);
     if (ctx->r[3]) guest_write32(ctx->r[3], 0);
     ctx->r[0] = 0;
 }
-static void call_keypad_map(Context *ctx) { ctx->r[0] = 0; }
+
+static void call_keypad_map(Context *ctx) {
+    uint32_t key = ctx->r[1];
+    ctx->r[0] = (key == 0x1000u) ? 9u : (key == 0x2000u) ? 10u : 0u;
+}
 static void call_display_create(Context *ctx) {
     if (ctx->r[1] == 0 && ctx->r[2]) guest_write32(ctx->r[2], hle_display);
     ctx->r[0] = ctx->r[1] == 0 ? 0 : 0xffffffffu;
@@ -343,7 +725,7 @@ static void call_config_get(Context *ctx) {
     ctx->r[0] = ctx->r[1] == 0 ? 0 : 0xffffffffu;
 }
 static void call_config_size(Context *ctx) {
-    if (ctx->r[0]) { guest_write32(ctx->r[0], 240); guest_write32(ctx->r[0] + 4, 320); }
+    if (ctx->r[0]) { guest_write32(ctx->r[0], nga_fb_w); guest_write32(ctx->r[0] + 4, nga_fb_h); }
     ctx->r[0] = 0;
 }
 static void call_config_format(Context *ctx) { ctx->r[0] = 0x10010; }
@@ -352,8 +734,8 @@ static void call_window_create(Context *ctx) {
     ctx->r[0] = 0;
 }
 static void call_window_size(Context *ctx) {
-    if (ctx->r[1]) guest_write32(ctx->r[1], 240);
-    if (ctx->r[2]) guest_write32(ctx->r[2], 320);
+    if (ctx->r[1]) guest_write32(ctx->r[1], nga_fb_w);
+    if (ctx->r[2]) guest_write32(ctx->r[2], nga_fb_h);
     ctx->r[0] = 0;
 }
 static void call_backbuffer_create(Context *ctx) {
@@ -366,7 +748,7 @@ static void call_backbuffer_info(Context *ctx) { ctx->r[0] = hle_display_info; }
    backbuffer) from FUN_000BC2F0/FUN_000BC520; fills width/height. Without
    it the N3D dims came from uninitialized stack. */
 static void call_backbuffer_get_size(Context *ctx) {
-    if (ctx->r[0]) { guest_write32(ctx->r[0], 240); guest_write32(ctx->r[0] + 4, 320); }
+    if (ctx->r[0]) { guest_write32(ctx->r[0], nga_fb_w); guest_write32(ctx->r[0] + 4, nga_fb_h); }
     ctx->r[0] = 0;
 }
 /* Backbuffer slot +0x18 (index 6): pixel format query. FUN_000BC2F0 accepts
@@ -376,15 +758,17 @@ static void call_backbuffer_get_size(Context *ctx) {
 static void call_backbuffer_get_format(Context *ctx) { ctx->r[0] = 0x10010; }
 /* Backbuffer slot +0x20 (index 8): pixel pointer query. FUN_000BC43C stores
    the result in wrapper+0x14, later copied to N3D_Context+0x38 (the 2D blit
-   destination). A 0 here faulted the first draw at FUN_0003D22C. One
-   persistent 240x320x2 buffer; P4 replaces it with a presentable surface. */
+   destination). A 0 here faulted the first draw at FUN_0003D22C. Allocate
+   for the maximum supported resolution so live resolution switches are safe. */
 static uint32_t hle_framebuffer;
 static void call_backbuffer_get_pixels(Context *ctx) {
-    if (!hle_framebuffer) hle_framebuffer = hle_alloc((Harness *)ctx->user, 240u * 320u * 2u);
+    if (!hle_framebuffer) hle_framebuffer = hle_alloc((Harness *)ctx->user, NGA_MAX_FB_W * NGA_MAX_FB_H * 2u);
     ctx->r[0] = hle_framebuffer;
+    { static int n = 0; if (getenv("HLE_FB_TRACE") && n++ < 3) fprintf(stderr, "fb addr=0x%08X\n", hle_framebuffer); }
 }
 /* Dev-only framebuffer dump (NGA_DUMP_FB=N: write tmp/fb-N.png on entry
    to the Nth 2D blit, so blits 1..N-1 are complete in the buffer).
+   All screenshot output goes under tmp/fb-seq/.
    Observational only: reads guest pixels, writes a file,
    changes no guest state. Not part of the shipped port; P4 owns the real
    present path. Minimal dependency-free PNG writer (8-bit RGB, stored
@@ -420,21 +804,26 @@ static void dump_framebuffer_png_to(Context *ctx, const char *path) {
     if (!f) { fprintf(stderr, "fb dump: cannot open %s\n", path); return; }
     static const uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
     fwrite(sig, 1, 8, f);
-    uint8_t ihdr[13] = { 0, 0, 0, 0xF0, 0, 0, 0x01, 0x40, 8, 2, 0, 0, 0 };
+    uint32_t w = nga_fb_w, h = nga_fb_h;
+    uint8_t ihdr[13] = {
+        (uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w,
+        (uint8_t)(h >> 24), (uint8_t)(h >> 16), (uint8_t)(h >> 8), (uint8_t)h,
+        8, 2, 0, 0, 0
+    };
     fb_chunk(f, "IHDR", ihdr, 13);
     /* zlib stream: header + stored blocks (max 65535 bytes each) + adler32. */
     uint8_t zhead[2] = { 0x78, 0x01 };
-    size_t stride = 240u * 3u + 1u;
-    size_t raw = stride * 320u;
+    size_t stride = (size_t)w * 3u + 1u;
+    size_t raw = stride * (size_t)h;
     size_t nblocks = (raw + 65535 - 1) / 65535;
     size_t zlen = 2 + nblocks * 5 + raw + 4;
     uint8_t *rawbuf = malloc(raw);
     uint8_t *z = malloc(zlen);
     if (!rawbuf || !z) { free(rawbuf); free(z); fclose(f); return; }
-    for (int y = 0; y < 320; y++) {
+    for (uint32_t y = 0; y < h; y++) {
         rawbuf[y * stride] = 0;
-        for (int x = 0; x < 240; x++) {
-            uint32_t px = hle_framebuffer + (uint32_t)(y * 240 + x) * 2u;
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t px = hle_framebuffer + (y * w + x) * 2u;
             uint16_t v = (uint16_t)(host_read8(ctx, px) | (host_read8(ctx, px + 1) << 8));
             uint8_t r5 = (v >> 11) & 0x1F, g6 = (v >> 5) & 0x3F, b5 = v & 0x1F;
             rawbuf[y * stride + 1 + x * 3] = (r5 << 3) | (r5 >> 2);
@@ -469,20 +858,286 @@ static void dump_framebuffer_png_to(Context *ctx, const char *path) {
 }
 static void dump_framebuffer_png(Context *ctx, int frame_no) {
     char path[64];
-    snprintf(path, sizeof(path), "tmp/fb-%d.png", frame_no);
+    snprintf(path, sizeof(path), "tmp/fb-seq/fb-%d.png", frame_no);
+    mkdir("tmp/fb-seq", 0755);
     dump_framebuffer_png_to(ctx, path);
 }
 static void call_telephony_bind(Context *ctx) {
     if (ctx->r[1]) for (int i = 0; i < 32; i++) host_write8(ctx, ctx->r[1] + (uint32_t)i, 0);
     ctx->r[0] = 0;
 }
-static void call_save_open(Context *ctx) { ctx->r[0] = 1; }
-static void call_save_size(Context *ctx) { ctx->r[0] = 0; }
-static void call_audio_create_stream(Context *ctx) {
-    if (ctx->r[2]) guest_write32(ctx->r[2], hle_audio_stream);
+static uint32_t read_guest_path(Context *ctx, uint32_t address, char *out, size_t cap);
+
+static int nga_mkdirs(const char *dir) {
+    char tmp[4096];
+    size_t len = strlen(dir);
+    if (len == 0 || len >= sizeof(tmp)) return -1;
+    memcpy(tmp, dir, len + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
+
+static int nga_resolve_save_path(Context *ctx, uint32_t name_addr, char *out, size_t out_cap, char *leaf_out, size_t leaf_cap) {
+    const char *dis = getenv("NGA_SAVE_DISABLE");
+    if (dis && dis[0] && dis[0] != '0') return 0;
+
+    char raw[512];
+    if (!read_guest_path(ctx, name_addr, raw, sizeof(raw))) return 0;
+    const char *base = raw;
+    for (const char *p = raw; *p; p++) if (*p == '/' || *p == '\\' || *p == ':') base = p + 1;
+
+    char leaf[128];
+    size_t n = 0;
+    for (const char *p = base; *p && n + 1 < sizeof(leaf); p++) {
+        unsigned char c = (unsigned char)*p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+            leaf[n++] = (char)c;
+        }
+    }
+    if (n == 0) { strcpy(leaf, "default"); n = 7; }
+    else leaf[n] = 0;
+    if (leaf_out && leaf_cap > 0) {
+        snprintf(leaf_out, leaf_cap, "%s", leaf);
+    }
+
+    char dir[3072];
+    const char *env_dir = getenv("NGA_SAVE_DIR");
+    const char *xdg = getenv("XDG_DATA_HOME");
+    const char *home = getenv("HOME");
+    if (env_dir && env_dir[0]) {
+        snprintf(dir, sizeof(dir), "%s", env_dir);
+    } else if (xdg && xdg[0]) {
+        snprintf(dir, sizeof(dir), "%s/bounce-boing-voyage/saves", xdg);
+    } else if (home && home[0]) {
+        snprintf(dir, sizeof(dir), "%s/.local/share/bounce-boing-voyage/saves", home);
+    } else {
+        snprintf(dir, sizeof(dir), "saves");
+    }
+    if (nga_mkdirs(dir) != 0) return 0;
+    snprintf(out, out_cap, "%s/%s.sav", dir, leaf);
+    return 1;
+}
+
+static void hle_save_close_active(void) {
+    if (hle_save_wfh) {
+        int ok = (fflush(hle_save_wfh) == 0);
+        if (fclose(hle_save_wfh) != 0) ok = 0;
+        hle_save_wfh = NULL;
+        if (ok && hle_save_tmp_path[0] && hle_save_final_path[0]) {
+            if (rename(hle_save_tmp_path, hle_save_final_path) == 0) {
+                nga_logf("save: wrote \"%s\" (%u bytes)", hle_save_final_path, hle_save_wbytes);
+            } else {
+                nga_logf("save: rename failed \"%s\" -> \"%s\" (errno=%d)", hle_save_tmp_path, hle_save_final_path, errno);
+                unlink(hle_save_tmp_path);
+            }
+        } else if (hle_save_tmp_path[0]) {
+            unlink(hle_save_tmp_path);
+        }
+        hle_save_tmp_path[0] = 0;
+        hle_save_final_path[0] = 0;
+        hle_save_wbytes = 0;
+    }
+    if (hle_save_rbuf) {
+        free(hle_save_rbuf);
+        hle_save_rbuf = NULL;
+        hle_save_rsize = 0;
+        hle_save_rpos = 0;
+        hle_save_rname[0] = 0;
+    }
+}
+
+static void call_save_delete(Context *ctx) {
+    char path[4096];
+    if (nga_resolve_save_path(ctx, ctx->r[1], path, sizeof(path), NULL, 0)) {
+        unlink(path);
+    }
     ctx->r[0] = 0;
 }
-static void call_audio_info(Context *ctx) { if (ctx->r[0]) guest_write32(ctx->r[0], 0); ctx->r[0] = 0; }
+
+static void call_save_create(Context *ctx) {
+    hle_save_close_active();
+    char path[4096], leaf[128];
+    if (!nga_resolve_save_path(ctx, ctx->r[1], path, sizeof(path), leaf, sizeof(leaf))) {
+        ctx->r[0] = 1;
+        return;
+    }
+    snprintf(hle_save_final_path, sizeof(hle_save_final_path), "%s", path);
+    snprintf(hle_save_tmp_path, sizeof(hle_save_tmp_path), "%s.tmp", path);
+    hle_save_wfh = fopen(hle_save_tmp_path, "wb");
+    if (!hle_save_wfh) {
+        nga_logf("save: create failed \"%s\" (errno=%d)", hle_save_tmp_path, errno);
+        hle_save_tmp_path[0] = 0;
+        hle_save_final_path[0] = 0;
+        ctx->r[0] = 1;
+        return;
+    }
+    hle_save_wbytes = 0;
+    if (ctx->r[3]) guest_write32(ctx->r[3], hle_save_file);
+    ctx->r[0] = 0;
+}
+
+static void call_save_open(Context *ctx) {
+    hle_save_close_active();
+    char path[4096], leaf[128];
+    if (!nga_resolve_save_path(ctx, ctx->r[1], path, sizeof(path), leaf, sizeof(leaf))) {
+        ctx->r[0] = 1;
+        return;
+    }
+    FILE *fh = fopen(path, "rb");
+    if (!fh) {
+        ctx->r[0] = 1;
+        return;
+    }
+    if (fseek(fh, 0, SEEK_END) != 0) { fclose(fh); ctx->r[0] = 1; return; }
+    long sz = ftell(fh);
+    if (sz < 0 || sz > 16 * 1024 * 1024) { fclose(fh); ctx->r[0] = 1; return; }
+    rewind(fh);
+    uint8_t *buf = (uint8_t *)malloc(sz > 0 ? (size_t)sz : 1u);
+    if (!buf) { fclose(fh); ctx->r[0] = 1; return; }
+    if (sz > 0 && fread(buf, 1, (size_t)sz, fh) != (size_t)sz) {
+        free(buf); fclose(fh); ctx->r[0] = 1; return;
+    }
+    fclose(fh);
+    hle_save_rbuf = buf;
+    hle_save_rsize = (uint32_t)sz;
+    hle_save_rpos = 0;
+    snprintf(hle_save_rname, sizeof(hle_save_rname), "%s", leaf);
+    nga_logf("save: opened \"%s\" (%u bytes)", path, hle_save_rsize);
+    if (ctx->r[3]) guest_write32(ctx->r[3], hle_save_file);
+    ctx->r[0] = 0;
+}
+
+static void call_save_size(Context *ctx) {
+    char path[4096];
+    if (!nga_resolve_save_path(ctx, ctx->r[1], path, sizeof(path), NULL, 0)) {
+        if (ctx->r[2]) guest_write32(ctx->r[2], 0);
+        ctx->r[0] = 1;
+        return;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        if (ctx->r[2]) guest_write32(ctx->r[2], 0);
+        ctx->r[0] = 1;
+        return;
+    }
+    if (ctx->r[2]) guest_write32(ctx->r[2], (uint32_t)st.st_size);
+    ctx->r[0] = 0;
+}
+
+static void call_save_file_read(Context *ctx) {
+    uint32_t dst = ctx->r[1], len_ptr = ctx->r[2];
+    if (!hle_save_rbuf || !dst || !len_ptr) { ctx->r[0] = 1; return; }
+    uint32_t want = guest_read32(len_ptr);
+    uint32_t avail = (hle_save_rpos <= hle_save_rsize) ? (hle_save_rsize - hle_save_rpos) : 0u;
+    uint32_t n = want < avail ? want : avail;
+    for (uint32_t i = 0; i < n; i++) {
+        host_write8(ctx, dst + i, hle_save_rbuf[hle_save_rpos + i]);
+    }
+    hle_save_rpos += n;
+    guest_write32(len_ptr, n);
+    ctx->r[0] = 0;
+}
+
+static void call_save_file_write(Context *ctx) {
+    uint32_t src = ctx->r[1], len = ctx->r[2];
+    if (!hle_save_wfh || (!src && len > 0)) { ctx->r[0] = 1; return; }
+    uint8_t chunk[1024];
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t n = (len - done) > sizeof(chunk) ? (uint32_t)sizeof(chunk) : (len - done);
+        for (uint32_t i = 0; i < n; i++) chunk[i] = host_read8(ctx, src + done + i);
+        if (fwrite(chunk, 1, n, hle_save_wfh) != n) { ctx->r[0] = 1; return; }
+        done += n;
+    }
+    hle_save_wbytes += len;
+    ctx->r[0] = 0;
+}
+
+static void call_save_file_close(Context *ctx) {
+    hle_save_close_active();
+    ctx->r[0] = 0;
+}
+static void nga_audio_ensure(void) {
+    if (nga_sdl_audio || nga_sdl_audio_failed) return;
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        fprintf(stderr, "sdl-audio: init failed (%s), continuing muted\n", SDL_GetError());
+        nga_sdl_audio_failed = 1;
+        return;
+    }
+    SDL_AudioSpec spec = { SDL_AUDIO_S16, 1, 8000 };
+    nga_sdl_audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    if (!nga_sdl_audio) {
+        fprintf(stderr, "sdl-audio: open failed (%s), continuing muted\n", SDL_GetError());
+        nga_sdl_audio_failed = 1;
+        return;
+    }
+    SDL_ResumeAudioStreamDevice(nga_sdl_audio);
+    fprintf(stderr, "sdl-audio: 8000 Hz mono S16 playback ready\n");
+}
+
+static void call_audio_create_stream(Context *ctx) {
+    if (ctx->r[2] >= 0x10000000u && ctx->r[2] < 0x30000000u)
+        guest_write32(ctx->r[2], hle_audio_stream);
+    if (ctx->r[3] >= 0x20000000u && ctx->r[3] < 0x30000000u)
+        nga_audio_cb_obj = ctx->r[3];
+    ctx->r[0] = 0;
+}
+static void call_audio_info(Context *ctx) {
+    /* Called as AudioFormat GetFormat(out_struct, stream) where r0=out_struct, r1=stream. */
+    if (ctx->r[0] >= 0x10000000u && ctx->r[0] < 0x30000000u) {
+        guest_write32(ctx->r[0] + 0u, 8000u);
+        guest_write32(ctx->r[0] + 4u, 8000u);
+        guest_write32(ctx->r[0] + 8u, 1u);
+        guest_write32(ctx->r[0] + 12u, 1u);
+        guest_write32(ctx->r[0] + 16u, 2u);
+    }
+    ctx->r[0] = 0;
+}
+static void call_audio_stream_set_format(Context *ctx) { ctx->r[0] = 0; }
+static void call_audio_stream_start(Context *ctx) {
+    /* vtable[13] (0x34): Open() — schedule async event=0 callback after caller finishes updating flags. */
+    nga_audio_pending_open = 1;
+    ctx->r[0] = 0;
+}
+static void call_audio_stream_play(Context *ctx) {
+    /* vtable[15] (0x3C): Play() / Resume() */
+    nga_audio_playing = 1;
+    if (nga_sdl_audio && !nga_audio_muted) SDL_ResumeAudioStreamDevice(nga_sdl_audio);
+    ctx->r[0] = 0;
+}
+static void call_audio_stream_stop(Context *ctx) {
+    /* vtable[14] (0x38): Close() */
+    nga_audio_playing = 0;
+    nga_audio_opened = 0;
+    nga_audio_pending_open = 0;
+    if (nga_sdl_audio) SDL_PauseAudioStreamDevice(nga_sdl_audio);
+    ctx->r[0] = 0;
+}
+static void call_audio_stream_pause(Context *ctx) {
+    /* vtable[16] (0x40): Stop() / Pause() */
+    nga_audio_playing = 0;
+    if (nga_sdl_audio) SDL_PauseAudioStreamDevice(nga_sdl_audio);
+    ctx->r[0] = 0;
+}
+static void call_audio_buf_lock(Context *ctx) {
+    if (ctx->r[1] >= 0x10000000u && ctx->r[1] < 0x30000000u)
+        guest_write32(ctx->r[1], nga_audio_pcm_addr);
+    if (ctx->r[2] >= 0x10000000u && ctx->r[2] < 0x30000000u)
+        guest_write32(ctx->r[2], 0x300u);
+    ctx->r[0] = 0;
+}
+static void call_audio_buf_unlock(Context *ctx) {
+    nga_audio_bytes_written = ctx->r[1];
+    ctx->r[0] = 0;
+}
 
 static void call_renderer_method(Context *ctx) {
     if (getenv("HLE_RENDERER_TRACE")) fprintf(stderr, "renderer method r0=0x%08X lr=0x%08X\n", ctx->r[0], ctx->r[14]);
@@ -524,25 +1179,49 @@ static void call_renderer_create(Context *ctx) {
     }
 }
 
-static void hle_call_guest(Context *ctx, uint32_t fn, uint32_t arg) {
+static void hle_call_guest3(Context *ctx, uint32_t fn, uint32_t r0, uint32_t r1, uint32_t r2) {
     if (!fn) return;
     uint32_t saved[16];
     memcpy(saved, ctx->r, sizeof(saved));
     uint8_t n = ctx->n, z = ctx->z, c = ctx->c, v = ctx->v, thumb = ctx->thumb, exit = (uint8_t)ctx->exit;
     int32_t budget = ctx->budget;
-    ctx->r[0] = arg;
+    ctx->r[0] = r0;
+    ctx->r[1] = r1;
+    ctx->r[2] = r2;
     ctx->r[14] = RETURN_SENTINEL;
     ctx->r[15] = fn & ~1u;
     ctx->thumb = (uint8_t)(fn & 1);
     Code code = ctx->host->lookup(ctx, fn | (fn & 1));
     int32_t before = ctx->budget;
+    /* Nested guest work (ctors, and especially the loader thread) shares
+       the outer budget but the outer code cannot resume it: a nested
+       budget-out would silently truncate the work while the outer run
+       carries on (the loading spin starts just as the first budget dies).
+       Refill and re-dispatch the nested call a few times so it can finish;
+       the outer budget is still restored afterwards. */
+    int refills = 0;
     if (code) code(ctx);
+    while (ctx->exit == EXIT_BUDGET && refills < 3) {
+        refills++;
+        if (getenv("HLE_THREAD_TRACE"))
+            fprintf(stderr, "guest-call refill fn=0x%08X pc=0x%08X\n", fn, ctx->r[15]);
+        ctx->budget = 2147483647;
+        ctx->exit = EXIT_NONE;
+        uint32_t key = (ctx->r[15] & ~1u) | ctx->thumb;
+        code = ctx->host->lookup(ctx, key);
+        if (!code) { ctx->exit = EXIT_UNWIND; break; }
+        code(ctx);
+    }
     if (getenv("HLE_CTOR_TRACE")) fprintf(stderr, "ctor fn=0x%08X budget %d -> %d\n", fn, before, ctx->budget);
     if (ctx->exit != EXIT_NONE && getenv("HLE_THREAD_TRACE"))
         fprintf(stderr, "guest-call fn=0x%08X exit=%u r15=0x%08X budget %d -> %d\n", fn, ctx->exit, ctx->r[15], before, ctx->budget);
     memcpy(ctx->r, saved, sizeof(saved));
     ctx->n = n; ctx->z = z; ctx->c = c; ctx->v = v;
     ctx->thumb = thumb; ctx->exit = exit; ctx->budget = budget;
+}
+
+static void hle_call_guest(Context *ctx, uint32_t fn, uint32_t arg) {
+    hle_call_guest3(ctx, fn, arg, 0u, 0u);
 }
 
 static int hle_current;
@@ -620,10 +1299,15 @@ static void call_plugin_size(Context *ctx) {
     }
 }
 
+static void call_plugin_license_state(Context *ctx) {
+    if (ctx->r[2]) guest_write32(ctx->r[2], 2u); /* 2 = full licensed version */
+    ctx->r[0] = 0;
+}
+
 static void call_plugin_open(Context *ctx) {
     uint8_t *data = NULL;
     uint32_t size = 0;
-    if (getenv("HLE_PLUGIN_TRACE")) { char pbuf[256]; uint32_t n = read_guest_path(ctx, ctx->r[1], pbuf, sizeof(pbuf)); fprintf(stderr, "open cb pathlen=%u path=\"%s\" r1=0x%08X r2=0x%08X\n", n, pbuf, ctx->r[1], ctx->r[2]); }
+    if (getenv("HLE_PLUGIN_TRACE")) { char pbuf[256]; uint32_t n = read_guest_path(ctx, ctx->r[1], pbuf, sizeof(pbuf)); fprintf(stderr, "open cb pathlen=%u path=\"%s\" r1=0x%08X r2=0x%08X lr=0x%08X\n", n, pbuf, ctx->r[1], ctx->r[2], ctx->r[14]); }
     if (!load_guest_asset(ctx, ctx->r[1], &data, &size)) { ctx->r[0] = 0xffffffffu; return; }
     free(hle_plugin_data);
     hle_plugin_data = data;
@@ -641,6 +1325,7 @@ static uint32_t plugin_file_size(void) { return hle_plugin_size; }
 static void call_plugin_file_status(Context *ctx) { ctx->r[0] = 0; }
 
 static void call_plugin_file_seek(Context *ctx) {
+    if (getenv("HLE_PLUGIN_TRACE")) fprintf(stderr, "seek r0=0x%08X r1=%u pos=%u size=%u lr=0x%08X\n", ctx->r[0], ctx->r[1], hle_plugin_pos, hle_plugin_size, ctx->r[14]);
     hle_plugin_pos = ctx->r[1];
     if (hle_plugin_pos > hle_plugin_size) hle_plugin_pos = hle_plugin_size;
     ctx->r[0] = 0;
@@ -669,6 +1354,17 @@ static void call_plugin_file_read_stream(Context *ctx) {
 
 static void call_plugin_file_close(Context *ctx) { ctx->r[0] = 0; }
 
+/* Game-service async completion (id 0x1000601, slot 11/+0x2C). The game
+   starts the op then sleep-polls [DAT+0x1C] (f_000300FC case 2). The real
+   service runs elsewhere; synchronously mark its completion flag so the
+   single-threaded run proceeds. r1 is DAT+0x14 (or 0); the flag is at
+   DAT+0x1C = r1+8. If the op ever carries result data the 0x1E path needs,
+   this will have to grow a real implementation. */
+static void call_game_service_done(Context *ctx) {
+    if (ctx->r[1]) guest_write32(ctx->r[1] + 8u, 1);
+    ctx->r[0] = 0;
+}
+
 static void hle_invoke(int index, Context *ctx) {
     switch (index) {
     case CALL_NOOP: call_noop(ctx); break;
@@ -690,10 +1386,22 @@ static void hle_invoke(int index, Context *ctx) {
     case CALL_BACKBUFFER_CREATE: call_backbuffer_create(ctx); break;
     case CALL_BACKBUFFER_INFO: call_backbuffer_info(ctx); break;
     case CALL_TELEPHONY_BIND: call_telephony_bind(ctx); break;
+    case CALL_SAVE_CREATE: call_save_create(ctx); break;
     case CALL_SAVE_OPEN: call_save_open(ctx); break;
+    case CALL_SAVE_DELETE: call_save_delete(ctx); break;
     case CALL_SAVE_SIZE: call_save_size(ctx); break;
+    case CALL_SAVE_FILE_READ: call_save_file_read(ctx); break;
+    case CALL_SAVE_FILE_WRITE: call_save_file_write(ctx); break;
+    case CALL_SAVE_FILE_CLOSE: call_save_file_close(ctx); break;
     case CALL_AUDIO_CREATE_STREAM: call_audio_create_stream(ctx); break;
     case CALL_AUDIO_INFO: call_audio_info(ctx); break;
+    case CALL_AUDIO_STREAM_SET_FORMAT: call_audio_stream_set_format(ctx); break;
+    case CALL_AUDIO_STREAM_START: call_audio_stream_start(ctx); break;
+    case CALL_AUDIO_STREAM_PLAY: call_audio_stream_play(ctx); break;
+    case CALL_AUDIO_STREAM_STOP: call_audio_stream_stop(ctx); break;
+    case CALL_AUDIO_STREAM_PAUSE: call_audio_stream_pause(ctx); break;
+    case CALL_AUDIO_BUF_LOCK: call_audio_buf_lock(ctx); break;
+    case CALL_AUDIO_BUF_UNLOCK: call_audio_buf_unlock(ctx); break;
     case CALL_RENDERER_CREATE: call_renderer_create(ctx); break;
     case CALL_RENDERER_METHOD: call_renderer_method(ctx); break;
     case CALL_RENDERER_METHOD + 1: call_renderer_method(ctx); break;
@@ -703,6 +1411,7 @@ static void hle_invoke(int index, Context *ctx) {
     case CALL_RENDERER_METHOD + 5: call_renderer_method6(ctx); break;
     case CALL_PLUGIN_SIZE: call_plugin_size(ctx); break;
     case CALL_PLUGIN_OPEN: call_plugin_open(ctx); break;
+    case CALL_PLUGIN_LICENSE_STATE: call_plugin_license_state(ctx); break;
     case CALL_PLUGIN_FILE_READ: call_plugin_file_read(ctx); break;
     case CALL_PLUGIN_FILE_READ_STREAM: call_plugin_file_read_stream(ctx); break;
     case CALL_PLUGIN_FILE_STATUS: call_plugin_file_status(ctx); break;
@@ -712,11 +1421,18 @@ static void hle_invoke(int index, Context *ctx) {
     case CALL_BACKBUFFER_GET_SIZE: call_backbuffer_get_size(ctx); break;
     case CALL_BACKBUFFER_GET_FORMAT: call_backbuffer_get_format(ctx); break;
     case CALL_BACKBUFFER_GET_PIXELS: call_backbuffer_get_pixels(ctx); break;
+    case CALL_GAME_SERVICE_DONE: call_game_service_done(ctx); break;
     default: call_noop(ctx); break;
     }
 }
 
 static void hle_callback(Context *ctx) {
+    NgaHleTrace *he = &nga_hle_ring[nga_hle_ring_idx++ & 31u];
+    he->call_id = hle_current;
+    he->lr = ctx->r[14];
+    he->r0 = ctx->r[0];
+    he->r1 = ctx->r[1];
+    he->r2 = ctx->r[2];
     if (getenv("HLE_TRACE")) fprintf(stderr, "hle %d pc=0x%08X r0=0x%08X r1=0x%08X r2=0x%08X r3=0x%08X\n", hle_current, ctx->r[14] - 4, ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3]);
     if (getenv("HLE_CALLBACK_TRACE")) fprintf(stderr, "cb enter %d pc=0x%08X lr=0x%08X r0=0x%08X r1=0x%08X r2=0x%08X r3=0x%08X\n", hle_current, ctx->r[15], ctx->r[14], ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3]);
     hle_invoke(hle_current, ctx);
@@ -726,12 +1442,25 @@ static void hle_callback(Context *ctx) {
 
 static uint32_t hle_alloc(Harness *harness, uint32_t size) {
     if (!size) return 0;
-    size = (size + 7u) & ~7u;
-    if (size > HEAP_SIZE || harness->heap_next > HEAP_SIZE - size) fail("guest heap exhausted", size);
+    if (size == 0x25800u) size = NGA_MAX_FB_W * NGA_MAX_FB_H * 2u;
+    else if (size == 0x4B000u) size = NGA_MAX_FB_W * NGA_MAX_FB_H * 4u;
+    /* Symbian RHeap-compatible cell header: the loader's buffer manager
+       reads [ptr-4] as the allocation size (resource name strings have no
+       game-written header, so without this it reads adjacent heap text as
+       a gigabyte size and the compaction check throws). Layout: 8-byte
+       header ([base+0]=0, [base+4]=rounded size), return base+8 (stays
+       8-aligned; [ret-4] is the size, [ret-8] is zero). */
+    uint32_t usable = (size + 7u) & ~7u;
+    uint32_t total = usable + 8u;
+    if (total > HEAP_SIZE || harness->heap_next > HEAP_SIZE - total) fail("guest heap exhausted", size);
     uint32_t address = HEAP_BASE + harness->heap_next;
-    harness->heap_next += size;
-    if (getenv("HLE_ALLOC_TRACE")) fprintf(stderr, "alloc 0x%08X size 0x%X lr=0x%08X\n", address, size, active_context ? active_context->r[14] : 0);
-    return address;
+    harness->heap_next += total;
+    guest_write32(address + 4, usable);
+    uint32_t out = address + 8u;
+    static int alloc_tr = -1;
+    if (alloc_tr < 0) alloc_tr = getenv("HLE_ALLOC_TRACE") != NULL;
+    if (alloc_tr) fprintf(stderr, "alloc 0x%08X size 0x%X lr=0x%08X\n", out, size, active_context ? active_context->r[14] : 0);
+    return out;
 }
 
 static void hle_factory(Context *ctx) {
@@ -778,13 +1507,33 @@ static void guest_sprintf(Context *ctx) {
             host_write8(ctx, out++, (uint8_t)'%');
             continue;
         }
+        uint32_t spec_start = i - 1;
         int zero = 0, width = 0;
         if (c == '0') { zero = 1; c = (char)host_read8(ctx, fmt + ++i); }
         while (c >= '0' && c <= '9') {
             width = width * 10 + (c - '0');
             c = (char)host_read8(ctx, fmt + ++i);
         }
+        if (c == '.') { do { c = (char)host_read8(ctx, fmt + ++i); } while ((c >= '0' && c <= '9') || c == '*'); }
         while (c == 'l' || c == 'h' || c == 'z') c = (char)host_read8(ctx, fmt + ++i);
+        if (c == 'f' || c == 'F' || c == 'e' || c == 'E' || c == 'g' || c == 'G') {
+            /* Double in the next (even-aligned) arg pair; hand the whole
+               specifier to the host printf so width/precision/zero all
+               behave. Fixes literal "%g" in formatted messages. */
+            if (consumed & 1) consumed++;
+            uint32_t lo = args[consumed < 8 ? consumed : 7];
+            uint32_t hi = args[consumed + 1 < 8 ? consumed + 1 : 7];
+            if (consumed < 8) consumed += 2;
+            union { double d; uint64_t u; } dd; dd.u = ((uint64_t)hi << 32) | lo;
+            char spec[32]; uint32_t sl = i - spec_start + 1;
+            if (sl > 31) sl = 31;
+            for (uint32_t k = 0; k < sl; k++) spec[k] = (char)host_read8(ctx, fmt + spec_start + k);
+            spec[sl] = 0;
+            char ob[128];
+            snprintf(ob, sizeof(ob), spec, dd.d);
+            for (char *p = ob; *p; p++) host_write8(ctx, out++, (uint8_t)*p);
+            continue;
+        }
         uint32_t value = args[consumed < 8 ? consumed : 7];
         if (consumed < 8) consumed++;
         if (c == 's') {
@@ -823,7 +1572,7 @@ static void guest_sprintf(Context *ctx) {
         while (n) host_write8(ctx, out++, (uint8_t)temp[--n]);
     }
     host_write8(ctx, out, 0);
-    if (getenv("HLE_SPRINTF_TRACE")) fprintf(stderr, "sprintf fmt=0x%08X dst=0x%08X out=0x%08X\n", fmt, dest, out);
+    if (getenv("HLE_SPRINTF_TRACE")) { char fb[121], rb[121]; int i; for (i = 0; i < 120; i++) { uint8_t c = host_read8(ctx, fmt + i); if (!c) break; fb[i] = (char)c; } fb[i] = 0; for (i = 0; i < 120 && dest + i < out; i++) rb[i] = (char)host_read8(ctx, dest + i); rb[i] = 0; fprintf(stderr, "sprintf fmt=\"%s\" -> \"%s\" lr=0x%08X args=%08X %08X stk=%08X %08X %08X %08X\n", fb, rb, ctx->r[14], ctx->r[2], ctx->r[3], guest_read32(ctx->r[13]), guest_read32(ctx->r[13]+4), guest_read32(ctx->r[13]+8), guest_read32(ctx->r[13]+12)); }
     ctx->r[0] = out - dest;
 }
 
@@ -883,7 +1632,9 @@ static void guest_utf16_sprintf(Context *ctx, uint32_t dest, uint32_t size, uint
 }
 
 static void hle_import(Context *ctx, const ImportInfo *import) {
-    if (getenv("HLE_LIBM_TRACE")) {
+    static int libm_tr = -1;
+    if (libm_tr < 0) libm_tr = getenv("HLE_LIBM_TRACE") != NULL;
+    if (libm_tr) {
         if (!strcmp(import->dll, "libm") && import->ordinal == 4) {
             uint32_t p = ctx->r[9];
             union { double d; uint64_t u; } v; v.u = 0;
@@ -898,15 +1649,80 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
             fprintf(stderr, "libm122: a=%g b=%g lr=0x%08X\n", a.d, b.d, ctx->r[14]);
         }
     }
-    if (!strcmp(import->dll, "runtime") && import->ordinal == 10) { hle_factory(ctx); return; }
+    if (!strcmp(import->dll, "runtime") && import->ordinal == 10) {
+        /* Two shapes share this slot: hle_factory(id, out_ptr) when r1 is a
+           guest pointer and r0 is a small ID, and __aeabi_f2iz(float r0). */
+        if (ctx->r[0] < 0x10000000u && ctx->r[1] >= 0x10000000u && ctx->r[1] < 0x30000000u) {
+            hle_factory(ctx);
+        } else {
+            union { float f; uint32_t u; } a;
+            a.u = ctx->r[0];
+            ctx->r[0] = (uint32_t)(int32_t)a.f;
+        }
+        return;
+    }
     if (!strcmp(import->dll, "runtime") && import->ordinal == 11) {
-        hle_time_us += 16667;
+        if (nga_realtime_clock()) {
+            /* Lower Bounce3D.exe's built-in 33333 us (30 FPS) spin-wait floor
+               at 0x00059EEC to a 500 us safety floor so dt >= 0.0005s while
+               allowing 60/120/VSync/Uncapped FPS at normal 1x game speed. */
+            if (!nga_floor_patched) {
+                nga_floor_patched = 1;
+                if (guest_read32(0x00059EECu) == 33333u) {
+                    guest_write32(0x00059EECu, 500u);
+                }
+            }
+            /* Avoid burning 100% CPU inside the guest's 0x00059D94 spin-wait. */
+            if (ctx->r[14] == 0x00059D98u) {
+                SDL_DelayNS(200000ull);
+            }
+            hle_time_us = nga_guest_time_us();
+        } else {
+            hle_time_us += 16667;
+        }
         ctx->r[0] = (uint32_t)hle_time_us;
         ctx->r[1] = (uint32_t)(hle_time_us >> 32);
         return;
     }
-    if (!strcmp(import->dll, "runtime") && (import->ordinal == 9 || import->ordinal == 12)) { ctx->r[0] = 0; return; }
-    if (!strcmp(import->dll, "ArenaEnv") && import->ordinal == 1) { ctx->r[0] = 0; return; }
+    if (!strcmp(import->dll, "runtime") && import->ordinal == 9) { ctx->r[0] = 0; return; }
+    if (!strcmp(import->dll, "runtime") && import->ordinal == 12) {
+        /* __aeabi_fadd(float r0, float r1) -> float r0. */
+        union { float f; uint32_t u; } a, b;
+        a.u = ctx->r[0]; b.u = ctx->r[1];
+        a.f = a.f + b.f;
+        ctx->r[0] = a.u;
+        return;
+    }
+    if (!strcmp(import->dll, "ngiutil")) {
+        union { float f; uint32_t u; } a, b;
+        a.u = ctx->r[0]; b.u = ctx->r[1];
+        if (import->ordinal == 13) { a.f = (b.f != 0.0f) ? (a.f / b.f) : 0.0f; ctx->r[0] = a.u; return; }
+        if (import->ordinal == 14) { a.f = a.f * b.f; ctx->r[0] = a.u; return; }
+        if (import->ordinal == 17) { a.f = b.f - a.f; ctx->r[0] = a.u; return; }
+    }
+    if (!strcmp(import->dll, "ArenaEnv")) {
+        union { float f; uint32_t u; } a, b;
+        a.u = ctx->r[0]; b.u = ctx->r[1];
+        if (import->ordinal == 1) {
+            if (isnan(a.f) || isnan(b.f)) {
+                ctx->n = 0; ctx->z = 0; ctx->c = 1; ctx->v = 1;
+            } else {
+                ctx->n = (a.f < b.f) ? 1 : 0;
+                ctx->z = (a.f == b.f) ? 1 : 0;
+                ctx->c = (a.f >= b.f) ? 1 : 0;
+                ctx->v = 0;
+            }
+            return;
+        }
+        if (import->ordinal == 2) { a.f = a.f - b.f; ctx->r[0] = a.u; return; }
+    }
+    if (!strcmp(import->dll, "libc") && import->ordinal == 72) {
+        union { float f; uint32_t u; } a;
+        a.u = ctx->r[0];
+        a.f = floorf(a.f);
+        ctx->r[0] = a.u;
+        return;
+    }
     if (!strcmp(import->dll, "libc") && import->ordinal == 31) {
         uint32_t dest = ctx->r[0], src = ctx->r[1], count = ctx->r[2];
         for (uint32_t i = 0; i < count; i++) host_write8(ctx, dest + i, host_read8(ctx, src + i));
@@ -931,11 +1747,42 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
         memcpy(&ctx->r[0], &value, sizeof(value));
         return;
     }
-    if (!strcmp(import->dll, "libstdcpp") && (import->ordinal == 986 || import->ordinal == 988)) {
-        ctx->r[0] = 0;
+    static int tr_450 = -1, tr_986 = -1;
+    if (tr_450 < 0) { tr_450 = getenv("HLE_450_TRACE") != NULL; tr_986 = getenv("HLE_986_TRACE") != NULL; }
+    if (tr_450 && !strcmp(import->dll, "libstdcpp") && import->ordinal == 450) {
+        fprintf(stderr, "ord450 value=%d (0x%08X) lr=0x%08X\n", (int32_t)ctx->r[0], ctx->r[0], ctx->r[14]);
+    }
+    if (tr_986 && !strcmp(import->dll, "libstdcpp") && import->ordinal == 986) {
+        fprintf(stderr, "ord986 value=%u (0x%08X) lr=0x%08X\n", ctx->r[0], ctx->r[0], ctx->r[14]);
+    }
+    if (!strcmp(import->dll, "libstdcpp") && (import->ordinal == 450 || import->ordinal == 986)) {
+        /* int/uint to double bits (manual port ngage_platform rounds
+           these through bits((double)value)). The stub 0.0 collapsed
+           every converted count/scale to zero. */
+        union { double d; uint64_t u; } r;
+        r.d = (import->ordinal == 450) ? (double)(int32_t)ctx->r[0] : (double)ctx->r[0];
+        ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
         return;
     }
-    if (!strcmp(import->dll, "libstdcpp") && (import->ordinal == 990 || import->ordinal == 992)) {
+    if (!strcmp(import->dll, "libstdcpp") && import->ordinal == 988) {
+        /* __aeabi_ui2f: uint32 in r0 to single-precision float in r0. */
+        union { float f; uint32_t u; } out;
+        out.f = (float)(uint32_t)ctx->r[0];
+        ctx->r[0] = out.u;
+        return;
+    }
+    if (!strcmp(import->dll, "libstdcpp") && import->ordinal == 990) {
+        /* Allocator-shaped at every observed site (small r0 size, extra
+           args, sometimes a completion callback); the u64-to-float reading
+           breaks a 100KB buffer request (r6=100000.0f used as pointer).
+           If a float-shaped site ever appears, split by shape. */
+        ctx->r[0] = hle_alloc((Harness *)ctx->user, ctx->r[0]);
+        return;
+    }
+    if (!strcmp(import->dll, "libstdcpp") && import->ordinal == 992) {
+        /* Allocator family (all observed sites pass sizes/counts/ctors,
+           never float pairs; callers null-check the result). A predicate
+           reading of 992 was disproved by the call shapes. */
         ctx->r[0] = hle_alloc((Harness *)ctx->user, ctx->r[0]);
         return;
     }
@@ -971,6 +1818,17 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
             ctx->r[0] = 0;
             return;
         }
+        if (ctx->r[14] >= 0x000BC2F0u && ctx->r[14] < 0x000BC440u) {
+            if (!nga_n3d_ctx && ctx->r[4] >= 0x20000000u && ctx->r[4] < 0x30000000u) {
+                nga_n3d_ctx = ctx->r[4];
+                nga_n3d_arg1 = hle_backbuffer;
+                nga_n3d_arg2 = 0x100000u;
+            }
+            if (ctx->r[0] < NGA_MAX_FB_W * NGA_MAX_FB_H * 4u) {
+                ctx->r[0] = hle_alloc((Harness *)ctx->user, NGA_MAX_FB_W * NGA_MAX_FB_H * 4u);
+                return;
+            }
+        }
         ctx->r[0] = hle_alloc((Harness *)ctx->user, ctx->r[0]);
         return;
     }
@@ -988,6 +1846,57 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
         int c = (int)(ctx->r[0] & 0xff);
         if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
         ctx->r[0] = (uint32_t)c;
+        return;
+    }
+    if (!strcmp(import->dll, "libc") && import->ordinal == 378) {
+        /* strtok(char *str, const char *delim) */
+        static uint32_t strtok_pos;
+        uint32_t p = ctx->r[0] ? ctx->r[0] : strtok_pos;
+        uint32_t delim_p = ctx->r[1];
+        if (!p || !delim_p) { ctx->r[0] = 0; return; }
+        char delim[64];
+        for (int i = 0; i < 63; i++) {
+            delim[i] = (char)host_read8(ctx, delim_p + (uint32_t)i);
+            if (!delim[i]) break;
+        }
+        delim[63] = 0;
+        while (1) {
+            uint8_t c = host_read8(ctx, p);
+            if (!c) { strtok_pos = 0; ctx->r[0] = 0; return; }
+            if (!strchr(delim, (char)c)) break;
+            p++;
+        }
+        uint32_t tok = p;
+        while (1) {
+            uint8_t c = host_read8(ctx, p);
+            if (!c) { strtok_pos = p; break; }
+            if (strchr(delim, (char)c)) {
+                host_write8(ctx, p, 0);
+                strtok_pos = p + 1u;
+                break;
+            }
+            p++;
+        }
+        ctx->r[0] = tok;
+        return;
+    }
+    if (!strcmp(import->dll, "libc") && (import->ordinal == 380 || import->ordinal == 384)) {
+        /* strtol (380) / strtoul (384)(const char *nptr, char **endptr, int base) */
+        uint32_t s_addr = ctx->r[0], endp_addr = ctx->r[1];
+        int base = (int)ctx->r[2];
+        char buf[128];
+        if (!s_addr) { ctx->r[0] = 0; return; }
+        for (int i = 0; i < 127; i++) {
+            buf[i] = (char)host_read8(ctx, s_addr + (uint32_t)i);
+            if (!buf[i]) break;
+        }
+        buf[127] = 0;
+        char *end = buf;
+        uint32_t res = (import->ordinal == 380)
+            ? (uint32_t)(int32_t)strtol(buf, &end, base)
+            : (uint32_t)strtoul(buf, &end, base);
+        if (endp_addr) guest_write32(endp_addr, s_addr + (uint32_t)(end - buf));
+        ctx->r[0] = res;
         return;
     }
     if (!strcmp(import->dll, "libc") && import->ordinal == 185) {
@@ -1041,6 +1950,17 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
             if (!c) break;
         }
         ctx->r[0] = dst;
+        return;
+    }
+    if (!strcmp(import->dll, "libc") && import->ordinal == 232) {
+        /* memcmp(const void *s1, const void *s2, size_t n) */
+        uint32_t a = ctx->r[0], b = ctx->r[1], n = ctx->r[2];
+        int diff = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            int ca = host_read8(ctx, a + i), cb = host_read8(ctx, b + i);
+            if (ca != cb) { diff = ca - cb; break; }
+        }
+        ctx->r[0] = (uint32_t)diff;
         return;
     }
     if (!strcmp(import->dll, "libc") && import->ordinal == 221) {
@@ -1097,13 +2017,16 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
         return;
     }
     if (!strcmp(import->dll, "libz") && import->ordinal == 5) {
-        uint32_t left = ctx->r[0], right = ctx->r[1], count = ctx->r[2];
-        int diff = 0;
-        for (uint32_t i = 0; i < count; i++) {
-            int a = host_read8(ctx, left + i), b = host_read8(ctx, right + i);
-            if (a != b || !a) { diff = a - b; break; }
+        /* crc32(uLong crc, const Bytef *buf, uInt len) */
+        uint32_t crc = ctx->r[0], buf = ctx->r[1], len = ctx->r[2];
+        if (!buf) { ctx->r[0] = 0; return; }
+        crc = ~crc;
+        for (uint32_t i = 0; i < len; i++) {
+            crc ^= host_read8(ctx, buf + i);
+            for (int b = 0; b < 8; b++)
+                crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
         }
-        ctx->r[0] = (uint32_t)diff;
+        ctx->r[0] = ~crc;
         return;
     }
     if (!strcmp(import->dll, "libc") && import->ordinal == 350) {
@@ -1132,6 +2055,12 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
             name[i] = (char)host_read8(ctx, ctx->r[1] + (uint32_t)i);
             if (!name[i]) break;
         }
+        if (!getenv("NGA_NO_REAL_RENDERER") && !strcmp(name, "1")) {
+            if (getenv("NGA_NR_TRACE"))
+                fprintf(stderr, "BBVdl_ord4 name=1 -> REAL NRenderer export1 lr=0x%08X\n", ctx->r[14]);
+            ctx->r[0] = 0x11007658u;
+            return;
+        }
         int call = CALL_RENDERER_CREATE;
         if (strcmp(name, "1")) {
             call = CALL_RENDERER_METHOD;
@@ -1142,15 +2071,65 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
         ctx->r[0] = HLE_CALL_BASE + (uint32_t)call * HLE_CALL_STRIDE;
         return;
     }
+    if (import && (!strcmp(import->dll, "scppnwdl") || !strcmp(import->dll, "drtaeabi"))
+        && (import->ordinal == 3 || import->ordinal == 5 || import->ordinal == 7
+            || import->ordinal == 158 || import->ordinal == 184)) {
+        /* TEMP scppnwdl/drtaeabi bring-up: log call shape. */
+        fprintf(stderr, "nrdep %s_ord%u r0=0x%08X r1=0x%08X r2=0x%08X r3=0x%08X lr=0x%08X\n",
+            import->dll, import->ordinal, ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3], ctx->r[14]);
+        if (!strcmp(import->dll, "scppnwdl") && (import->ordinal == 5 || import->ordinal == 7)) {
+            uint32_t size = ctx->r[0] ? ctx->r[0] : 0x400u;
+            ctx->r[0] = hle_alloc((Harness *)ctx->user, size);
+            return;
+        }
+        if (!strcmp(import->dll, "scppnwdl") && import->ordinal == 7) {
+            /* ord7(size): allocate the renderer instance (export1 checks
+               for NULL and inits it via FUN_0000f58c). Heap pages are
+               calloc-zeroed. */
+            uint32_t size = ctx->r[0] ? ctx->r[0] : 0xB4u;
+            ctx->r[0] = hle_alloc((Harness *)ctx->user, size);
+            return;
+        }
+        ctx->r[0] = 0;
+        return;
+    }
     if (!strcmp(import->dll, "drtaeabi") && import->ordinal == 167) {
         uint32_t dst = ctx->r[0], src = ctx->r[1], count = ctx->r[2];
         for (uint32_t i = 0; i < count; i++) host_write8(ctx, dst + i, host_read8(ctx, src + i));
         return;
     }
     if (!strcmp(import->dll, "drtaeabi") && import->ordinal == 135) {
+        /* __aeabi_idivmod: int32(r0) / int32(r1) -> q(r0), r(r1). */
+        int32_t num = (int32_t)ctx->r[0], den = (int32_t)ctx->r[1];
+        int32_t q = 0, r = 0;
+        if (den != 0) {
+            if (num == INT32_MIN && den == -1) { q = INT32_MIN; r = 0; }
+            else { q = num / den; r = num % den; }
+        }
+        ctx->r[0] = (uint32_t)q;
+        ctx->r[1] = (uint32_t)r;
+        return;
+    }
+    if (!strcmp(import->dll, "drtaeabi") && import->ordinal == 155) {
+        /* __aeabi_uidivmod: uint32(r0) / uint32(r1) -> q(r0), r(r1). */
         uint32_t numerator = ctx->r[0], denominator = ctx->r[1];
         ctx->r[0] = denominator ? numerator / denominator : 0;
         ctx->r[1] = denominator ? numerator % denominator : 0;
+        return;
+    }
+    if (!strcmp(import->dll, "drtaeabi") && import->ordinal == 139) {
+        /* __aeabi_ldivmod: int64(r0,r1) / int64(r2,r3) -> q(r0,r1), r(r2,r3).
+           Used by NRenderer frustum plane normalizer (0xBDF70) and 3D polygon
+           clipper (0xA1580) with signed fixed-point operands. */
+        int64_t num = (int64_t)(((uint64_t)ctx->r[1] << 32) | ctx->r[0]);
+        int64_t den = (int64_t)(((uint64_t)ctx->r[3] << 32) | ctx->r[2]);
+        int64_t q = 0, r = 0;
+        if (den != 0) {
+            if (num == INT64_MIN && den == -1) { q = INT64_MIN; r = 0; }
+            else { q = num / den; r = num % den; }
+        }
+        ctx->r[0] = (uint32_t)(uint64_t)q; ctx->r[1] = (uint32_t)((uint64_t)q >> 32);
+        ctx->r[2] = (uint32_t)(uint64_t)r; ctx->r[3] = (uint32_t)((uint64_t)r >> 32);
         return;
     }
     if (!strcmp(import->dll, "libm")) {
@@ -1176,6 +2155,107 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
             ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
             return;
         }
+        if (import->ordinal == 148) {
+            /* tanf(float r0) -> float r0 (used in 3D projection 0x7A3E0). */
+            union { float f; uint32_t u; } a;
+            a.u = ctx->r[0];
+            a.f = tanf(a.f);
+            ctx->r[0] = a.u;
+            return;
+        }
+        if (import->ordinal == 33) {
+            /* atanf(float r0) -> float r0 (used in camera FOV 0x98CA0/0x98DD8). */
+            union { float f; uint32_t u; } a;
+            a.u = ctx->r[0];
+            a.f = atanf(a.f);
+            ctx->r[0] = a.u;
+            return;
+        }
+        if (import->ordinal == 23) {
+            union { float f; uint32_t u; } a;
+            a.u = ctx->r[0]; a.f = acosf(a.f); ctx->r[0] = a.u; return;
+        }
+        if (import->ordinal == 31) {
+            x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+            y.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+            r.d = atan2(x.d, y.d);
+            ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+            return;
+        }
+        if (import->ordinal == 32) {
+            union { float f; uint32_t u; } a, b, out;
+            a.u = ctx->r[0]; b.u = ctx->r[1];
+            out.f = atan2f(a.f, b.f);
+            ctx->r[0] = out.u;
+            return;
+        }
+        if (import->ordinal == 44) {
+            union { float f; uint32_t u; } a;
+            a.u = ctx->r[0]; a.f = cosf(a.f); ctx->r[0] = a.u; return;
+        }
+        if (import->ordinal == 59) {
+            union { float f; uint32_t u; } a;
+            a.u = ctx->r[0]; a.f = fabsf(a.f); ctx->r[0] = a.u; return;
+        }
+        if (import->ordinal == 75) {
+            x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+            y.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+            r.d = y.d != 0.0 ? fmod(x.d, y.d) : 0.0;
+            ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+            return;
+        }
+        if (import->ordinal == 76) {
+            union { float f; uint32_t u; } a, b;
+            a.u = ctx->r[0]; b.u = ctx->r[1];
+            a.f = b.f != 0.0f ? fmodf(a.f, b.f) : 0.0f;
+            ctx->r[0] = a.u; return;
+        }
+        if (import->ordinal == 141) {
+            x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+            r.d = sin(x.d);
+            ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32); return;
+        }
+        if (import->ordinal == 142) {
+            union { float f; uint32_t u; } a;
+            a.u = ctx->r[0]; a.f = sinf(a.f); ctx->r[0] = a.u; return;
+        }
+        if (import->ordinal == 145) {
+            x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+            r.d = x.d >= 0.0 ? sqrt(x.d) : 0.0;
+            ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32); return;
+        }
+        if (import->ordinal == 146) {
+            union { float f; uint32_t u; } a;
+            a.u = ctx->r[0]; a.f = sqrtf(a.f); ctx->r[0] = a.u; return;
+        }
+        if (import->ordinal != 122 && import->ordinal != 67) {
+            static uint8_t seen_libm[256];
+            if (import->ordinal < 256 && !seen_libm[import->ordinal]) {
+                seen_libm[import->ordinal] = 1;
+                fprintf(stderr, "UNHANDLED libm_ord%u r0=0x%08X r1=0x%08X lr=0x%08X\n",
+                    import->ordinal, ctx->r[0], ctx->r[1], ctx->r[14]);
+            }
+        }
+    }
+    if (!strcmp(import->dll, "libc") && import->ordinal == 248) {
+        /* nanosleep(timespec*, NULL): the loading scene spin-sleeps here
+           waiting for scene+0x61 to clear. Single-threaded, the main
+           thread cannot tick concurrently, so pump the loading scene's
+           vfunc4 (state machine + timer) directly as a stand-in: a few
+           ticks per sleep, bounded globally. hle_call_guest saves and
+           restores the caller regs, so the spin resumes cleanly. */
+        ctx->r[0] = 0;
+        if (hle_load_scene && hle_pump_total < 10000) {
+            for (int i = 0; i < 3 && hle_pump_total < 10000; i++) {
+                uint32_t flag = guest_read32(hle_load_scene + 0x61u);
+                if (!flag) break;
+                hle_call_guest(ctx, 0x3B034u, hle_load_scene);
+                hle_pump_total++;
+            }
+            if (getenv("HLE_PUMP_TRACE")) fprintf(stderr, "pump total=%u scene_state=%d flag61=%u lr=0x%08X\n",
+                hle_pump_total, (int)guest_read32(hle_load_scene + 0x3Cu), guest_read32(hle_load_scene + 0x61u), ctx->r[14]);
+        }
+        return;
     }
     if (!strcmp(import->dll, "dfpaeabi")) {
         union { float f; uint32_t u; } a, b;
@@ -1198,6 +2278,34 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
             ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
             return;
         }
+        case 4:
+        case 5: {
+            /* Single-precision float compare (r0 vs r1), setting ARM NZCV:
+               == -> 0110, < -> 1000, > -> 0010, unordered -> 0011. */
+            a.u = ctx->r[0]; b.u = ctx->r[1];
+            if (isnan(a.f) || isnan(b.f)) {
+                ctx->n = 0; ctx->z = 0; ctx->c = 1; ctx->v = 1;
+            } else {
+                ctx->n = (a.f < b.f) ? 1 : 0;
+                ctx->z = (a.f == b.f) ? 1 : 0;
+                ctx->c = (a.f >= b.f) ? 1 : 0;
+                ctx->v = 0;
+            }
+            return;
+        }
+        case 6: {
+            /* Single-precision float compare, reversed operands (r1 vs r0). */
+            a.u = ctx->r[1]; b.u = ctx->r[0];
+            if (isnan(a.f) || isnan(b.f)) {
+                ctx->n = 0; ctx->z = 0; ctx->c = 1; ctx->v = 1;
+            } else {
+                ctx->n = (a.f < b.f) ? 1 : 0;
+                ctx->z = (a.f == b.f) ? 1 : 0;
+                ctx->c = (a.f >= b.f) ? 1 : 0;
+                ctx->v = 0;
+            }
+            return;
+        }
         case 1: {
             /* dcmpeq (decomp BBVdl_ord1/ord9 family): Z=1 iff equal. 6e354
                uses moveq after it to accept the int only on exact
@@ -1207,6 +2315,27 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
             ctx->n = (x.d < y.d) ? 1 : 0;
             ctx->z = (x.d == y.d) ? 1 : 0;
             ctx->c = (x.d >= y.d) ? 1 : 0;
+            return;
+        }
+        case 7: {
+            /* __aeabi_d2f: single double in r0/r1 to float in r0. */
+            x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+            a.f = (float)x.d;
+            ctx->r[0] = a.u;
+            return;
+        }
+        case 27: {
+            /* __aeabi_f2uiz: single float in r0 to uint32 in r0 (used by
+               mesh collision 0x20378/0x214E8 before isqrt FUN_0001FF08). */
+            a.u = ctx->r[0];
+            ctx->r[0] = (a.f >= 0.0f) ? (uint32_t)a.f : 0u;
+            return;
+        }
+        case 24: {
+            /* __aeabi_f2d: single float in r0 to double in r0/r1. */
+            a.u = ctx->r[0];
+            r.d = (double)a.f;
+            ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
             return;
         }
         case 12: {
@@ -1220,22 +2349,32 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
             ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
             return;
         }
-        case 2:
+        case 2: {
+            /* Double-precision float compare (r0:r1 vs r2:r3), ARM NZCV. */
+            x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+            y.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+            if (isnan(x.d) || isnan(y.d)) {
+                ctx->n = 0; ctx->z = 0; ctx->c = 1; ctx->v = 1;
+            } else {
+                ctx->n = (x.d < y.d) ? 1 : 0;
+                ctx->z = (x.d == y.d) ? 1 : 0;
+                ctx->c = (x.d >= y.d) ? 1 : 0;
+                ctx->v = 0;
+            }
+            return;
+        }
         case 3: {
-            /* Reversed-operand unsigned subtract with flag result (decomp
-               BBVdl_ord1/ord3): FUN_000662E4 passes (acc, bound) but the
-               digit switch at 0x66698 is reachable only via bhi@0x6663C
-               and the normal path falls through bls@0x66624 — both demand
-               flags as if computing (bound - acc): C = no borrow. The
-               forward (acc-bound) form dead-ends every parse at the
-               finalizer, which is exactly the observed stall. */
-            uint64_t x = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
-            uint64_t y = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
-            uint64_t r = y - x;
-            ctx->n = (uint8_t)(r >> 63);
-            ctx->z = (r == 0);
-            ctx->c = (y >= x);
-            ctx->v = (uint8_t)((((y ^ x) & (y ^ r)) >> 63) & 1u);
+            /* Double-precision float compare, reversed operands (r2:r3 vs r0:r1). */
+            x.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+            y.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+            if (isnan(x.d) || isnan(y.d)) {
+                ctx->n = 0; ctx->z = 0; ctx->c = 1; ctx->v = 1;
+            } else {
+                ctx->n = (x.d < y.d) ? 1 : 0;
+                ctx->z = (x.d == y.d) ? 1 : 0;
+                ctx->c = (x.d >= y.d) ? 1 : 0;
+                ctx->v = 0;
+            }
             return;
         }
         case 20: {
@@ -1251,30 +2390,136 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
             return;
         }
         case 25:
+            if (gles_ready && gles_enabled && ctx->r[14] == 0x0003DB3Cu) {
+                gles_submit_2d_sprite(ctx, hle_framebuffer, nga_fb_w, nga_fb_h);
+            }
+            if (ctx->r[14] == 0x0007B504u) {
+                uint32_t clr = guest_read32(ctx->r[13] + 12u);
+                uint32_t src_flt = ctx->r[4];
+                uint32_t dst_fix = ctx->r[5];
+                if (src_flt >= 0x10000000u && src_flt < 0x30000000u &&
+                    dst_fix >= 0x10000000u && dst_fix < 0x30000000u) {
+                    if (clr == 0x0007B524u) {
+                        /* SetCameraMatrix: capture exact float vs fixed-point ViewMatrix error. */
+                        float mf[12];
+                        int32_t mi[12];
+                        for (int i = 0; i < 12; i++) mf[i] = nga_read_f32(src_flt + (uint32_t)i * 4u);
+                        for (int i = 0; i < 11; i++) mi[i] = (int32_t)guest_read32(dst_fix + (uint32_t)i * 4u);
+                        mi[11] = (int32_t)mf[11];
+                        gles_cam_R_flt[0] = mf[0]; gles_cam_R_flt[1] = mf[1]; gles_cam_R_flt[2] = mf[2];
+                        gles_cam_R_flt[3] = mf[4]; gles_cam_R_flt[4] = mf[5]; gles_cam_R_flt[5] = mf[6];
+                        gles_cam_R_flt[6] = mf[8]; gles_cam_R_flt[7] = mf[9]; gles_cam_R_flt[8] = mf[10];
+                        gles_cam_T_flt[0] = mf[3]; gles_cam_T_flt[1] = mf[7]; gles_cam_T_flt[2] = mf[11];
+                        gles_cam_R_fix[0] = mi[0]; gles_cam_R_fix[1] = mi[1]; gles_cam_R_fix[2] = mi[2];
+                        gles_cam_R_fix[3] = mi[4]; gles_cam_R_fix[4] = mi[5]; gles_cam_R_fix[5] = mi[6];
+                        gles_cam_R_fix[6] = mi[8]; gles_cam_R_fix[7] = mi[9]; gles_cam_R_fix[8] = mi[10];
+                        gles_cam_T_fix[0] = mi[3]; gles_cam_T_fix[1] = mi[7]; gles_cam_T_fix[2] = mi[11];
+                        /* P_cam = -R_flt^T * T_flt; view-space error at P_cam = -(R_fix * P_cam + T_fix).
+                           Cancels both integer T_view truncation AND 16.16 R_view * |P_cam| jitter. */
+                        double px = -((double)mf[0]*mf[3] + (double)mf[4]*mf[7] + (double)mf[8]*mf[11]);
+                        double py = -((double)mf[1]*mf[3] + (double)mf[5]*mf[7] + (double)mf[9]*mf[11]);
+                        double pz = -((double)mf[2]*mf[3] + (double)mf[6]*mf[7] + (double)mf[10]*mf[11]);
+                        const double inv16 = 1.0 / 65536.0;
+                        float ex = (float)-(((double)mi[0]*inv16*px + (double)mi[1]*inv16*py + (double)mi[2]*inv16*pz) + (double)mi[3]);
+                        float ey = (float)-(((double)mi[4]*inv16*px + (double)mi[5]*inv16*py + (double)mi[6]*inv16*pz) + (double)mi[7]);
+                        float ez = (float)-(((double)mi[8]*inv16*px + (double)mi[9]*inv16*py + (double)mi[10]*inv16*pz) + (double)mi[11]);
+                        if (fabsf(ex) < 4.0f && fabsf(ey) < 4.0f && fabsf(ez) < 4.0f) {
+                            gles_cam_err[0] = ex; gles_cam_err[1] = ey; gles_cam_err[2] = ez;
+                        } else {
+                            gles_cam_err[0] = mf[3] - (float)mi[3];
+                            gles_cam_err[1] = mf[7] - (float)mi[7];
+                            gles_cam_err[2] = mf[11] - (float)mi[11];
+                        }
+                        gles_obj_err[0] = gles_cam_err[0];
+                        gles_obj_err[1] = gles_cam_err[1];
+                        gles_obj_err[2] = gles_cam_err[2];
+                        gles_cam_err_valid = 1;
+                    } else if (clr == 0x0007C7C8u && gles_cam_err_valid) {
+                        /* SetWorldMatrix: exact WV translation error at object origin. */
+                        float wx = nga_read_f32(src_flt + 12u);
+                        float wy = nga_read_f32(src_flt + 28u);
+                        float wz = nga_read_f32(src_flt + 44u);
+                        int32_t wix = (int32_t)guest_read32(dst_fix + 12u);
+                        int32_t wiy = (int32_t)guest_read32(dst_fix + 28u);
+                        int32_t wiz = (int32_t)wz;
+                        if (wix == 0 && wiy == 0 && wiz == 0 && wx == 0.0f && wy == 0.0f && wz == 0.0f) {
+                            gles_obj_err[0] = gles_cam_err[0];
+                            gles_obj_err[1] = gles_cam_err[1];
+                            gles_obj_err[2] = gles_cam_err[2];
+                        } else {
+                            double tx_ex = (double)gles_cam_R_flt[0]*wx + (double)gles_cam_R_flt[1]*wy + (double)gles_cam_R_flt[2]*wz + (double)gles_cam_T_flt[0];
+                            double ty_ex = (double)gles_cam_R_flt[3]*wx + (double)gles_cam_R_flt[4]*wy + (double)gles_cam_R_flt[5]*wz + (double)gles_cam_T_flt[1];
+                            double tz_ex = (double)gles_cam_R_flt[6]*wx + (double)gles_cam_R_flt[7]*wy + (double)gles_cam_R_flt[8]*wz + (double)gles_cam_T_flt[2];
+                            int32_t tx_fx = nr_mul16_round(gles_cam_R_fix[0], wix) + nr_mul16_round(gles_cam_R_fix[1], wiy) + nr_mul16_round(gles_cam_R_fix[2], wiz) + gles_cam_T_fix[0];
+                            int32_t ty_fx = nr_mul16_round(gles_cam_R_fix[3], wix) + nr_mul16_round(gles_cam_R_fix[4], wiy) + nr_mul16_round(gles_cam_R_fix[5], wiz) + gles_cam_T_fix[1];
+                            int32_t tz_fx = nr_mul16_round(gles_cam_R_fix[6], wix) + nr_mul16_round(gles_cam_R_fix[7], wiy) + nr_mul16_round(gles_cam_R_fix[8], wiz) + gles_cam_T_fix[2];
+                            float ex = (float)(tx_ex - (double)tx_fx);
+                            float ey = (float)(ty_ex - (double)ty_fx);
+                            float ez = (float)(tz_ex - (double)tz_fx);
+                            gles_obj_err[0] = (fabsf(ex) < 4.0f) ? ex : gles_cam_err[0];
+                            gles_obj_err[1] = (fabsf(ey) < 4.0f) ? ey : gles_cam_err[1];
+                            gles_obj_err[2] = (fabsf(ez) < 4.0f) ? ez : gles_cam_err[2];
+                        }
+                    }
+                }
+            }
             a.u = ctx->r[0]; ctx->r[0] = (uint32_t)(int32_t)a.f; return;
         case 37:
             a.u = ctx->r[0]; b.u = ctx->r[1]; a.f = a.f * b.f; ctx->r[0] = a.u; return;
         case 36:
             a.u = ctx->r[0]; b.u = ctx->r[1]; a.f = b.f != 0.0f ? a.f / b.f : 0.0f; ctx->r[0] = a.u; return;
         case 42:
-            a.f = (float)(uint32_t)ctx->r[0]; ctx->r[0] = a.u; return;
+            a.f = (float)(int32_t)ctx->r[0]; ctx->r[0] = a.u; return;
         case 48: {
             int64_t v = (int64_t)(((uint64_t)ctx->r[1] << 32) | ctx->r[0]);
             a.f = (float)v; ctx->r[0] = a.u; return;
         }
         case 29:
             a.u = ctx->r[0]; b.u = ctx->r[1]; a.f = a.f + b.f; ctx->r[0] = a.u; return;
-        default: ctx->r[0] = 0; return;
+        case 39:
+            a.u = ctx->r[0]; b.u = ctx->r[1]; a.f = b.f - a.f; ctx->r[0] = a.u; return;
+        case 40:
+            a.u = ctx->r[0]; b.u = ctx->r[1]; a.f = a.f - b.f; ctx->r[0] = a.u; return;
+        case 46:
+            a.f = (float)(int32_t)ctx->r[0]; ctx->r[0] = a.u; return;
+        default:
+            if (getenv("NGA_UNHANDLED_TRACE")) {
+                static uint8_t seen_dfp[64];
+                if (import->ordinal < 64 && !seen_dfp[import->ordinal]) {
+                    seen_dfp[import->ordinal] = 1;
+                    fprintf(stderr, "UNHANDLED dfpaeabi_ord%u r0=0x%08X r1=0x%08X lr=0x%08X\n",
+                        import->ordinal, ctx->r[0], ctx->r[1], ctx->r[14]);
+                }
+            }
+            ctx->r[0] = 0; return;
         }
     }
     if (!strcmp(import->dll, "libm") && import->ordinal == 67) {
-        union { float f; uint32_t u; } a, b;
-        a.u = ctx->r[0]; b.u = ctx->r[1]; a.f = a.f + b.f; ctx->r[0] = a.u; return;
+        union { float f; uint32_t u; } a;
+        a.u = ctx->r[0]; a.f = floorf(a.f); ctx->r[0] = a.u; return;
+    }
+    if (!strcmp(import->dll, "libc") && import->ordinal == 270) {
+        ctx->r[0] = (uint32_t)(rand() & 0x7fffffff);
+        return;
     }
     if (!strcmp(import->dll, "drtaeabi") && import->ordinal == 143) {
-        uint32_t dest = ctx->r[0], count = ctx->r[1], size = ctx->r[2], ctor = ctx->r[3];
-        if (size) for (uint32_t i = 0; i < count; i++) hle_call_guest(ctx, ctor, dest + i * size);
-        ctx->r[0] = dest;
+        /* __aeabi_memclr(dest, n): zero-fill n bytes at dest (e.g. audio PCM clear at 0x9A54). */
+        uint32_t dst = ctx->r[0], count = ctx->r[1];
+        while (count > 0) {
+            uint32_t doff = dst & (PAGE_SIZE - 1u);
+            uint32_t chunk = PAGE_SIZE - doff;
+            if (chunk > count) chunk = count;
+            memset(page_for(dst, 1) + doff, 0, chunk);
+            dst += chunk; count -= chunk;
+        }
+        return;
+    }
+    if (!strcmp(import->dll, "drtaeabi") && import->ordinal == 198) {
+        uint32_t ptr = ctx->r[0], count = ctx->r[1], size = ctx->r[2], dtor = ctx->r[3];
+        if (size && dtor >= 0x8000u && dtor < 0x100000u) {
+            for (uint32_t i = count; i-- > 0;) hle_call_guest(ctx, dtor, ptr + i * size);
+        }
+        ctx->r[0] = ptr;
         return;
     }
     if (!strcmp(import->dll, "drtaeabi") && import->ordinal == 144) {
@@ -1282,7 +2527,55 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
     }
     if (!strcmp(import->dll, "drtaeabi") && (import->ordinal == 146 || import->ordinal == 147)) {
         uint32_t dst = ctx->r[0], src = ctx->r[1], count = ctx->r[2];
-        for (uint32_t i = 0; i < count; i++) host_write8(ctx, dst + i, host_read8(ctx, src + i));
+        while (count > 0) {
+            uint32_t doff = dst & (PAGE_SIZE - 1u), soff = src & (PAGE_SIZE - 1u);
+            uint32_t chunk = PAGE_SIZE - (doff > soff ? doff : soff);
+            if (chunk > count) chunk = count;
+            memcpy(page_for(dst, 1) + doff, page_for(src, 0) + soff, chunk);
+            dst += chunk; src += chunk; count -= chunk;
+        }
+        return;
+    }
+    {
+        static int tr_152 = -1;
+        if (tr_152 < 0) tr_152 = getenv("HLE_152_TRACE") != NULL;
+        if (tr_152 && import && !strcmp(import->dll, "drtaeabi") && (import->ordinal == 149 || import->ordinal == 152)) {
+            fprintf(stderr, "dr152 ord=%u r0=0x%08X r1=0x%08X r2=0x%08X r3=0x%08X lr=0x%08X\n", import->ordinal, ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3], ctx->r[14]);
+        }
+    }
+    if (!strcmp(import->dll, "drtaeabi") && import->ordinal == 149) {
+        /* memcpy/memmove shape (dst, src, n): the 64A24 buffer compaction
+           copies live entries through here; the no-op default left
+           stale data in the compacted buffer. */
+        uint32_t dst = ctx->r[0], src = ctx->r[1], count = ctx->r[2];
+        if (src < dst && src + count > dst) {
+            for (uint32_t i = count; i-- > 0;) host_write8(ctx, dst + i, host_read8(ctx, src + i));
+        } else {
+            while (count > 0) {
+                uint32_t doff = dst & (PAGE_SIZE - 1u), soff = src & (PAGE_SIZE - 1u);
+                uint32_t chunk = PAGE_SIZE - (doff > soff ? doff : soff);
+                if (chunk > count) chunk = count;
+                memcpy(page_for(dst, 1) + doff, page_for(src, 0) + soff, chunk);
+                dst += chunk; src += chunk; count -= chunk;
+            }
+        }
+        return;
+    }
+    if (!strcmp(import->dll, "drtaeabi") && import->ordinal == 152) {
+        /* fill shape (dst, size, value): fresh allocations are filled
+           (e.g. 0xFF) right after alloc; all observed calls pass 0xFF.
+           Treating it as memcpy faulted on the size operand. */
+        uint32_t dst = ctx->r[0], count = ctx->r[1];
+        uint8_t value = (uint8_t)ctx->r[2];
+        /* When GLES2 handles 3D, skip redundant CPU Z-buffer clear at 0x0007B174. */
+        if (gles_ready && gles_enabled && ctx->r[14] == 0x0007B174u) return;
+        while (count > 0) {
+            uint32_t doff = dst & (PAGE_SIZE - 1u);
+            uint32_t chunk = PAGE_SIZE - doff;
+            if (chunk > count) chunk = count;
+            memset(page_for(dst, 1) + doff, value, chunk);
+            dst += chunk; count -= chunk;
+        }
         return;
     }
     if (!strcmp(import->dll, "drtaeabi") && import->ordinal == 200) {
@@ -1300,7 +2593,27 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
         return;
     }
     if (!strcmp(import->dll, "drtaeabi") && import->ordinal == 177) {
-        ctx->r[0] = hle_alloc((Harness *)ctx->user, ctx->r[0]);
+        /* __aeabi_ldivmod: int64(r0,r1) / int64(r2,r3) -> q(r0,r1), r(r2,r3). */
+        int64_t num = (int64_t)(((uint64_t)ctx->r[1] << 32) | ctx->r[0]);
+        int64_t den = (int64_t)(((uint64_t)ctx->r[3] << 32) | ctx->r[2]);
+        int64_t q = den ? (num / den) : 0;
+        int64_t r = den ? (num % den) : 0;
+        ctx->r[0] = (uint32_t)(uint64_t)q;
+        ctx->r[1] = (uint32_t)((uint64_t)q >> 32);
+        ctx->r[2] = (uint32_t)(uint64_t)r;
+        ctx->r[3] = (uint32_t)((uint64_t)r >> 32);
+        return;
+    }
+    if (!strcmp(import->dll, "drtaeabi") && import->ordinal == 192) {
+        /* Array copy (dst, src, count, size): the single observed call
+           copies formatted message-arg structs (plain words + inline
+           chars, memcpy-safe). The stub left dst uninitialized and the
+           formatter built the exception text from garbage. */
+        uint32_t dest = ctx->r[0], src = ctx->r[1], count = ctx->r[2], size = ctx->r[3];
+        for (uint32_t i = 0; i < count; i++)
+            for (uint32_t j = 0; j < size; j++)
+                host_write8(ctx, dest + i * size + j, host_read8(ctx, src + i * size + j));
+        ctx->r[0] = dest;
         return;
     }
     if (!strcmp(import->dll, "drtaeabi") && import->ordinal == 194) {
@@ -1308,6 +2621,17 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
         if (size) for (uint32_t i = 0; i < count; i++) hle_call_guest(ctx, ctor, dest + i * size);
         ctx->r[0] = dest;
         return;
+    }
+    if (getenv("NGA_UNHANDLED_TRACE")) {
+        static struct { const char *dll; uint32_t ord; } seen_u[64];
+        static int nu;
+        int f = 0;
+        for (int i = 0; i < nu; i++) if (seen_u[i].ord == import->ordinal && !strcmp(seen_u[i].dll, import->dll)) { f = 1; break; }
+        if (!f && nu < 64) {
+            seen_u[nu].dll = import->dll; seen_u[nu].ord = import->ordinal; nu++;
+            fprintf(stderr, "UNHANDLED %s_ord%u r0=0x%08X r1=0x%08X lr=0x%08X\n",
+                import->dll, import->ordinal, ctx->r[0], ctx->r[1], ctx->r[14]);
+        }
     }
     ctx->r[0] = 0;
 }
@@ -1335,16 +2659,32 @@ static void hle_switch8(Context *ctx) {
     ctx->thumb = (uint8_t)(target & 1u);
 }
 
+static int nga_dirty;
+/* TEMP diagnosis for flicker (remove before P4 done): per-slot histogram. */
 static void import_stub(Context *ctx) {
     Harness *harness = (Harness *)ctx->user;
     int index = harness->current_import;
     ImportInfo *import = NULL;
     if (index >= 0 && (size_t)index < harness->import_count) {
         import = &harness->imports[index];
+        NgaImpTrace *ie = &nga_imp_ring[nga_imp_ring_idx++ & 31u];
+        ie->dll = import->dll;
+        ie->ord = import->ordinal;
+        ie->lr = ctx->r[14];
+        ie->r0 = ctx->r[0];
+        ie->r1 = ctx->r[1];
         if (harness->trace_imports) {
             fprintf(stderr, "import %s_ord%u from 0x%08X (r0=0x%08X r1=0x%08X r2=0x%08X r3=0x%08X)\n",
                     import->dll, import->ordinal, ctx->r[14], ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3]);
         }
+    }
+    if (getenv("HLE_THROW_TRACE") && import && !strcmp(import->dll, "drtaeabi") && import->ordinal == 191) {
+        fprintf(stderr, "throw191 lr=0x%08X r0=0x%08X r1=0x%08X r2=0x%08X\n", ctx->r[14], ctx->r[0], ctx->r[1], ctx->r[2]);
+        fprintf(stderr, "throw191 heap_next=0x%08X heap_size=0x%08X\n", ((Harness *)ctx->user)->heap_next, HEAP_SIZE);
+    }
+    if (getenv("HLE_LOOPIMP_TRACE") && harness->current_import >= 0 && (uint32_t)ctx->r[14] >= 0x2614Cu && (uint32_t)ctx->r[14] < 0x28000u) {
+        ImportInfo *ii = &harness->imports[harness->current_import];
+        static int n = 0; if (++n <= 60) fprintf(stderr, "loopimp %s_ord%u from=0x%08X\n", ii->dll, ii->ordinal, ctx->r[14]);
     }
     int seen = harness->hle_count++;
     if (harness->stop_on_import && seen >= harness->stop_after) {
@@ -1363,9 +2703,1181 @@ static void import_stub(Context *ctx) {
     import_return(ctx);
 }
 
+#include "gles_renderer.h"
+
+static SDL_Window *nga_window;
+static uint32_t nga_last_present;
+static int nga_window_failed;
+static void hle_ret_lr(Context *ctx);
+static void gles_nr_trampoline(Context *ctx) {
+    gles_submit_nr_tris(ctx, hle_framebuffer, nga_fb_w, nga_fb_h);
+    hle_ret_lr(ctx);
+}
+
+/* Exact closed-form 3D critically-damped spring: x'' + 2*w*x' + w^2*(x - tgt) = 0.
+   Unconditionally stable, zero overshoot/oscillation, 100% framerate-independent. */
+static void nga_crit_spring3(float cur[3], float vel[3], const float tgt[3], float omega, float dt) {
+    if (dt <= 0.0f) return;
+    float e_dt = expf(-omega * dt);
+    for (int i = 0; i < 3; i++) {
+        float e = cur[i] - tgt[i];
+        float t = (vel[i] + omega * e) * dt;
+        float nv = (vel[i] - omega * t) * e_dt;
+        float nx = tgt[i] + (e + t) * e_dt;
+        if (fabsf(nx - tgt[i]) < 1e-4f && fabsf(nv) < 1e-3f) {
+            nx = tgt[i];
+            nv = 0.0f;
+        }
+        cur[i] = nx;
+        vel[i] = nv;
+    }
+}
+
+/* Modern replacement for GameCamera::vfunc_2 (0x0002ECE8).
+   The original game uses a 1D scalar speed `v` along `dir = normalize(tgt - cur)` with
+   k=27.5, d=5.5. Whenever `v*dt > dist` (e.g. stopping after moving or rotating), the
+   camera steps past `tgt`, flipping `dir` 180 deg while `v` stays positive, causing
+   violent frame-to-frame ping-pong shaking. This uses a true 3D critically-damped
+   vector spring with omega = 2*k/d (matching the original 0.20s steady-state lag). */
+static void nga_smooth_camera_trampoline(Context *ctx) {
+    uint32_t cam = ctx->r[0];
+    uint32_t mode = guest_read32(cam + 0xE0u);
+    uint32_t node = guest_read32(cam + 0xE4u);
+    if (!mode || !node) { hle_ret_lr(ctx); return; }
+
+    uint32_t gptr = guest_read32(guest_read32(0x0002F1F8u));
+    float dt = gptr ? nga_read_f32(gptr + 0x3C4u) : nga_last_dt;
+    if (dt < 0.0f) dt = 0.0f;
+    if (dt > 0.1f) dt = 0.1f;
+
+    uint8_t smooth_pos  = host_read8(ctx, cam + 0x114u);
+    uint8_t smooth_look = host_read8(ctx, cam + 0x115u);
+    uint8_t wall_clamp  = host_read8(ctx, cam + 0x116u);
+    float k = nga_read_f32(cam + 0x100u);
+    float d = nga_read_f32(cam + 0x104u);
+    float omega = (k > 0.01f && d > 0.01f) ? (2.0f * k / d) : 10.0f;
+    if (omega < 2.0f) omega = 2.0f;
+    if (omega > 40.0f) omega = 40.0f;
+
+    static uint32_t last_cam = 0;
+    static uint64_t last_frame = 0;
+    static float vel_pos[3] = {0}, vel_look[3] = {0};
+    static float prev_pos[3] = {0}, prev_look[3] = {0};
+    static int pos_valid = 0, look_valid = 0;
+
+    if (cam != last_cam || nga_frame_count > last_frame + 2u) {
+        vel_pos[0] = vel_pos[1] = vel_pos[2] = 0.0f;
+        vel_look[0] = vel_look[1] = vel_look[2] = 0.0f;
+        pos_valid = 0;
+        look_valid = 0;
+    }
+
+    uint32_t orig_sp = ctx->r[13];
+    uint32_t sp = orig_sp - 32u;
+    ctx->r[13] = sp;
+
+    /* 1. Camera position */
+    float tgt_pos[3];
+    if (!smooth_pos || !wall_clamp) {
+        uint32_t vfn = guest_read32(guest_read32(mode) + 0x34u);
+        hle_call_guest3(ctx, vfn, sp, mode, 0u);
+        tgt_pos[0] = nga_read_f32(sp + 0u);
+        tgt_pos[1] = nga_read_f32(sp + 4u);
+        tgt_pos[2] = nga_read_f32(sp + 8u);
+    } else {
+        tgt_pos[0] = nga_read_f32(cam + 0xF4u);
+        tgt_pos[1] = nga_read_f32(cam + 0xF8u);
+        tgt_pos[2] = nga_read_f32(cam + 0xFCu);
+    }
+
+    float cur_pos[3];
+    if (!smooth_pos) {
+        cur_pos[0] = tgt_pos[0]; cur_pos[1] = tgt_pos[1]; cur_pos[2] = tgt_pos[2];
+        vel_pos[0] = vel_pos[1] = vel_pos[2] = 0.0f;
+        nga_write_f32(cam + 0x108u, 0.0f);
+    } else {
+        cur_pos[0] = nga_read_f32(node + 0x14u);
+        cur_pos[1] = nga_read_f32(node + 0x24u);
+        cur_pos[2] = nga_read_f32(node + 0x34u);
+        if (pos_valid && (fabsf(cur_pos[0] - prev_pos[0]) > 2.0f ||
+                          fabsf(cur_pos[1] - prev_pos[1]) > 2.0f ||
+                          fabsf(cur_pos[2] - prev_pos[2]) > 2.0f)) {
+            vel_pos[0] = vel_pos[1] = vel_pos[2] = 0.0f;
+        }
+        nga_crit_spring3(cur_pos, vel_pos, tgt_pos, omega, dt);
+        float spd = sqrtf(vel_pos[0]*vel_pos[0] + vel_pos[1]*vel_pos[1] + vel_pos[2]*vel_pos[2]);
+        nga_write_f32(cam + 0x108u, spd);
+    }
+    nga_write_f32(node + 0x14u, cur_pos[0]);
+    nga_write_f32(node + 0x24u, cur_pos[1]);
+    nga_write_f32(node + 0x34u, cur_pos[2]);
+    prev_pos[0] = cur_pos[0]; prev_pos[1] = cur_pos[1]; prev_pos[2] = cur_pos[2];
+    pos_valid = 1;
+
+    /* 2. Camera look-at target */
+    uint32_t vfn_look = guest_read32(guest_read32(mode) + 0x30u);
+    hle_call_guest3(ctx, vfn_look, sp, mode, 0u);
+    float tgt_look[3] = {
+        nga_read_f32(sp + 0u), nga_read_f32(sp + 4u), nga_read_f32(sp + 8u)
+    };
+
+    float cur_look[3];
+    if (!smooth_look) {
+        cur_look[0] = tgt_look[0]; cur_look[1] = tgt_look[1]; cur_look[2] = tgt_look[2];
+        vel_look[0] = vel_look[1] = vel_look[2] = 0.0f;
+        nga_write_f32(cam + 0x10Cu, 0.0f);
+    } else {
+        cur_look[0] = nga_read_f32(cam + 0xE8u);
+        cur_look[1] = nga_read_f32(cam + 0xECu);
+        cur_look[2] = nga_read_f32(cam + 0xF0u);
+        if (look_valid && (fabsf(cur_look[0] - prev_look[0]) > 2.0f ||
+                           fabsf(cur_look[1] - prev_look[1]) > 2.0f ||
+                           fabsf(cur_look[2] - prev_look[2]) > 2.0f)) {
+            vel_look[0] = vel_look[1] = vel_look[2] = 0.0f;
+        }
+        nga_crit_spring3(cur_look, vel_look, tgt_look, omega, dt);
+        float spd = sqrtf(vel_look[0]*vel_look[0] + vel_look[1]*vel_look[1] + vel_look[2]*vel_look[2]);
+        nga_write_f32(cam + 0x10Cu, spd);
+    }
+    nga_write_f32(cam + 0xE8u, cur_look[0]);
+    nga_write_f32(cam + 0xECu, cur_look[1]);
+    nga_write_f32(cam + 0xF0u, cur_look[2]);
+    prev_look[0] = cur_look[0]; prev_look[1] = cur_look[1]; prev_look[2] = cur_look[2];
+    look_valid = 1;
+
+    /* 3. Orient camera node using the game's LookAt helper (FUN_00084c7c). */
+    guest_write32(sp + 16u, 0u);
+    guest_write32(sp + 20u, 0x3F800000u);
+    guest_write32(sp + 24u, 0u);
+    hle_call_guest3(ctx, 0x00084C7Cu, node, cam + 0xE8u, sp + 16u);
+
+    ctx->r[13] = orig_sp;
+    last_cam = cam;
+    last_frame = nga_frame_count;
+    hle_ret_lr(ctx);
+}
+static int gles_is_nr_tri_fn(uint32_t addr) {
+    switch (addr) {
+    case 0x11082B24u: case 0x11081754u: case 0x11080720u: case 0x1107F880u:
+    case 0x1107EB28u: case 0x1107DF6Cu: case 0x1107CDF4u: case 0x1107BE60u:
+    case 0x1107B2E4u: case 0x1107A948u: case 0x1107A084u: case 0x110796ACu:
+        return 1;
+    default:
+        return 0;
+    }
+}
+static void dump_gles_screen_png(SDL_Window *win, const char *path) {
+    int ww = 0, wh = 0;
+    SDL_GetWindowSizeInPixels(win, &ww, &wh);
+    if (ww <= 0 || wh <= 0) return;
+    uint8_t *pix = malloc((size_t)ww * (size_t)wh * 4u);
+    if (!pix) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, ww, wh, GL_RGBA, GL_UNSIGNED_BYTE, pix);
+
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(pix); return; }
+    static const uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+    fwrite(sig, 1, 8, f);
+    uint32_t w = (uint32_t)ww, h = (uint32_t)wh;
+    uint8_t ihdr[13] = {
+        (uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w,
+        (uint8_t)(h >> 24), (uint8_t)(h >> 16), (uint8_t)(h >> 8), (uint8_t)h,
+        8, 2, 0, 0, 0
+    };
+    fb_chunk(f, "IHDR", ihdr, 13);
+    size_t stride = (size_t)w * 3u + 1u;
+    size_t raw = stride * (size_t)h;
+    size_t nblocks = (raw + 65535 - 1) / 65535;
+    size_t zlen = 2 + nblocks * 5 + raw + 4;
+    uint8_t *rawbuf = malloc(raw);
+    uint8_t *z = malloc(zlen);
+    if (!rawbuf || !z) { free(rawbuf); free(z); free(pix); fclose(f); return; }
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t sy = h - 1u - y;
+        rawbuf[y * stride] = 0;
+        for (uint32_t x = 0; x < w; x++) {
+            const uint8_t *p = &pix[(sy * w + x) * 4u];
+            rawbuf[y * stride + 1 + x * 3 + 0] = p[0];
+            rawbuf[y * stride + 1 + x * 3 + 1] = p[1];
+            rawbuf[y * stride + 1 + x * 3 + 2] = p[2];
+        }
+    }
+    z[0] = 0x78; z[1] = 0x01;
+    size_t at = 2, done = 0;
+    uint32_t s1 = 1, s2 = 0;
+    while (done < raw) {
+        size_t take = raw - done < 65535 ? raw - done : 65535;
+        int last = (done + take == raw);
+        z[at++] = last ? 1 : 0;
+        z[at++] = (uint8_t)(take & 0xFF); z[at++] = (uint8_t)((take >> 8) & 0xFF);
+        z[at++] = (uint8_t)(~take & 0xFF); z[at++] = (uint8_t)((~take >> 8) & 0xFF);
+        for (size_t i = 0; i < take; i++) {
+            uint8_t b = rawbuf[done + i];
+            z[at++] = b;
+            s1 = (s1 + b) % 65521u;
+            s2 = (s2 + s1) % 65521u;
+        }
+        done += take;
+    }
+    uint32_t adler = (s2 << 16) | s1;
+    z[at++] = (uint8_t)(adler >> 24); z[at++] = (uint8_t)(adler >> 16);
+    z[at++] = (uint8_t)(adler >> 8); z[at++] = (uint8_t)adler;
+    fb_chunk(f, "IDAT", z, at);
+    fb_chunk(f, "IEND", NULL, 0);
+    fclose(f);
+    free(rawbuf); free(z); free(pix);
+    fprintf(stderr, "gles dump: %s (%ux%u)\n", path, w, h);
+}
+/* Called at 2D-blit completion (quiescent buffer). Presents to the SDL
+   window when due and optionally dumps the frame sequence for verification
+   (HLE_BLITDUMP=N dumps every Nth completed blit). Presenting here instead
+   of on a wall-clock timer avoids tearing the window mid-blit. */
+static unsigned nga_blits;
+static void nga_present(Context *ctx);
+static void nga_ensure_window(void);
+void nga_frame_boundary(Context *ctx) {
+    nga_blits++; nga_dirty = 1;
+    const char *bd = getenv("HLE_BLITDUMP");
+    if (bd) {
+        unsigned step = (unsigned)atoi(bd);
+        if (step && (nga_blits % step) == 0 && hle_framebuffer) {
+            char path[64];
+            mkdir("tmp/fb-seq", 0755);
+            snprintf(path, sizeof(path), "tmp/fb-seq/fb-blit-%05u.png", nga_blits);
+            dump_framebuffer_png_to(ctx, path);
+        }
+    }
+    /* Present moved to app-tick entry (complete frame). Here only pump
+       window events so close/input stay responsive between ticks. */
+    nga_ensure_window();
+
+}
+
+static void nga_write_render_dims(uint32_t rc) {
+    if (!rc || rc < 0x20000000u || rc >= 0x30000000u) return;
+    guest_write32(rc + 0x30u, nga_fb_w);
+    guest_write32(rc + 0x34u, nga_fb_h);
+    guest_write32(rc + 0xECu, 0u);
+    guest_write32(rc + 0xF0u, 0u);
+    guest_write32(rc + 0xF4u, nga_fb_w);
+    guest_write32(rc + 0xF8u, nga_fb_h);
+    guest_write32(rc + 0xFCu, nga_fb_w);
+    guest_write32(rc + 0x100u, nga_fb_h);
+}
+
+static void nga_sync_window_size(void) {
+    if (!nga_window || nga_window_failed) return;
+    int ww = 480, wh = 640;
+    SDL_GetWindowSizeInPixels(nga_window, &ww, &wh);
+    if (ww < 64) ww = 64;
+    if (wh < 64) wh = 64;
+
+    uint32_t lw, lh;
+    if (ww >= wh) {
+        lh = 240u;
+        lw = (uint32_t)((240.0 * (double)ww / (double)wh) + 0.5);
+    } else {
+        lw = 240u;
+        lh = (uint32_t)((240.0 * (double)wh / (double)ww) + 0.5);
+    }
+    lw = (lw + 1u) & ~1u;
+    lh = (lh + 1u) & ~1u;
+    if (lw < 160u) lw = 160u;
+    if (lw > NGA_MAX_FB_W) lw = NGA_MAX_FB_W;
+    if (lh < 160u) lh = 160u;
+    if (lh > NGA_MAX_FB_H) lh = NGA_MAX_FB_H;
+
+    if (lw != nga_fb_w || lh != nga_fb_h) {
+        nga_fb_w = lw;
+        nga_fb_h = lh;
+        if (hle_display_info) {
+            guest_write32(hle_display_info + 4, nga_fb_w);
+            guest_write32(hle_display_info + 8, nga_fb_h);
+        }
+        nga_write_render_dims(nga_render_ctx);
+    }
+    if (gles_ready) gles_update_fbo_for_window(nga_window, nga_fb_w, nga_fb_h);
+}
+
+static void nga_prefer_discrete_gpu(void) {
+    const char *dgpu = getenv("NGA_DGPU");
+    if (dgpu && dgpu[0] == '0') return;
+    if (getenv("__NV_PRIME_RENDER_OFFLOAD") || getenv("DRI_PRIME")) return;
+    if (access("/dev/nvidiactl", F_OK) == 0 &&
+        (access("/usr/share/glvnd/egl_vendor.d/10_nvidia.json", F_OK) == 0 ||
+         access("/usr/share/glvnd/egl_vendor.d/10_nvidia_wayland.json", F_OK) == 0)) {
+        setenv("__NV_PRIME_RENDER_OFFLOAD", "1", 0);
+        setenv("__GLX_VENDOR_LIBRARY_NAME", "nvidia", 0);
+        setenv("__VK_LAYER_NV_optimus", "NVIDIA_only", 0);
+        nga_logf("gpu: auto-enabled NVIDIA PRIME offload (set NGA_DGPU=0 to disable)");
+    } else if (access("/dev/dri/renderD129", F_OK) == 0) {
+        setenv("DRI_PRIME", "1", 0);
+        nga_logf("gpu: auto-enabled DRI_PRIME=1 for secondary GPU (set NGA_DGPU=0 to disable)");
+    }
+}
+
+static void nga_ensure_window(void) {
+    const char *env = getenv("NGA_WINDOW");
+    const char *hg = getenv("NGA_HEADLESS_GLES");
+    int want_win = (env && env[0] && env[0] != '0');
+    int want_hidden = (hg && hg[0] && hg[0] != '0');
+    if (!want_win && !want_hidden) return;
+    if (!nga_window && !nga_window_failed) {
+        nga_prefer_discrete_gpu();
+        if (!SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "sdl: init failed (%s), continuing headless\n", SDL_GetError()); nga_window_failed = 1; return; }
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        int init_w = 240 * nga_win_scale, init_h = 320 * nga_win_scale;
+        const char *ew = getenv("NGA_WIN_W"), *eh = getenv("NGA_WIN_H");
+        if (ew && atoi(ew) >= 160) init_w = atoi(ew);
+        if (eh && atoi(eh) >= 160) init_h = atoi(eh);
+        SDL_WindowFlags flags = SDL_WINDOW_OPENGL | (want_hidden ? SDL_WINDOW_HIDDEN : SDL_WINDOW_RESIZABLE);
+        nga_window = SDL_CreateWindow("Bounce Boing Voyage (OpenGL ES)", init_w, init_h, flags);
+        if (!nga_window) { fprintf(stderr, "sdl: window failed (%s), continuing headless\n", SDL_GetError()); nga_window_failed = 1; return; }
+        nga_sync_window_size();
+        if (!gles_init_gl(nga_window, nga_fb_w, nga_fb_h)) { fprintf(stderr, "gles: init failed, continuing headless\n"); nga_window_failed = 1; return; }
+        nga_logf("gles: vendor=\"%s\" renderer=\"%s\" fbo=%ux%u",
+                 gles_vendor_name, gles_renderer_name, gles_fbo_w, gles_fbo_h);
+        {
+            char title[128];
+            snprintf(title, sizeof(title), "Bounce Boing Voyage [%s]", gles_renderer_short);
+            SDL_SetWindowTitle(nga_window, title);
+        }
+        const char *ef = getenv("NGA_FPS");
+        if (ef && ef[0]) {
+            if (!strcmp(ef, "60") || !strcmp(ef, "1")) nga_fps_mode = 1;
+            else if (!strcmp(ef, "120") || !strcmp(ef, "2")) nga_fps_mode = 2;
+            else if (!strcasecmp(ef, "vsync") || !strcmp(ef, "3")) nga_fps_mode = 3;
+            else if (!strcasecmp(ef, "uncapped") || !strcasecmp(ef, "unlocked") || !strcmp(ef, "4")) nga_fps_mode = 4;
+            else if (!strcmp(ef, "30") || !strcmp(ef, "0")) nga_fps_mode = 0;
+        }
+        SDL_GL_SetSwapInterval(nga_fps_mode == 3 ? 1 : 0);
+        fprintf(stderr, "sdl: OpenGL ES 2.0 window open (Tab = settings, resize freely)\n");
+    }
+    if (nga_window_failed || !nga_window) return;
+}
+
+static uint32_t nga_scancode_to_ngi(SDL_Scancode sc) {
+    switch (sc) {
+    case SDL_SCANCODE_W:
+    case SDL_SCANCODE_UP:       return 0x00020000u; /* Up (0x37) */
+    case SDL_SCANCODE_S:
+    case SDL_SCANCODE_DOWN:     return 0x00040000u; /* Down (0x38) */
+    case SDL_SCANCODE_A:
+    case SDL_SCANCODE_LEFT:     return 0x00080000u; /* Left (0x35) */
+    case SDL_SCANCODE_D:
+    case SDL_SCANCODE_RIGHT:    return 0x00100000u; /* Right (0x36) */
+    case SDL_SCANCODE_RETURN:
+    case SDL_SCANCODE_KP_ENTER: return 0x00010000u; /* D-pad Center / Enter (0x48) */
+    case SDL_SCANCODE_SPACE:    return 0x01000000u; /* GameA / Jump / Action (0x50) */
+    case SDL_SCANCODE_LSHIFT:
+    case SDL_SCANCODE_RSHIFT:
+    case SDL_SCANCODE_C:        return 0x02000000u; /* GameB (0x51) */
+    case SDL_SCANCODE_Z:
+    case SDL_SCANCODE_Q:        return 0x00001000u; /* LSK / Ok / Pause (0x46) */
+    case SDL_SCANCODE_X:
+    case SDL_SCANCODE_E:
+    case SDL_SCANCODE_ESCAPE:
+    case SDL_SCANCODE_BACKSPACE:return 0x00002000u; /* RSK / Back (0x47) */
+    case SDL_SCANCODE_0:        return 0x00000200u;
+    case SDL_SCANCODE_1: case SDL_SCANCODE_2: case SDL_SCANCODE_3:
+    case SDL_SCANCODE_4: case SDL_SCANCODE_5: case SDL_SCANCODE_6:
+    case SDL_SCANCODE_7: case SDL_SCANCODE_8: case SDL_SCANCODE_9:
+        return 1u << (sc - SDL_SCANCODE_1);
+    default: return 0;
+    }
+}
+
+/* On softkey-only Menu screens (e.g. Level Complete, Game Over) where there are
+   no selectable list items (cur_screen+0x60 == -1) and a Left Softkey ("Ok") is
+   present, map Enter directly to LSK (0x00001000) so Enter confirms cleanly. */
+static int nga_enter_should_press_lsk(void) {
+    uint32_t app = guest_read32(0x00400058u);
+    if (app < 0x20000000u || app >= 0x30000000u) return 0;
+    uint32_t gfm = guest_read32(app + 0x270u);
+    if (gfm < 0x20000000u || gfm >= 0x30000000u) return 0;
+    uint32_t nsc = guest_read32(gfm + 0x128u);
+    uint32_t sarr = guest_read32(gfm + 0x124u);
+    if (nsc == 0 || sarr < 0x20000000u || sarr >= 0x30000000u) return 0;
+    uint32_t top = guest_read32(sarr + (nsc - 1u) * 4u);
+    uint32_t menu_sc = guest_read32(gfm + 0x140u);
+    if (!top || top != menu_sc) return 0;
+    uint32_t cur_scr = guest_read32(menu_sc + 0x80u);
+    if (cur_scr < 0x20000000u || cur_scr >= 0x30000000u) return 0;
+    if ((int32_t)guest_read32(cur_scr + 0x60u) != -1) return 0;
+    uint32_t sk_arr = guest_read32(cur_scr + 0x50u);
+    if (sk_arr < 0x20000000u || sk_arr >= 0x30000000u) return 0;
+    return guest_read32(sk_arr) != 0u;
+}
+
+static void nga_send_key(Context *ctx, uint32_t ngi_key, int pressed) {
+    if (!ngi_key || !hle_sys) return;
+    if (host_read8(ctx, hle_sys + 0x19) == 0 || guest_read32(hle_sys + 0x20) == 0) return;
+    uint32_t s1 = ctx->r[1], s2 = ctx->r[2], s3 = ctx->r[3], saved_sp = ctx->r[13];
+    ctx->r[13] = saved_sp - 16u;
+    guest_write32(ctx->r[13], ngi_key);
+    ctx->r[1] = 0; ctx->r[2] = 0; ctx->r[3] = 0;
+    hle_call_guest(ctx, pressed ? 0x0005B768u : 0x0005B8D8u, hle_sys);
+    ctx->r[1] = s1; ctx->r[2] = s2; ctx->r[3] = s3; ctx->r[13] = saved_sp;
+}
+
+static void nga_apply_filter(int linear) {
+    gles_tex_linear = linear ? 1 : 0;
+    nga_filter_linear = gles_tex_linear;
+}
+
+static void nga_apply_win_scale(int scale) {
+    if (scale < 2) scale = 2;
+    if (scale > 4) scale = 4;
+    nga_win_scale = scale;
+    if (nga_window) {
+        SDL_SetWindowSize(nga_window, 240 * scale, 320 * scale);
+        nga_sync_window_size();
+    }
+}
+
+static void nga_apply_resolution(Context *ctx, int mode) {
+    (void)ctx;
+    if (mode < 0) mode = 0;
+    if (mode > 3) mode = 3;
+    gles_res_preset = mode;
+    if (gles_ready && nga_window) gles_update_fbo_for_window(nga_window, nga_fb_w, nga_fb_h);
+}
+
+static const uint8_t *nga_glyph_5x7(char ch) {
+    static const uint8_t sp[7] = {0,0,0,0,0,0,0};
+    static const uint8_t g_0[7] = {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E};
+    static const uint8_t g_1[7] = {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E};
+    static const uint8_t g_2[7] = {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F};
+    static const uint8_t g_3[7] = {0x1F,0x02,0x04,0x06,0x01,0x11,0x0E};
+    static const uint8_t g_4[7] = {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02};
+    static const uint8_t g_5[7] = {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E};
+    static const uint8_t g_6[7] = {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E};
+    static const uint8_t g_7[7] = {0x1F,0x01,0x02,0x04,0x08,0x08,0x08};
+    static const uint8_t g_8[7] = {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E};
+    static const uint8_t g_9[7] = {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C};
+    static const uint8_t g_A[7] = {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11};
+    static const uint8_t g_B[7] = {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E};
+    static const uint8_t g_C[7] = {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E};
+    static const uint8_t g_D[7] = {0x1E,0x11,0x11,0x11,0x11,0x11,0x1E};
+    static const uint8_t g_E[7] = {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F};
+    static const uint8_t g_F[7] = {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10};
+    static const uint8_t g_G[7] = {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F};
+    static const uint8_t g_H[7] = {0x11,0x11,0x11,0x1F,0x11,0x11,0x11};
+    static const uint8_t g_I[7] = {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E};
+    static const uint8_t g_J[7] = {0x07,0x02,0x02,0x02,0x12,0x12,0x0C};
+    static const uint8_t g_K[7] = {0x11,0x12,0x14,0x18,0x14,0x12,0x11};
+    static const uint8_t g_L[7] = {0x10,0x10,0x10,0x10,0x10,0x10,0x1F};
+    static const uint8_t g_M[7] = {0x11,0x1B,0x15,0x15,0x11,0x11,0x11};
+    static const uint8_t g_N[7] = {0x11,0x19,0x15,0x13,0x11,0x11,0x11};
+    static const uint8_t g_O[7] = {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E};
+    static const uint8_t g_P[7] = {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10};
+    static const uint8_t g_Q[7] = {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D};
+    static const uint8_t g_R[7] = {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11};
+    static const uint8_t g_S[7] = {0x0E,0x11,0x10,0x0E,0x01,0x11,0x0E};
+    static const uint8_t g_T[7] = {0x1F,0x04,0x04,0x04,0x04,0x04,0x04};
+    static const uint8_t g_U[7] = {0x11,0x11,0x11,0x11,0x11,0x11,0x0E};
+    static const uint8_t g_V[7] = {0x11,0x11,0x11,0x11,0x11,0x0A,0x04};
+    static const uint8_t g_W[7] = {0x11,0x11,0x11,0x15,0x15,0x1B,0x11};
+    static const uint8_t g_X[7] = {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11};
+    static const uint8_t g_Y[7] = {0x11,0x11,0x0A,0x04,0x04,0x04,0x04};
+    static const uint8_t g_Z[7] = {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F};
+    static const uint8_t g_col[7] = {0x00,0x04,0x04,0x00,0x04,0x04,0x00};
+    static const uint8_t g_lp[7]  = {0x02,0x04,0x08,0x08,0x08,0x04,0x02};
+    static const uint8_t g_rp[7]  = {0x08,0x04,0x02,0x02,0x02,0x04,0x08};
+    static const uint8_t g_sl[7]  = {0x01,0x02,0x02,0x04,0x08,0x08,0x10};
+    static const uint8_t g_gt[7]  = {0x10,0x08,0x04,0x02,0x04,0x08,0x10};
+    static const uint8_t g_lt[7]  = {0x02,0x04,0x08,0x10,0x08,0x04,0x02};
+    static const uint8_t g_min[7] = {0x00,0x00,0x00,0x1F,0x00,0x00,0x00};
+    static const uint8_t g_dot[7] = {0x00,0x00,0x00,0x00,0x00,0x04,0x04};
+    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+    switch (ch) {
+    case '0': return g_0; case '1': return g_1; case '2': return g_2; case '3': return g_3;
+    case '4': return g_4; case '5': return g_5; case '6': return g_6; case '7': return g_7;
+    case '8': return g_8; case '9': return g_9;
+    case 'A': return g_A; case 'B': return g_B; case 'C': return g_C; case 'D': return g_D;
+    case 'E': return g_E; case 'F': return g_F; case 'G': return g_G; case 'H': return g_H;
+    case 'I': return g_I; case 'J': return g_J; case 'K': return g_K; case 'L': return g_L;
+    case 'M': return g_M; case 'N': return g_N; case 'O': return g_O; case 'P': return g_P;
+    case 'Q': return g_Q; case 'R': return g_R; case 'S': return g_S; case 'T': return g_T;
+    case 'U': return g_U; case 'V': return g_V; case 'W': return g_W; case 'X': return g_X;
+    case 'Y': return g_Y; case 'Z': return g_Z;
+    case ':': return g_col; case '(': return g_lp; case ')': return g_rp;
+    case '/': return g_sl; case '>': return g_gt; case '<': return g_lt;
+    case '-': return g_min; case '.': return g_dot;
+    default: return sp;
+    }
+}
+
+static void nga_draw_text(float x, float y, float scale, const char *s, Uint8 r, Uint8 g, Uint8 b) {
+    for (int i = 0; s[i]; i++) {
+        const uint8_t *rows = nga_glyph_5x7(s[i]);
+        for (int row = 0; row < 7; row++) {
+            uint8_t bits = rows[row];
+            for (int col = 0; col < 5; col++) {
+                if (bits & (1u << (4 - col))) {
+                    gles_ui_rect(x + (i * 6 + col) * scale, y + row * scale, scale, scale, r, g, b, 255);
+                }
+            }
+        }
+    }
+}
+
+static void nga_draw_overlay(void) {
+    int rw = 480, rh = 640;
+    SDL_GetWindowSizeInPixels(nga_window, &rw, &rh);
+    gles_ui_begin(rw, rh);
+    gles_ui_rect(0, 0, (float)rw, (float)rh, 0, 0, 0, 165);
+
+    float s = fminf((float)rw / 240.0f, (float)rh / 256.0f);
+    if (s < 1.5f) s = 1.5f;
+    float pw = 228.0f * s, ph = 248.0f * s;
+    float px = ((float)rw - pw) * 0.5f;
+    float py = ((float)rh - ph) * 0.5f;
+
+    /* Panel background + border */
+    gles_ui_rect(px - s, py - s, pw + 2 * s, ph + 2 * s, 95, 165, 255, 255);
+    gles_ui_rect(px, py, pw, ph, 20, 26, 38, 240);
+
+    nga_draw_text(px + 10 * s, py + 10 * s, s * 1.15f, "PORT SETTINGS", 255, 220, 90);
+    gles_ui_rect(px + 8 * s, py + 22 * s, pw - 16 * s, s, 70, 95, 135, 255);
+
+    static const char *res_names[4] = { "1X (ORIG)", "2X HD", "3X HD", "NATIVE (AUTO)" };
+    static const char *fps_names[5] = { "30 FPS (ORIG)", "60 FPS", "120 FPS", "VSYNC", "UNCAPPED" };
+    char lines[9][48];
+    snprintf(lines[0], sizeof(lines[0]), "GPU: %s", gles_enabled ? "OPENGL ES 2.0" : "SOFTWARE CPU");
+    snprintf(lines[1], sizeof(lines[1]), "3D RES: %s", res_names[gles_res_preset]);
+    snprintf(lines[2], sizeof(lines[2]), "3D SMOOTH: %s", gles_persp_fix ? "MODERN" : "ORIGINAL");
+    snprintf(lines[3], sizeof(lines[3]), "FILTER: %s", gles_tex_linear ? "LINEAR" : "NEAREST");
+    snprintf(lines[4], sizeof(lines[4]), "WIN SCALE: %dX", nga_win_scale);
+    snprintf(lines[5], sizeof(lines[5]), "FULLSCREEN: %s", nga_fullscreen ? "ON" : "OFF");
+    snprintf(lines[6], sizeof(lines[6]), "FPS: %s", fps_names[nga_fps_mode]);
+    snprintf(lines[7], sizeof(lines[7]), "AUDIO: %s", nga_audio_muted ? "MUTED" : "ON");
+    snprintf(lines[8], sizeof(lines[8]), "RESUME GAME");
+
+    for (int i = 0; i < 9; i++) {
+        float iy = py + (30 + i * 20) * s;
+        if (i == nga_menu_cursor) {
+            gles_ui_rect(px + 8 * s, iy - 3 * s, pw - 16 * s, 14 * s, 45, 90, 160, 220);
+            nga_draw_text(px + 12 * s, iy, s, ">", 255, 230, 100);
+        }
+        nga_draw_text(px + 22 * s, iy, s, lines[i],
+            i == nga_menu_cursor ? 255 : 210,
+            i == nga_menu_cursor ? 255 : 220,
+            i == nga_menu_cursor ? 255 : 230);
+    }
+    char dev_line[64];
+    snprintf(dev_line, sizeof(dev_line), "DEV: %s", gles_enabled ? gles_renderer_short : "SOFTWARE CPU");
+    nga_draw_text(px + 10 * s, py + ph - 26 * s, s * 0.68f, dev_line, 130, 210, 255);
+    nga_draw_text(px + 10 * s, py + ph - 13 * s, s * 0.72f, "ARROWS:CHANGE  TAB:CLOSE", 150, 175, 205);
+    gles_ui_flush();
+}
+
+static void nga_menu_adjust(Context *ctx, int dir) {
+    switch (nga_menu_cursor) {
+    case 0: gles_enabled = !gles_enabled; break;
+    case 1: nga_apply_resolution(ctx, (gles_res_preset + dir + 4) % 4); break;
+    case 2: gles_persp_fix = !gles_persp_fix; break;
+    case 3: nga_apply_filter(!gles_tex_linear); break;
+    case 4: {
+        if (nga_fullscreen && nga_window) {
+            nga_fullscreen = 0;
+            SDL_SetWindowFullscreen(nga_window, false);
+        }
+        int next = nga_win_scale + dir;
+        if (next < 2) next = 4;
+        if (next > 4) next = 2;
+        nga_apply_win_scale(next);
+        break;
+    }
+    case 5:
+        nga_fullscreen = !nga_fullscreen;
+        if (nga_window) {
+            SDL_SetWindowFullscreen(nga_window, nga_fullscreen ? true : false);
+            SDL_SyncWindow(nga_window);
+            nga_sync_window_size();
+        }
+        break;
+    case 6:
+        nga_fps_mode = (nga_fps_mode + dir + 5) % 5;
+        nga_next_tick_ns = 0;
+        if (gles_ready && nga_window) SDL_GL_SetSwapInterval(nga_fps_mode == 3 ? 1 : 0);
+        break;
+    case 7:
+        nga_audio_muted = !nga_audio_muted;
+        if (nga_sdl_audio) {
+            if (nga_audio_muted) SDL_PauseAudioStreamDevice(nga_sdl_audio);
+            else if (nga_audio_playing) SDL_ResumeAudioStreamDevice(nga_sdl_audio);
+        }
+        break;
+    case 8: nga_menu_open = 0; break;
+    }
+    nga_logf("menu adjust: cursor=%d gles=%d res=%d persp=%d filter=%d scale=%d full=%d fps=%d muted=%d",
+             nga_menu_cursor, gles_enabled, gles_res_preset, gles_persp_fix, gles_tex_linear,
+             nga_win_scale, nga_fullscreen, nga_fps_mode, nga_audio_muted);
+}
+
+static void nga_audio_pump(Context *ctx) {
+    if (!nga_audio_cb_obj || !nga_audio_pcm_addr || !hle_audio_buffer) return;
+    if (nga_audio_pending_open) {
+        nga_audio_pending_open = 0;
+        nga_audio_opened = 1;
+        uint32_t vt0 = guest_read32(nga_audio_cb_obj);
+        uint32_t cb0 = vt0 ? guest_read32(vt0) : 0;
+        if (cb0) hle_call_guest3(ctx, cb0, nga_audio_cb_obj, hle_audio_buffer, 0u);
+    }
+    if (!nga_audio_playing) return;
+    nga_audio_ensure();
+    const char *dump_path = getenv("NGA_AUDIO_DUMP");
+    if (!nga_sdl_audio && !dump_path) return;
+
+    int queued = nga_sdl_audio ? SDL_GetAudioStreamQueued(nga_sdl_audio) : 0;
+    int target = nga_sdl_audio ? 1536 : 768; /* ~96 ms at 8000 Hz mono S16 */
+    int max_chunks = nga_sdl_audio ? 4 : 1;
+    uint32_t vt = guest_read32(nga_audio_cb_obj);
+    uint32_t cb_fn = vt ? guest_read32(vt) : 0;
+    if (!cb_fn) return;
+
+    static FILE *dump_fp = NULL;
+    static int dump_done = 0;
+    if (dump_path && !dump_fp && !dump_done) {
+        dump_fp = fopen(dump_path, "wb");
+        if (!dump_fp) dump_done = 1;
+    }
+
+    for (int ch = 0; ch < max_chunks && queued < target; ch++) {
+        nga_audio_bytes_written = 0;
+        hle_call_guest3(ctx, cb_fn, nga_audio_cb_obj, hle_audio_buffer, 4u);
+        uint32_t n = nga_audio_bytes_written;
+        if (n == 0 || n > 0x1000u) break;
+
+        uint8_t buf[0x1000];
+        if (nga_audio_muted) {
+            memset(buf, 0, n);
+        } else {
+            for (uint32_t i = 0; i < n; i++) buf[i] = host_read8(ctx, nga_audio_pcm_addr + i);
+        }
+        if (nga_sdl_audio) SDL_PutAudioStreamData(nga_sdl_audio, buf, (int)n);
+        if (dump_fp) { fwrite(buf, 1, n, dump_fp); fflush(dump_fp); }
+        queued += (int)n;
+    }
+}
+
+static void nga_poll_events(Context *ctx) {
+    if (nga_window_failed || !nga_window) return;
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_EVENT_QUIT) {
+            fprintf(stderr, "sdl: window closed, stopping\n");
+            nga_logf("SDL_EVENT_QUIT in nga_poll_events (normal window close)");
+            nga_clean_exit = 1;
+            exit(0);
+        }
+        if (ev.type == SDL_EVENT_WINDOW_RESIZED || ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+            nga_sync_window_size();
+            continue;
+        }
+        if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_TAB) {
+            nga_menu_open = !nga_menu_open;
+            continue;
+        }
+        if (nga_menu_open) continue;
+        if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
+            static uint32_t enter_active_key = 0;
+            uint32_t k = nga_scancode_to_ngi(ev.key.scancode);
+            if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER) {
+                k = nga_enter_should_press_lsk() ? 0x00001000u : 0x00010000u;
+                enter_active_key = k;
+            }
+            if (k) nga_send_key(ctx, k, 1);
+            (void)enter_active_key;
+        } else if (ev.type == SDL_EVENT_KEY_UP) {
+            uint32_t k = nga_scancode_to_ngi(ev.key.scancode);
+            if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER) {
+                nga_send_key(ctx, 0x00010000u, 0);
+                nga_send_key(ctx, 0x00001000u, 0);
+            } else if (k) {
+                nga_send_key(ctx, k, 0);
+            }
+        }
+    }
+}
+
+static void nga_present(Context *ctx) {
+    if (!hle_framebuffer) return;
+    nga_ensure_window();
+    nga_poll_events(ctx);
+    if (nga_window_failed || !nga_window || !gles_ready) return;
+    nga_last_present = SDL_GetTicks();
+
+    gles_composite_to_screen(ctx, nga_window, hle_framebuffer, nga_fb_w, nga_fb_h, 1);
+
+    /* Optional automated GLES frame dump for verification (NGA_GLES_DUMP_FROM/SEQ). */
+    const char *df = getenv("NGA_GLES_DUMP_FROM");
+    if (df) {
+        static int gtick = 0, gdumped = 0;
+        gtick++;
+        int from = atoi(df);
+        const char *ds = getenv("NGA_GLES_DUMP_SEQ");
+        int step = ds ? atoi(ds) : 40;
+        if (step < 1) step = 1;
+        if (gtick >= from && ((gtick - from) % step) == 0 && gdumped < 10) {
+            char path[64];
+            mkdir("tmp/fb-seq", 0755);
+            snprintf(path, sizeof(path), "tmp/fb-seq/gles-%05d.png", ++gdumped);
+            dump_gles_screen_png(nga_window, path);
+        }
+    }
+
+    if (nga_menu_open) {
+        if (nga_sdl_audio) SDL_PauseAudioStreamDevice(nga_sdl_audio);
+        uint64_t pause_t0 = nga_monotonic_ns();
+        while (nga_menu_open) {
+            SDL_Event ev;
+            while (SDL_PollEvent(&ev)) {
+                if (ev.type == SDL_EVENT_QUIT) {
+            fprintf(stderr, "sdl: window closed, stopping\n");
+            nga_logf("SDL_EVENT_QUIT in nga_poll_events (normal window close)");
+            nga_clean_exit = 1;
+            exit(0);
+        }
+                if (ev.type == SDL_EVENT_WINDOW_RESIZED || ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+                    nga_sync_window_size();
+                    continue;
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
+                    SDL_Scancode sc = ev.key.scancode;
+                    if (sc == SDL_SCANCODE_TAB || sc == SDL_SCANCODE_ESCAPE) {
+                        nga_menu_open = 0;
+                    } else if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_W) {
+                        nga_menu_cursor = (nga_menu_cursor + 8) % 9;
+                    } else if (sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_S) {
+                        nga_menu_cursor = (nga_menu_cursor + 1) % 9;
+                    } else if (sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_A) {
+                        nga_menu_adjust(ctx, -1);
+                    } else if (sc == SDL_SCANCODE_RIGHT || sc == SDL_SCANCODE_D || sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
+                        nga_menu_adjust(ctx, 1);
+                    }
+                }
+            }
+            gles_composite_to_screen(ctx, nga_window, hle_framebuffer, nga_fb_w, nga_fb_h, 0);
+            nga_draw_overlay();
+            SDL_GL_SwapWindow(nga_window);
+            SDL_Delay(16);
+        }
+        nga_pause_offset_ns += nga_monotonic_ns() - pause_t0;
+        nga_next_tick_ns = 0;
+        if (nga_sdl_audio && nga_audio_playing && !nga_audio_muted) SDL_ResumeAudioStreamDevice(nga_sdl_audio);
+    }
+
+    SDL_GL_SwapWindow(nga_window);
+    if (nga_realtime_clock()) {
+        static uint64_t fps_t0 = 0;
+        static uint32_t fps_frames = 0;
+        uint64_t now_ns = nga_monotonic_ns();
+        if (!fps_t0) fps_t0 = now_ns;
+        fps_frames++;
+        uint64_t dt_ns = now_ns - fps_t0;
+        if (dt_ns >= 500000000ull) {
+            double fps = (double)fps_frames * 1e9 / (double)dt_ns;
+            char title[128];
+            snprintf(title, sizeof(title), "Bounce Boing Voyage [%s] - %.0f FPS",
+                     gles_enabled ? gles_renderer_short : "CPU", fps);
+            SDL_SetWindowTitle(nga_window, title);
+            static uint64_t hb_last = 0;
+            if (!hb_last || now_ns - hb_last >= 5000000000ull) {
+                hb_last = now_ns;
+                Harness *h = (Harness *)ctx->user;
+                nga_logf("heartbeat: fps=%.1f frames=%llu last_dt=%.4f heap=0x%X/0x%X hle=%d audio=%d",
+                         fps, (unsigned long long)nga_frame_count, nga_last_dt,
+                         h ? h->heap_next : 0u, HEAP_SIZE, h ? h->hle_count : 0, nga_audio_playing);
+            }
+            fps_t0 = now_ns;
+            fps_frames = 0;
+        }
+    }
+    gles_frame_tris = 0;
+    gles_sentinel_active = 0;
+    gles_2d_sprite_count = 0;
+}
+
+static void nga_pump(Context *ctx) {
+    nga_ensure_window();
+    nga_poll_events(ctx);
+}
+
+static int nga_any_lookup_trace(void) {
+    static int inited = 0, any = 0;
+    if (!inited) {
+        inited = 1;
+        any = getenv("HLE_UNWIND_TRACE2") || getenv("NGA_NR_MATRIX_TRACE") ||
+              getenv("NGA_MENU_TRACE") || getenv("NGA_EVENT_TRACE") ||
+              getenv("NGA_CAM_TRACE") || getenv("NGA_RETLOG") ||
+              getenv("HLE_FN_TRACE") || getenv("HLE_THROW_TRACE") ||
+              getenv("HLE_CALLER_TRACE") || getenv("HLE_BLIT_TRACE") ||
+              getenv("HLE_TICK_TRACE") || getenv("HLE_LOOP_TRACE") ||
+              getenv("HLE_VCALL_TRACE") || getenv("HLE_LOAD_TRACE") ||
+              getenv("NGA_DUMP_FB") || getenv("NGA_DUMP_SEQ") ||
+              getenv("NGA_NR_TRACE") || getenv("HLE_UNWIND_TRACE");
+    }
+    return any;
+}
+
+static void hle_ret_lr(Context *ctx) {
+    ctx->r[15] = ctx->r[14] & ~1u;
+    ctx->thumb = (uint8_t)(ctx->r[14] & 1u);
+}
+static void hle_vfunc_000D2900(Context *ctx) {
+    uint32_t arr = guest_read32(ctx->r[0] + 0x68u);
+    ctx->r[0] = guest_read32(arr + ctx->r[1] * 4u);
+    hle_ret_lr(ctx);
+}
+static void hle_vfunc_000D290C(Context *ctx) {
+    ctx->r[0] = guest_read32(ctx->r[0] + 0x6Cu);
+    hle_ret_lr(ctx);
+}
+static void hle_vfunc_000D2914(Context *ctx) {
+    ctx->r[0] = 0;
+    hle_ret_lr(ctx);
+}
+static void hle_vfunc_000D291C(Context *ctx) {
+    uint32_t p = guest_read32(ctx->r[0] + 0x9Cu);
+    p = guest_read32(p + 0x3Cu);
+    if (p) p = guest_read32(p + 0x3Cu);
+    ctx->r[0] = (p != 0) ? 1u : 0u;
+    hle_ret_lr(ctx);
+}
+
 static Code host_lookup(Context *ctx, uint32_t address) {
     Harness *harness = (Harness *)ctx->user;
     uint32_t aligned = address & ~1u;
+    if (aligned < STUB_BASE) {
+        NgaPcTrace *pe = &nga_pc_ring[nga_pc_ring_idx++ & 63u];
+        pe->pc = address;
+        pe->lr = ctx->r[14];
+        pe->r0 = ctx->r[0];
+        pe->r1 = ctx->r[1];
+    }
+    {
+        static int perf_tr = -1;
+        if (perf_tr < 0) perf_tr = getenv("NGA_PERF_TRACE") != NULL;
+        if (perf_tr) {
+            static uint64_t p_nr = 0, p_t0 = 0;
+            static uint32_t p_ticks = 0;
+            static double p_dt_sum = 0.0;
+            if (aligned == 0x00083A68u) p_nr++;
+            if (aligned == 0x1AC98u) {
+                union { float f; uint32_t u; } dtu;
+                dtu.u = ctx->r[1];
+                p_dt_sum += (double)dtu.f;
+            }
+            if (aligned == 0x0003E168u) {
+                p_ticks++;
+                if (p_ticks == 1) fprintf(stderr, "PERF tick=1\n");
+                if ((p_ticks % 25) == 0) {
+                    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+                    uint64_t now = (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000ull);
+                    if (p_t0) fprintf(stderr, "PERF tick=%u ms_per_25=%llu (%.1f fps) sim_ms=%.1f (%.2fx) nr_calls=%llu\n",
+                        p_ticks, (unsigned long long)(now - p_t0), (now > p_t0) ? 25000.0 / (now - p_t0) : 0.0,
+                        p_dt_sum * 1000.0, (now > p_t0) ? (p_dt_sum * 1000.0) / (double)(now - p_t0) : 0.0,
+                        (unsigned long long)p_nr);
+                    p_t0 = now;
+                    p_nr = 0;
+                    p_dt_sum = 0.0;
+                }
+            }
+        }
+    }
+    if (aligned == 0x1AC98u) {
+        static int tk_inited = 0; static uint32_t tk = 0;
+        if (!tk_inited) { tk_inited = 1; const char *e = getenv("NGA_TEST_KEY"); if (e) tk = (uint32_t)strtoul(e, NULL, 0); }
+        if (tk) {
+            static int kt; kt++;
+            if (kt == 300 || kt == 450 || kt == 600) { fprintf(stderr, "test_key DOWN 0x%08X at tick %d\n", tk, kt); nga_send_key(ctx, tk, 1); }
+            if (kt == 302 || kt == 452 || kt == 602) { fprintf(stderr, "test_key UP 0x%08X at tick %d\n", tk, kt); nga_send_key(ctx, tk, 0); }
+        }
+    }
+    if (aligned == 0x3B8A4u) hle_load_scene = ctx->r[0];
+    if (nga_any_lookup_trace()) {
+    if (getenv("HLE_UNWIND_TRACE2")) {
+        static uint32_t ring[32]; static unsigned ri;
+        if ((aligned < 0x70000000u || aligned >= 0x72000000u) && aligned < 0x20000000u) ring[ri++ % 32] = aligned;
+        if (aligned < 0x1000) {
+            fprintf(stderr, "miss trail:");
+            for (int i = 0; i < 32; i++) fprintf(stderr, " %08X", ring[(ri + i) % 32]);
+            fprintf(stderr, "\n");
+        }
+    }
+    if (getenv("NGA_NR_MATRIX_TRACE") && aligned == 0x0007A514u) {
+        static int a3log;
+        if (a3log++ < 6) {
+            float fov, near_p, far_p, asp;
+            uint32_t u_fov = ctx->r[1], u_near = ctx->r[2], u_far = ctx->r[3];
+            uint32_t u_asp = guest_read32(ctx->r[13] + 0u);
+            memcpy(&fov, &u_fov, 4); memcpy(&near_p, &u_near, 4);
+            memcpy(&far_p, &u_far, 4); memcpy(&asp, &u_asp, 4);
+            fprintf(stderr, "7A514 r0=0x%08X rect=(%d,%d,%d,%d) fov=%.4f near=%.4f far=%.4f asp=%.4f lr=0x%08X\n",
+                ctx->r[0],
+                (int)guest_read32(ctx->r[0]+0xECu), (int)guest_read32(ctx->r[0]+0xF0u),
+                (int)guest_read32(ctx->r[0]+0xF4u), (int)guest_read32(ctx->r[0]+0xF8u),
+                fov, near_p, far_p, asp, ctx->r[14]);
+        }
+    }
+    if (getenv("NGA_NR_MATRIX_TRACE") && aligned == 0x0009B680u) {
+        fprintf(stderr, "9b680 r0=0x%08X r1=0x%08X lr=0x%08X args=(%d,%d,%d,%d,%d,%d,0x%08X)\n",
+            ctx->r[0], ctx->r[1], ctx->r[14],
+            (int)guest_read32(ctx->r[1]+0), (int)guest_read32(ctx->r[1]+4),
+            (int)guest_read32(ctx->r[1]+8), (int)guest_read32(ctx->r[1]+12),
+            (int)guest_read32(ctx->r[1]+16), (int)guest_read32(ctx->r[1]+20),
+            guest_read32(ctx->r[1]+24));
+    }
+    if (getenv("NGA_NR_MATRIX_TRACE") && (aligned == 0x0009B900u || aligned == 0x0009B940u || aligned == 0x0009B88Cu)) {
+        static int mlog2;
+        if (mlog2++ < 8) {
+            fprintf(stderr, "%08X r0=0x%08X r1=0x%08X lr=0x%08X m=[%d %d %d %d] [%d %d %d %d] [%d %d %d %d]\n",
+                aligned, ctx->r[0], ctx->r[1], ctx->r[14],
+                (int)guest_read32(ctx->r[1]+0), (int)guest_read32(ctx->r[1]+4), (int)guest_read32(ctx->r[1]+8), (int)guest_read32(ctx->r[1]+12),
+                (int)guest_read32(ctx->r[1]+16), (int)guest_read32(ctx->r[1]+20), (int)guest_read32(ctx->r[1]+24), (int)guest_read32(ctx->r[1]+28),
+                (int)guest_read32(ctx->r[1]+32), (int)guest_read32(ctx->r[1]+36), (int)guest_read32(ctx->r[1]+40), (int)guest_read32(ctx->r[1]+44));
+        }
+    }
+    if (getenv("NGA_MENU_TRACE") && aligned == 0x0003E308u) {
+        fprintf(stderr, "MENU_CLOSE lr=0x%08X\n", ctx->r[14]);
+    }
+    if (getenv("NGA_MENU_TRACE") && aligned == 0x0003E168u) {
+        static int mcnt;
+        mcnt++;
+        if ((mcnt >= 165 && mcnt <= 205) || (mcnt % 20) == 1) {
+            uint32_t p1 = ctx->r[0], g = guest_read32(0x00400058u);
+            float t, dur, dt = 0.0f, sy = 0.0f;
+            uint32_t ut = guest_read32(p1 + 0x84u), ud = guest_read32(p1 + 0x88u);
+            uint32_t udt = g ? guest_read32(g + 0x3C4u) : 0;
+            memcpy(&t, &ut, 4); memcpy(&dur, &ud, 4); memcpy(&dt, &udt, 4);
+            uint32_t m = guest_read32(p1 + 0x80u), m94 = m ? guest_read32(m + 0x94u) : 0;
+            uint32_t usy = m ? guest_read32(m + 0x68u) : 0; memcpy(&sy, &usy, 4);
+            fprintf(stderr, "MENU #%d state=%u t=%.3f dur=%.3f dt=%.4f m94=%u yo0=%d\n",
+                mcnt, guest_read32(p1 + 0x8Cu), t, dur, dt, m94,
+                (m && guest_read32(m + 0x48u)) ? (int)guest_read32(guest_read32(guest_read32(m + 0x44u)) + 0x2cu) : -1);
+            if (mcnt == 201 && m) {
+                uint32_t arr = guest_read32(m + 0x44u), cnt = guest_read32(m + 0x48u);
+                for (uint32_t i = 0; i < cnt && i < 6; i++) {
+                    uint32_t it = guest_read32(arr + i * 4u);
+                    fprintf(stderr, "  item[%u]=0x%08X vt=0x%08X x=%d y=%d w=%d h=%d xo=%d yo=%d\n",
+                        i, it, guest_read32(it), (int)guest_read32(it+0x10), (int)guest_read32(it+0x14),
+                        (int)guest_read32(it+0x18), (int)guest_read32(it+0x1c), (int)guest_read32(it+0x28), (int)guest_read32(it+0x2c));
+                }
+            }
+        }
+    }
+    if (getenv("NGA_CAM_TRACE") && aligned == 0x00083A68u) {
+        static int ccnt;
+        if ((ccnt++ % 100) == 0) {
+            uint32_t p3 = ctx->r[2];
+            float c[12], b1[12] = {0};
+            for (int k = 0; k < 12; k++) { uint32_t u = guest_read32(p3 + 0x74u + (uint32_t)k * 4u); memcpy(&c[k], &u, 4); }
+            uint32_t nodes = guest_read32(p3 + 0x13Cu), ncnt = guest_read32(p3 + 0x140u);
+            if (ncnt > 1) {
+                uint32_t nd = guest_read32(nodes + 4u);
+                for (int k = 0; k < 12; k++) { uint32_t u = guest_read32(nd + 8u + (uint32_t)k * 4u); memcpy(&b1[k], &u, 4); }
+            }
+            fprintf(stderr, "CAM #%d pos=(%.1f, %.1f, %.1f) fwd=(%.3f, %.3f, %.3f) bird1=(%.1f, %.1f, %.1f) fwd=(%.2f, %.2f, %.2f)\n",
+                ccnt, c[3], c[7], c[11], c[2], c[6], c[10], b1[3], b1[7], b1[11], b1[2], b1[6], b1[10]);
+        }
+    }
+    if (getenv("NGA_NR_MATRIX_TRACE") && aligned == 0x00083A68u) {
+        static int mlog4;
+        if (mlog4++ < 2) {
+            uint32_t p3 = ctx->r[2];
+            float c[12], v[12];
+            for (int k = 0; k < 12; k++) {
+                uint32_t u1 = guest_read32(p3 + 0x74u + (uint32_t)k * 4u); memcpy(&c[k], &u1, 4);
+                uint32_t u2 = guest_read32(p3 + 0xA4u + (uint32_t)k * 4u); memcpy(&v[k], &u2, 4);
+            }
+            fprintf(stderr, "83A68 p3=0x%08X +3a=%d cam(+74)=[%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f]\n",
+                p3, (int16_t)(guest_read32(p3 + 0x38u) >> 16),
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]);
+            fprintf(stderr, "  view(+A4)=[%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f]\n",
+                v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]);
+            uint32_t nodes = guest_read32(p3 + 0x13Cu);
+            uint32_t ncnt = guest_read32(p3 + 0x140u);
+            uint32_t worlds = guest_read32(p3 + 0x130u);
+            fprintf(stderr, "  nodes=0x%08X cnt=%u worlds=0x%08X\n", nodes, ncnt, worlds);
+            for (uint32_t ni = 0; ni < ncnt && ni < 20; ni++) {
+                uint32_t nd = guest_read32(nodes + ni * 4u);
+                uint32_t par = guest_read32(nd + 0x3Cu);
+                int16_t par_idx = par ? (int16_t)(guest_read32(par + 0x38u) >> 16) : -1;
+                float lm[12], wm[12];
+                for (int k = 0; k < 12; k++) {
+                    uint32_t u1 = guest_read32(nd + 8u + (uint32_t)k * 4u); memcpy(&lm[k], &u1, 4);
+                    uint32_t u2 = guest_read32(worlds + ni * 0x30u + (uint32_t)k * 4u); memcpy(&wm[k], &u2, 4);
+                }
+                fprintf(stderr, "    n[%2u]=0x%08X par=%2d local=[%.2f %.2f %.2f %.1f|%.2f %.2f %.2f %.1f|%.2f %.2f %.2f %.1f] world3x3=[%.2f %.2f %.2f|%.2f %.2f %.2f|%.2f %.2f %.2f]\n",
+                    ni, nd, par_idx,
+                    lm[0], lm[1], lm[2], lm[3], lm[4], lm[5], lm[6], lm[7], lm[8], lm[9], lm[10], lm[11],
+                    wm[0], wm[1], wm[2], wm[4], wm[5], wm[6], wm[8], wm[9], wm[10]);
+            }
+        }
+    }
+    if (getenv("NGA_NR_MATRIX_TRACE") && aligned == 0x0007D9B0u) {
+        static int mlog3;
+        if (mlog3++ < 6) {
+            float f[12] = {0};
+            if (ctx->r[2] >= 0x10000000u && ctx->r[2] < 0x30000000u)
+                for (int k = 0; k < 12; k++) { uint32_t u = guest_read32(ctx->r[2] + (uint32_t)k * 4u); memcpy(&f[k], &u, 4); }
+            fprintf(stderr, "7D9B0 r0=0x%08X mode=%u mat=0x%08X lr=0x%08X f=[%.4f %.4f %.4f %.4f] [%.4f %.4f %.4f %.4f] [%.4f %.4f %.4f %.4f]\n",
+                ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[14],
+                f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]);
+        }
+    }
+    if (aligned == 0x0005BE7Cu && getenv("NGA_RETLOG")) {
+        static unsigned n;
+        if (++n <= 5) fprintf(stderr, "create-ret #%u r0=0x%08X\n", n, ctx->r[0]);
+    }
+    }
+    if (aligned == 0x0007A514u && gles_ready) {
+        float near_v = 0.0f, far_v = 0.0f;
+        uint32_t u_near = ctx->r[2], u_far = ctx->r[3];
+        memcpy(&near_v, &u_near, 4);
+        memcpy(&far_v, &u_far, 4);
+        if (near_v > 0.01f && far_v > near_v) {
+            gles_near_p = near_v;
+            gles_far_p = far_v;
+        }
+    }
+    if (aligned == 0x0007A514u && gles_ready && nga_fb_w > nga_fb_h) {
+        float asp = (float)nga_fb_w / (float)nga_fb_h;
+        float orig_fov = 0.0f;
+        uint32_t u_in = ctx->r[1];
+        memcpy(&orig_fov, &u_in, 4);
+        if (orig_fov > 0.1f && orig_fov < 3.0f) {
+            /* Equal-area / constant-diagonal FOV scaling from 3:4 portrait:
+               at 4:3 landscape this is an exact 90-deg rotation of 240x320;
+               at 16:9+ it gives wide Hor+ view while capping hFOV below the
+               NRenderer fixed-point clipper's corner-cull threshold. */
+            float tan_h = tanf(orig_fov * 0.5f) * sqrtf(0.75f / asp);
+            if (tan_h > 1.28f) tan_h = 1.28f;
+            float new_fov = 2.0f * atanf(tan_h);
+            uint32_t u_fov, u_asp;
+            memcpy(&u_fov, &new_fov, 4);
+            memcpy(&u_asp, &asp, 4);
+            ctx->r[1] = u_fov;
+            guest_write32(ctx->r[13] + 0u, u_asp);
+        }
+    }
+    if (aligned == 0x0002ECE8u && gles_persp_fix) {
+        static int smooth_env_checked = 0;
+        if (!smooth_env_checked) {
+            smooth_env_checked = 1;
+            const char *se = getenv("NGA_3D_SMOOTH");
+            if (se && se[0] == '0') gles_persp_fix = 0;
+        }
+        if (gles_persp_fix) return nga_smooth_camera_trampoline;
+    }
+    if ((aligned == 0x0009B680u || aligned == 0x0009B900u || aligned == 0x0009B88Cu) &&
+        gles_ready && ctx->r[0] >= 0x20000000u && ctx->r[0] < 0x30000000u) {
+        /* When GLES2 perspective-correct texturing is active, disable NRenderer's
+           CPU affine-texture triangle subdivider (bit 0x20 of n3d+0x80) and record
+           whether perspective projection (bit 0x40) is enabled. */
+        static int n3d_had_subdiv = 0;
+        gles_n3d_obj = ctx->r[0];
+        uint32_t fl_addr = ctx->r[0] + 0x80u;
+        uint32_t fl = guest_read32(fl_addr);
+        gles_n3d_persp = (fl & 0x40u) != 0;
+        if (fl & 0x20u) n3d_had_subdiv = 1;
+        if (gles_enabled && gles_persp_fix) {
+            if (fl & 0x20u) guest_write32(fl_addr, fl & ~0x20u);
+        } else if (n3d_had_subdiv) {
+            if (!(fl & 0x20u)) guest_write32(fl_addr, fl | 0x20u);
+        }
+    }
+    if (aligned == 0x0009B680u && gles_ready && ctx->r[1] >= 0x10000000u && ctx->r[1] < 0x30000000u) {
+        uint32_t vp = ctx->r[1];
+        uint32_t focal = guest_read32(vp + 24u);
+        gles_active_vp_scale = 1u;
+        gles_vp_cx = (float)(nga_fb_w / 2u);
+        gles_vp_cy = (float)(nga_fb_h / 2u);
+        gles_vp_focal = (float)focal;
+        guest_write32(vp + 0u, 0u);
+        guest_write32(vp + 4u, 0u);
+        guest_write32(vp + 8u, nga_fb_h);
+        guest_write32(vp + 12u, nga_fb_w);
+        guest_write32(vp + 16u, nga_fb_w / 2u);
+        guest_write32(vp + 20u, nga_fb_h / 2u);
+    }
+    if (aligned == 0x0007B0E8u) {
+        nga_ensure_window();
+        if (gles_ready && ctx->r[0] >= 0x20000000u && ctx->r[0] < 0x30000000u) {
+            nga_render_ctx = ctx->r[0];
+            nga_write_render_dims(nga_render_ctx);
+            uint32_t clr = guest_read32(ctx->r[0] + 0x104u);
+            if ((clr & 0x00FFFFFFu) == 0x00FF00FFu) {
+                clr &= 0xFF000000u;
+                guest_write32(ctx->r[0] + 0x104u, clr);
+            }
+            gles_clear_argb = clr;
+            gles_clear_z = host_read8(ctx, ctx->r[0] + 0x119u) ? 1 : 0;
+            gles_pending_clear = 1;
+        }
+    }
+    if (gles_ready && gles_enabled && gles_is_nr_tri_fn(aligned)) {
+        return gles_nr_trampoline;
+    }
+    if (aligned == 0x000BC2F0u) {
+        nga_n3d_ctx = ctx->r[0];
+        nga_n3d_arg1 = ctx->r[1];
+        nga_n3d_arg2 = ctx->r[2];
+    }
+    if (aligned == 0x1AC98u && hle_framebuffer) {
+        union { float f; uint32_t u; } dtu;
+        dtu.u = ctx->r[1];
+        nga_last_dt = dtu.f;
+        nga_frame_count++;
+        if (getenv("NGA_EVENT_TRACE")) {
+            uint32_t app = ctx->r[0];
+            uint32_t gfm = (app >= 0x20000000u && app < 0x30000000u) ? guest_read32(app + 0x270u) : 0u;
+            uint32_t settings = (app >= 0x20000000u && app < 0x30000000u) ? guest_read32(app + 0x3DCu) : 0u;
+            uint32_t nsc = gfm ? guest_read32(gfm + 0x128u) : 0u;
+            uint32_t sarr = gfm ? guest_read32(gfm + 0x124u) : 0u;
+            uint32_t top = (nsc > 0 && sarr) ? guest_read32(sarr + (nsc - 1u) * 4u) : 0u;
+            uint32_t top_vt = top ? guest_read32(top) : 0u;
+            if (nga_frame_count % 15 == 0 || (top && guest_read32(top + 0x28u) != 0)) {
+                fprintf(stderr, "F=%llu nsc=%u top=0x%08X(vt=0x%08X) fade=%u tris=%d spr=%d had3d=%d lvl=%u gfm10=%u\n",
+                        (unsigned long long)nga_frame_count, nsc, top, top_vt,
+                        top ? guest_read32(top + 0x28u) : 0u,
+                        gles_frame_tris, gles_2d_sprite_count, gles_had_3d_scene,
+                        settings ? guest_read32(settings + 0x90u) : 0u,
+                        gfm ? guest_read32(gfm + 0x10u) : 0u);
+            }
+        }
+        nga_ensure_window();
+        nga_audio_pump(ctx);
+        if (nga_window && !nga_window_failed) {
+            static const uint64_t step_ns_tbl[5] = {
+                33333333ull, /* 30 FPS (Orig) */
+                16666667ull, /* 60 FPS */
+                 8333333ull, /* 120 FPS */
+                       0ull, /* VSync (swap interval = 1) */
+                       0ull, /* Uncapped */
+            };
+            uint64_t step_ns = nga_realtime_clock() ? step_ns_tbl[nga_fps_mode] : 0ull;
+            if (step_ns > 0ull) {
+                uint64_t now = nga_monotonic_ns();
+                if (nga_next_tick_ns == 0) nga_next_tick_ns = now;
+                if (now < nga_next_tick_ns) SDL_DelayPrecise(nga_next_tick_ns - now);
+                now = nga_monotonic_ns();
+                if (now > nga_next_tick_ns + 100000000ull) nga_next_tick_ns = now;
+                nga_next_tick_ns += step_ns;
+            }
+            nga_present(ctx);
+            nga_dirty = 0;
+        }
+    }
+
     if (aligned >= HLE_CALL_BASE && aligned < HLE_CALL_BASE + HLE_MAX_CALLS * HLE_CALL_STRIDE) {
         hle_current = (int)((aligned - HLE_CALL_BASE) / HLE_CALL_STRIDE);
         return hle_callback;
@@ -1373,6 +3885,12 @@ static Code host_lookup(Context *ctx, uint32_t address) {
     if (aligned >= STUB_BASE && aligned < STUB_BASE + (uint32_t)harness->import_count * STUB_STRIDE) {
         harness->current_import = (int)((aligned - STUB_BASE) / STUB_STRIDE);
         return import_stub;
+    }
+    if (aligned == 0x3B8A4u) hle_load_scene = ctx->r[0];
+    if (nga_any_lookup_trace()) {
+    if (getenv("NGA_AUDIO_TRACE") && (aligned == 0x00008CB8u || aligned == 0x00008E18u || aligned == 0x00008FF4u)) {
+        fprintf(stderr, "AUDIO fn=0x%08X r0=0x%08X r1=0x%08X r2=0x%08X lr=0x%08X\n",
+            aligned, ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[14]);
     }
     if (getenv("HLE_FN_TRACE")) {
         static int update_count, load_count, v4_count, v6_count, app_count;
@@ -1401,6 +3919,58 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         if (aligned == 0x4E9B8u) fprintf(stderr, "boot cleanup lr=0x%08X\n", ctx->r[14]);
         if (aligned == 0x4F31Cu) fprintf(stderr, "fn queue obj=0x%08X resource=0x%08X lr=0x%08X\n", ctx->r[0], ctx->r[1], ctx->r[14]);
     }
+    if (getenv("HLE_THROW_TRACE")) {
+        if (aligned == 0x8E538u || aligned == 0x8E48Cu) {
+            fprintf(stderr, "throwseq entry=0x%08X r0=0x%08X r1=0x%08X r2=0x%08X r3=0x%08X lr=0x%08X\n",
+                    aligned, ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3], ctx->r[14]);
+        }
+        if (aligned == 0x000D1958u) {
+            int sid = (int)guest_read32(ctx->r[1]);
+            uint32_t mgr = guest_read32(0x00400234u);
+            char msg[128] = {0};
+            if (mgr && sid >= 0) {
+                uint32_t tab = guest_read32(mgr + 0x1A4u);
+                uint32_t sptr = tab ? guest_read32(tab + (uint32_t)sid * 4u) : 0;
+                if (sptr) {
+                    for (int i = 0; i < 127; i++) {
+                        uint16_t ch = host_read16(ctx, sptr + (uint32_t)i * 2u);
+                        if (!ch) break;
+                        msg[i] = (ch < 128) ? (char)ch : '?';
+                    }
+                }
+            }
+            fprintf(stderr, "throw d1958 r0=0x%08X r1=0x%08X lr=0x%08X sid=%d msg=\"%s\"\n",
+                    ctx->r[0], ctx->r[1], ctx->r[14], sid, msg);
+        }
+    }
+    if (getenv("HLE_CALLER_TRACE") && (aligned == 0x9370Cu || aligned == 0x84BCCu)) {
+        fprintf(stderr, "caller fn=0x%08X lr=0x%08X r0=0x%08X\n", aligned, ctx->r[14], ctx->r[0]);
+    }
+    if (getenv("HLE_BLIT_TRACE") && aligned == 0x3D22Cu) {
+        static int n = 0;
+        if (++n <= 10 || n % 100000 == 0) fprintf(stderr, "blit #%d r0=0x%08X r1=0x%08X r2=0x%08X r3=0x%08X\n", n, ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3]);
+    }
+    if (getenv("HLE_TICK_TRACE") && aligned == 0xCC434u) {
+        static int n = 0; if (++n <= 5 || n % 100000 == 0) fprintf(stderr, "tick11 #%d\n", n);
+    }
+    if (getenv("HLE_LOOP_TRACE") && ctx->r[14] >= 0x2614Cu && ctx->r[14] < 0x26400u) {
+        static int n = 0; if (++n <= 300) fprintf(stderr, "loopcall target=0x%08X from=0x%08X r0=0x%08X\n", aligned, ctx->r[14], ctx->r[0]);
+    }
+    if (getenv("HLE_VCALL_TRACE") && ctx->r[14] >= 0x8C6FCu && ctx->r[14] < 0x8F000u) {
+        fprintf(stderr, "vcall target=0x%08X from=0x%08X r0=0x%08X pos=%u size=%u\n", aligned, ctx->r[14], ctx->r[0], hle_plugin_pos, hle_plugin_size);
+    }
+    /* TEMP diagnostic (remove before milestone stable): track the loader
+       manager captured from vfunc6/load's r4 across vfunc4 ticks. */
+    if (getenv("HLE_LOAD_TRACE")) {
+        static uint32_t load_manager = 0;
+        static int load_tick = 0;
+        if (aligned == 0x3B8A4u && load_manager == 0) load_manager = ctx->r[4];
+        if (aligned == 0x3B034u && load_manager >= 0x20000000u && load_manager < 0x24000000u && ++load_tick % 500 == 0) {
+            fprintf(stderr, "load tick=%d mgr=0x%08X", load_tick, load_manager);
+            for (int i = 0; i < 0x100; i += 4) fprintf(stderr, " +%02X=%08X", i, guest_read32(load_manager + i));
+            fprintf(stderr, "\n");
+        }
+    }
     if (getenv("NGA_DUMP_FB")) {
         static int dump_blits;
         static int dump_done;
@@ -1420,7 +3990,8 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         static int seq_no;
         static int seq_made;
         int step = atoi(getenv("NGA_DUMP_SEQ"));
-        if (aligned == 0x3B034u && step > 0 && ++seq_tick % step == 0 && hle_framebuffer) {
+        int from = getenv("NGA_DUMP_FROM") ? atoi(getenv("NGA_DUMP_FROM")) : 0;
+        if ((aligned == 0x3B034u || aligned == 0x1AC98u) && step > 0 && ++seq_tick >= from && seq_tick % step == 0 && (!from || seq_no < 10) && hle_framebuffer) {
             char path[64];
             if (!seq_made) { mkdir("tmp/fb-seq", 0755); seq_made = 1; }
             snprintf(path, sizeof(path), "tmp/fb-seq/fb-%05d.png", ++seq_no);
@@ -1428,11 +3999,122 @@ static Code host_lookup(Context *ctx, uint32_t address) {
             fprintf(stderr, "fb seq: %s (tick %d)\n", path, seq_tick);
         }
     }
-    for (uint32_t i = 0; i < recomp_entry_count; i++) {
-        if (recomp_entries[i].address == address) return recomp_entries[i].code;
+    }
+    { static unsigned n = 0; if ((++n & 1023) == 0) nga_pump(ctx); }
+    if (aligned == 0x000092D8u) {
+        ctx->r[12] += 1u;
+        ctx->r[15] = 0x000092DCu;
+        aligned = 0x000092DCu;
+        address = 0x000092DCu;
+    }
+    if (aligned == 0x000092F4u) {
+        ctx->r[13] -= 16u;
+        guest_write32(ctx->r[13] + 0u, ctx->r[4]);
+        guest_write32(ctx->r[13] + 4u, ctx->r[5]);
+        guest_write32(ctx->r[13] + 8u, ctx->r[6]);
+        guest_write32(ctx->r[13] + 12u, ctx->r[14]);
+        ctx->r[15] = 0x000092F8u;
+        aligned = 0x000092F8u;
+        address = 0x000092F8u;
+    }
+    static struct { uint32_t addr; Code code; } entry_ht[262144];
+    static int ht_ready = 0;
+    if (!ht_ready) {
+        ht_ready = 1;
+        for (uint32_t i = 0; i < recomp_entry_count; i++) {
+            uint32_t h = (recomp_entries[i].address * 2654435761u) >> 14;
+            while (entry_ht[h & 262143u].code) h++;
+            entry_ht[h & 262143u].addr = recomp_entries[i].address;
+            entry_ht[h & 262143u].code = recomp_entries[i].code;
+        }
+        for (uint32_t i = 0; i < nr_recomp_entry_count; i++) {
+            uint32_t h = (nr_recomp_entries[i].address * 2654435761u) >> 14;
+            while (entry_ht[h & 262143u].code) h++;
+            entry_ht[h & 262143u].addr = nr_recomp_entries[i].address;
+            entry_ht[h & 262143u].code = nr_recomp_entries[i].code;
+        }
+    }
+    if (!getenv("NGA_NR_TRACE")) {
+        uint32_t h = (address * 2654435761u) >> 14;
+        for (;;) {
+            uint32_t a = entry_ht[h & 262143u].addr;
+            if (a == address) return entry_ht[h & 262143u].code;
+            if (!entry_ht[h & 262143u].code) break;
+            h++;
+        }
+    } else {
+        for (uint32_t i = 0; i < recomp_entry_count; i++) {
+            if (recomp_entries[i].address == address) return recomp_entries[i].code;
+        }
+        for (uint32_t i = 0; i < nr_recomp_entry_count; i++) {
+            if (nr_recomp_entries[i].address == address) {
+                if (getenv("NGA_NR_TRACE")) {
+                    static uint32_t seen[128];
+                    static unsigned nseen;
+                    int found = 0;
+                    for (unsigned k = 0; k < nseen; k++) if (seen[k] == address) { found = 1; break; }
+                    if (!found && nseen < 128) {
+                        seen[nseen++] = address;
+                        fprintf(stderr, "nr unique #%u addr=0x%08X r0=0x%08X r1=0x%08X r2=0x%08X lr=0x%08X (rs=0x%08X draw=0x%08X adj=0x%08X addr=0x%08X)\n",
+                            nseen, address, ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[14],
+                            (ctx->r[0] >= 0x20000000u && ctx->r[0] < 0x24000000u) ? guest_read32(ctx->r[0] + 0x2Cu) : 0,
+                            (ctx->r[0] >= 0x20000000u && ctx->r[0] < 0x24000000u) ? guest_read32(ctx->r[0] + 0x5Cu) : 0,
+                            (ctx->r[0] >= 0x20000000u && ctx->r[0] < 0x24000000u) ? guest_read32(ctx->r[0] + 0x60u) : 0,
+                            (ctx->r[0] >= 0x20000000u && ctx->r[0] < 0x24000000u) ? guest_read32(ctx->r[0] + 0x10u) : 0);
+                    }
+                    if (address == 0x11076264u && ctx->r[14] == 0x000A71CCu && ctx->r[4] >= 0x20000000u && ctx->r[4] < 0x24000000u) {
+                        static int mlog;
+                        if (mlog++ < 2) {
+                            fprintf(stderr, "  mesh r4=0x%08X +7c=0x%08X +80=0x%08X vp=(%d,%d,%d,%d) proj=(%d,%d,0x%08X) near=0x%08X\n",
+                                ctx->r[4], guest_read32(ctx->r[4] + 0x7Cu), guest_read32(ctx->r[4] + 0x80u),
+                                (int)guest_read32(ctx->r[4] + 0x28u), (int)guest_read32(ctx->r[4] + 0x2Cu),
+                                (int)guest_read32(ctx->r[4] + 0x30u), (int)guest_read32(ctx->r[4] + 0x34u),
+                                (int)guest_read32(ctx->r[4] + 0x34u), (int)guest_read32(ctx->r[4] + 0x38u),
+                                guest_read32(ctx->r[4] + 0x3Cu), guest_read32(ctx->r[4] + 0x98u));
+                            fprintf(stderr, "  mat: [%d %d %d %d] [%d %d %d %d] [%d %d %d %d] +16ac=%u\n",
+                                (int)guest_read32(ctx->r[4] + 0x4Cu), (int)guest_read32(ctx->r[4] + 0x50u),
+                                (int)guest_read32(ctx->r[4] + 0x54u), (int)guest_read32(ctx->r[4] + 0x58u),
+                                (int)guest_read32(ctx->r[4] + 0x5Cu), (int)guest_read32(ctx->r[4] + 0x60u),
+                                (int)guest_read32(ctx->r[4] + 0x64u), (int)guest_read32(ctx->r[4] + 0x68u),
+                                (int)guest_read32(ctx->r[4] + 0x6Cu), (int)guest_read32(ctx->r[4] + 0x70u),
+                                (int)guest_read32(ctx->r[4] + 0x74u), (int)guest_read32(ctx->r[4] + 0x78u),
+                                guest_read32(ctx->r[4] + 0x16ACu));
+                            fprintf(stderr, "  model(+164c): [%d %d %d %d] [%d %d %d %d] [%d %d %d %d]\n",
+                                (int)guest_read32(ctx->r[4] + 0x164Cu), (int)guest_read32(ctx->r[4] + 0x1650u),
+                                (int)guest_read32(ctx->r[4] + 0x1654u), (int)guest_read32(ctx->r[4] + 0x1658u),
+                                (int)guest_read32(ctx->r[4] + 0x165Cu), (int)guest_read32(ctx->r[4] + 0x1660u),
+                                (int)guest_read32(ctx->r[4] + 0x1664u), (int)guest_read32(ctx->r[4] + 0x1668u),
+                                (int)guest_read32(ctx->r[4] + 0x166Cu), (int)guest_read32(ctx->r[4] + 0x1670u),
+                                (int)guest_read32(ctx->r[4] + 0x1674u), (int)guest_read32(ctx->r[4] + 0x1678u));
+                            fprintf(stderr, "  view(+167c): [%d %d %d %d] [%d %d %d %d] [%d %d %d %d]\n",
+                                (int)guest_read32(ctx->r[4] + 0x167Cu), (int)guest_read32(ctx->r[4] + 0x1680u),
+                                (int)guest_read32(ctx->r[4] + 0x1684u), (int)guest_read32(ctx->r[4] + 0x1688u),
+                                (int)guest_read32(ctx->r[4] + 0x168Cu), (int)guest_read32(ctx->r[4] + 0x1690u),
+                                (int)guest_read32(ctx->r[4] + 0x1694u), (int)guest_read32(ctx->r[4] + 0x1698u),
+                                (int)guest_read32(ctx->r[4] + 0x169Cu), (int)guest_read32(ctx->r[4] + 0x16A0u),
+                                (int)guest_read32(ctx->r[4] + 0x16A4u), (int)guest_read32(ctx->r[4] + 0x16A8u));
+                        }
+                    }
+                }
+                return nr_recomp_entries[i].code;
+            }
+        }
     }
     if (getenv("HLE_UNWIND_TRACE"))
         fprintf(stderr, "lookup miss address=0x%08X lr=0x%08X r0=0x%08X r15=0x%08X thumb=%u\n", address, ctx->r[14], ctx->r[0], ctx->r[15], ctx->thumb);
+    if (getenv("HLE_UNWIND_TRACE")) {
+        static unsigned nm;
+        if (++nm <= 4) {
+            fprintf(stderr, "miss stack:");
+            for (int i = 0; i < 16; i++) fprintf(stderr, " %08X", guest_read32(ctx->r[13] + (uint32_t)i * 4u));
+            fprintf(stderr, "\n");
+        }
+    }
+    if (aligned == 0x000D2900u) return hle_vfunc_000D2900;
+    if (aligned == 0x000D290Cu) return hle_vfunc_000D290C;
+    if (aligned == 0x000D2914u) return hle_vfunc_000D2914;
+    if (aligned == 0x000D291Cu) return hle_vfunc_000D291C;
+    if (aligned == 0x00059B30u || aligned == 0x0005A370u) return hle_ret_lr;
     return NULL;
 }
 
@@ -1517,7 +4199,13 @@ static void load_image(Harness *harness, const char *dir) {
     load_imports(harness, path);
 }
 
+static void load_nrenderer(Harness *harness) {
+    nr_image = read_file("build/nrenderer-rebased.dll", &nr_image_size);
+    load_imports(harness, "build/recomp/nrenderer/imports.tsv");
+}
+
 int main(int argc, char **argv) {
+    nga_init_logging(argc, argv);
     const char *dir = "build/recomp/game";
     uint32_t start = 0x5A240;
     uint32_t budget = 1000000;
@@ -1543,6 +4231,7 @@ int main(int argc, char **argv) {
     }
 
     load_image(&harness, dir);
+    load_nrenderer(&harness);
     printf("image: code 0x%08X+0x%zX, data 0x%08X+0x%zX, bss 0x%X, entry 0x%08X, %zu imports\n",
            harness.code_base, harness.text_size, harness.data_base, harness.data_size,
            harness.bss_size, harness.entry, harness.import_count);
@@ -1554,9 +4243,18 @@ int main(int argc, char **argv) {
     map_region(HEAP_BASE, NULL, HEAP_SIZE);
     map_region(HLE_OBJECT_BASE, NULL, 0x4000);
     map_region(HLE_VTABLE_BASE, NULL, 0x4000);
+    /* The lifter keys code to code_base with file offset 0x9C as its base,
+       so the file maps at base - 0x9C (header bytes land in an unused page
+       below; code and pools land exactly where lifted code expects). */
+    map_region(0x11000000u - 0x9Cu, nr_image, nr_image_size);
     hle_init(&harness);
 
     for (size_t i = 0; i < harness.import_count; i++) {
+        /* Slots with sentinel ordinals (524411/524415, over half the table)
+           are rodata (typeinfo etc.), not imports: patching them with stub
+           addresses corrupts the data (e.g. DAT_000ee7fc). Real ordinals
+           in this binary top out near 2082. */
+        if (harness.imports[i].ordinal > 65535u) continue;
         guest_write32(harness.imports[i].address, STUB_BASE + (uint32_t)i * STUB_STRIDE);
     }
 
@@ -1576,6 +4274,16 @@ int main(int argc, char **argv) {
     ctx.host = &host;
     ctx.user = &harness;
 
+    if ((start & ~1u) == 0x5A240u) {
+        hle_call_guest(&ctx, 0x000080C8u, 0);
+        ctx.r[13] = STACK_BASE + STACK_SIZE - 0x100;
+        ctx.r[14] = RETURN_SENTINEL;
+        ctx.r[15] = start & ~1u;
+        ctx.thumb = thumb || (start & 1);
+        ctx.budget = (int32_t)budget;
+        ctx.exit = 0;
+    }
+
     uint32_t key = (start & ~1u) | ctx.thumb;
     Code code = host_lookup(&ctx, key);
     if (!code) {
@@ -1586,38 +4294,58 @@ int main(int argc, char **argv) {
     printf("run: 0x%08X thumb=%u budget=%u\n", start & ~1u, ctx.thumb, budget);
     long rounds = 1;
     if (getenv("NGA_BUDGET_ROUNDS")) { rounds = atol(getenv("NGA_BUDGET_ROUNDS")); if (rounds < 1) rounds = 1; }
+    int unlimited_play = nga_realtime_clock() && !(getenv("NGA_BUDGET_STRICT") && atoi(getenv("NGA_BUDGET_STRICT")) != 0);
     /* The host stack (and with it the guest call chain) is gone whenever
        code() returns, but the guest stack in memory still holds every
        return address: each resumed function returns to its guest caller
        via r15, so re-dispatching from r15 reconstructs the chain. */
     long refills = 0;
-    for (long iter = 0; ; iter++) {
+    long iter = 0;
+    const char *loop_stop_reason = "unknown";
+    for (iter = 0; ; iter++) {
         active_context = &ctx;
         code(&ctx);
         active_context = NULL;
-        if (ctx.exit == EXIT_BUDGET && refills + 1 < rounds) {
+        if (ctx.exit == EXIT_BUDGET && (unlimited_play || refills + 1 < rounds)) {
             refills++;
             ctx.budget = (int32_t)budget;
             ctx.exit = EXIT_NONE;
             printf("resume: refill %ld pc=0x%08X\n", refills + 1, ctx.r[15] & ~1u);
+            nga_logf("resume: refill %ld/%s pc=0x%08X frames=%llu",
+                     refills + 1, unlimited_play ? "inf" : "cap",
+                     ctx.r[15] & ~1u, (unsigned long long)nga_frame_count);
             fflush(stdout);
         } else if (ctx.exit == EXIT_BUDGET) {
+            loop_stop_reason = "EXIT_BUDGET (budget rounds exhausted)";
             break;
         } else if (ctx.exit == EXIT_NONE && ctx.r[15] != RETURN_SENTINEL &&
-                   iter < 1000000) {
+                   (unlimited_play || iter < 1000000)) {
             /* Leaf returned to its guest caller: keep going. Anything else
                (UNWIND, sentinel) ends the run exactly as before. */
         } else {
+            if (ctx.exit == EXIT_UNWIND) loop_stop_reason = "EXIT_UNWIND";
+            else if (ctx.r[15] == RETURN_SENTINEL) loop_stop_reason = "RETURN_SENTINEL";
+            else if (iter >= 1000000) loop_stop_reason = "iter >= 1000000";
+            else loop_stop_reason = "EXIT_NONE/other";
             break;
         }
         uint32_t key2 = (ctx.r[15] & ~1u) | ctx.thumb;
         code = host_lookup(&ctx, key2);
-        if (!code) { fprintf(stderr, "resume: no code at 0x%08X\n", ctx.r[15]); break; }
+        if (!code) {
+            fprintf(stderr, "resume: no code at 0x%08X\n", ctx.r[15]);
+            nga_logf("STOP: resume: no code at 0x%08X (thumb=%u)", ctx.r[15], ctx.thumb);
+            loop_stop_reason = "no code at resume PC";
+            break;
+        }
     }
     if (getenv("NGA_DUMP_END") && hle_framebuffer) dump_framebuffer_png(&ctx, 9999);
     printf("stop: exit=%u thumb=%u budget=%d hle=%d n=%u z=%u c=%u v=%u\n",
            ctx.exit, ctx.thumb, ctx.budget, harness.hle_count, ctx.n, ctx.z, ctx.c, ctx.v);
     for (int i = 0; i < 16; i++) printf("r%-2d=0x%08X%s", i, ctx.r[i], (i % 4 == 3) ? "\n" : " ");
+    nga_logf("MAIN LOOP EXIT: reason=%s exit=%u iter=%ld refills=%ld/%ld",
+             loop_stop_reason, ctx.exit, iter, refills + 1, rounds);
+    nga_dump_trace_state(nga_log_fp, loop_stop_reason, &ctx);
+    nga_clean_exit = 1;
     if (harness.dump_stack) {
         uint32_t at = STACK_BASE + STACK_SIZE - 0x200;
         printf("mem 0x%08X ", at);
