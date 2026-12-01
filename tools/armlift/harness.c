@@ -38,7 +38,7 @@
 #define HLE_MAX_OBJECTS 32
 #define HLE_MAX_CALLS 128
 #define HEAP_BASE 0x20000000u
-#define HEAP_SIZE 0x04000000u
+#define HEAP_SIZE 0x10000000u
 
 typedef struct {
     uint32_t address;
@@ -114,6 +114,8 @@ enum {
     CALL_BACKBUFFER_GET_FORMAT,
     CALL_BACKBUFFER_GET_PIXELS,
     CALL_GAME_SERVICE_DONE,
+    CALL_ACHIEVEMENT_SET_OBSERVER,
+    CALL_ACHIEVEMENT_REPORT,
     CALL_AUDIO_STREAM_SET_FORMAT,
     CALL_AUDIO_STREAM_START,
     CALL_AUDIO_STREAM_STOP,
@@ -385,6 +387,19 @@ static uint8_t *page_for(uint32_t address, int write) {
 static void map_region(uint32_t base, const void *bytes, size_t size) {
     uint32_t first = base >> PAGE_SHIFT;
     uint32_t last = (base + (uint32_t)size - 1) >> PAGE_SHIFT;
+    if (!bytes && size >= (1u << 20)) {
+        size_t pages = (size_t)(last - first + 1);
+        uint8_t *block = calloc(pages, PAGE_SIZE);
+        if (!block) fail("out of memory", base);
+        for (uint32_t page = first; page <= last; page++) {
+            if (!read_pages[page]) {
+                uint8_t *p = block + (size_t)(page - first) * PAGE_SIZE;
+                read_pages[page] = p;
+                write_pages[page] = p;
+            }
+        }
+        return;
+    }
     for (uint32_t page = first; page <= last; page++) {
         if (!read_pages[page]) {
             uint8_t *fresh = calloc(PAGE_SIZE, 1);
@@ -453,6 +468,7 @@ static uint32_t hle_config;
 static uint32_t hle_backbuffer;
 static uint32_t hle_audio_stream;
 static uint32_t hle_audio_buffer;
+static uint32_t hle_achievement_observer;
 static uint32_t nga_audio_cb_obj;
 static uint32_t nga_audio_pcm_addr;
 static uint32_t nga_audio_bytes_written;
@@ -594,6 +610,7 @@ static void hle_init(Harness *harness) {
     static const int idle[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_IDLE_PUMP };
     static const int simple[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE };
     static const int game_service[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_GAME_SERVICE_DONE };
+    static const int achievement_manager[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_ACHIEVEMENT_SET_OBSERVER, CALL_ACHIEVEMENT_REPORT };
     static const int input[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_INPUT_COUNT, CALL_INPUT_STATUS, CALL_INPUT_CREATE_DEVICE };
     static const int keypad[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_KEYPAD_GET, CALL_NOOP, CALL_NOOP, CALL_KEYPAD_MAP };
     static const int display_manager[] = { CALL_NOOP, CALL_ADD_REF, CALL_RELEASE, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_NOOP, CALL_DISPLAY_CREATE };
@@ -635,6 +652,7 @@ static void hle_init(Harness *harness) {
     OBJECT(0xa01, display_manager);
     OBJECT(0x701, backbuffer_factory);
     OBJECT(0x1000601, game_service);
+    OBJECT(0x1000501, achievement_manager);
     OBJECT(0x1000631, simple);
     OBJECT(0x305, telephony);
     OBJECT(0x1000401, save);
@@ -708,6 +726,13 @@ static void call_idle_pump(Context *ctx) {
             hle_call_guest(ctx, 0x0005B630u, sys);
         }
         if (host_read8(ctx, sys + 0x19) == 0) host_write8(ctx, sys + 0x19, 1);
+    }
+    if (sys && host_read8(ctx, sys + 0x18) != 0 && host_read8(ctx, sys + 0x1A) != 0) {
+        /* N-Gage Arena overlay (0x4000101) is unavailable offline; clear its
+           overlay-active flags (+0x1A/+0x1B) so score-level completion and
+           Arena menu actions return cleanly instead of stalling at 0x00059D50. */
+        host_write8(ctx, sys + 0x1A, 0);
+        host_write8(ctx, sys + 0x1B, 0);
     }
     ctx->r[0] = 0;
 }
@@ -1221,26 +1246,35 @@ static void hle_call_guest3(Context *ctx, uint32_t fn, uint32_t r0, uint32_t r1,
     ctx->r[14] = RETURN_SENTINEL;
     ctx->r[15] = fn & ~1u;
     ctx->thumb = (uint8_t)(fn & 1);
+    ctx->exit = EXIT_NONE;
+    ctx->budget = 2147483647;
     Code code = ctx->host->lookup(ctx, fn | (fn & 1));
     int32_t before = ctx->budget;
-    /* Nested guest work (ctors, and especially the loader thread) shares
-       the outer budget but the outer code cannot resume it: a nested
-       budget-out would silently truncate the work while the outer run
-       carries on (the loading spin starts just as the first budget dies).
-       Refill and re-dispatch the nested call a few times so it can finish;
-       the outer budget is still restored afterwards. */
+    /* Nested guest work (ctors, and especially the loader thread) runs with
+       its own full budget so an almost-empty outer budget never interrupts it.
+       If it still hits EXIT_BUDGET deep in a call chain, the host C stack
+       unwinds and each resumed leaf returns with EXIT_NONE and r15 set to
+       its guest caller; keep re-dispatching via r15 until RETURN_SENTINEL
+       (matching main()), or the loader thread silently aborts without setting
+       its completion flag (+0x9B) and hangs the game on level transitions. */
     int refills = 0;
-    if (code) code(ctx);
-    while (ctx->exit == EXIT_BUDGET && refills < 16) {
-        refills++;
-        if (getenv("HLE_THREAD_TRACE"))
-            fprintf(stderr, "guest-call refill fn=0x%08X pc=0x%08X\n", fn, ctx->r[15]);
-        ctx->budget = 2147483647;
-        ctx->exit = EXIT_NONE;
+    long iter = 0;
+    while (code) {
+        code(ctx);
+        if (ctx->exit == EXIT_BUDGET && refills < 64) {
+            refills++;
+            if (getenv("HLE_THREAD_TRACE"))
+                fprintf(stderr, "guest-call refill fn=0x%08X pc=0x%08X\n", fn, ctx->r[15]);
+            ctx->budget = 2147483647;
+            ctx->exit = EXIT_NONE;
+        } else if (ctx->exit == EXIT_NONE && ctx->r[15] != RETURN_SENTINEL && iter < 1000000) {
+            iter++;
+        } else {
+            break;
+        }
         uint32_t key = (ctx->r[15] & ~1u) | ctx->thumb;
         code = ctx->host->lookup(ctx, key);
         if (!code) { ctx->exit = EXIT_UNWIND; break; }
-        code(ctx);
     }
     if (getenv("HLE_CTOR_TRACE")) fprintf(stderr, "ctor fn=0x%08X budget %d -> %d\n", fn, before, ctx->budget);
     if (ctx->exit != EXIT_NONE) {
@@ -1403,6 +1437,32 @@ static void call_game_service_done(Context *ctx) {
     ctx->r[0] = 0;
 }
 
+/* N-Gage 2.0 Achievement Manager (id 0x1000501):
+   - slot 5 (+0x14): SetObserver(mgr, IAchievementObserver *obs)
+   - slot 6 (+0x18): ReportAchievement(mgr, uint32_t id)
+   f_00008748 calls ReportAchievement then spins in while (!this->m_done)
+   m_runtime->Idle(25, 1) waiting for obs->OnAchievementReported(id, status)
+   (slot 0 of obs's vtable, thunk 0x000089B4 -> 0x000089A4). Invoke the
+   observer callback synchronously with status=0 (success) so reporting any
+   score/land achievement completes immediately instead of deadlocking at
+   100% CPU on level completion. */
+static void call_achievement_set_observer(Context *ctx) {
+    hle_achievement_observer = ctx->r[1];
+    ctx->r[0] = 0;
+}
+
+static void call_achievement_report(Context *ctx) {
+    uint32_t ach_id = ctx->r[1];
+    if (hle_achievement_observer >= 0x20000000u && hle_achievement_observer < 0x30000000u) {
+        uint32_t vtbl = guest_read32(hle_achievement_observer);
+        uint32_t cb = (vtbl >= 0x8000u && vtbl < 0x100000u) ? guest_read32(vtbl) : 0u;
+        if (cb >= 0x8000u && cb < 0x100000u) {
+            hle_call_guest3(ctx, cb, hle_achievement_observer, ach_id, 0u);
+        }
+    }
+    ctx->r[0] = 0;
+}
+
 static void hle_invoke(int index, Context *ctx) {
     switch (index) {
     case CALL_NOOP: call_noop(ctx); break;
@@ -1460,6 +1520,8 @@ static void hle_invoke(int index, Context *ctx) {
     case CALL_BACKBUFFER_GET_FORMAT: call_backbuffer_get_format(ctx); break;
     case CALL_BACKBUFFER_GET_PIXELS: call_backbuffer_get_pixels(ctx); break;
     case CALL_GAME_SERVICE_DONE: call_game_service_done(ctx); break;
+    case CALL_ACHIEVEMENT_SET_OBSERVER: call_achievement_set_observer(ctx); break;
+    case CALL_ACHIEVEMENT_REPORT: call_achievement_report(ctx); break;
     default: call_noop(ctx); break;
     }
 }
@@ -2277,23 +2339,31 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
         }
     }
     if (!strcmp(import->dll, "libc") && import->ordinal == 248) {
-        /* nanosleep(timespec*, NULL): the loading scene spin-sleeps here
-           waiting for scene+0x61 to clear. Single-threaded, the main
-           thread cannot tick concurrently, so pump the loading scene's
-           vfunc4 (state machine + timer) directly as a stand-in: a few
-           ticks per sleep, bounded globally. hle_call_guest saves and
-           restores the caller regs, so the spin resumes cleanly. */
+        /* nanosleep(timespec*, NULL): the loading scene (lr=0x0003C504)
+           spin-sleeps here waiting for the 1-byte flag scene+0x61 to clear.
+           Single-threaded, the main thread cannot tick concurrently, so pump
+           the loading scene's vfunc4 (0x3B034) directly ONLY for that caller
+           and ONLY while the 1-byte flag is non-zero. Other callers (such as
+           f_0004F160 at lr=0x0004F244 or f_0004F0C4 at lr=0x0004F0F4) must
+           never pump a stale/destroyed loading scene. */
         ctx->r[0] = 0;
-        if (hle_load_scene && hle_pump_total < 10000) {
-            for (int i = 0; i < 3 && hle_pump_total < 10000; i++) {
-                uint32_t flag = guest_read32(hle_load_scene + 0x61u);
-                if (!flag) break;
+        if (ctx->r[14] == 0x0003C504u && hle_load_scene && hle_pump_total < 50000) {
+            uint8_t flag = host_read8(ctx, hle_load_scene + 0x61u);
+            for (int i = 0; i < 3 && flag && hle_pump_total < 50000; i++) {
                 hle_call_guest(ctx, 0x3B034u, hle_load_scene);
                 hle_pump_total++;
+                flag = host_read8(ctx, hle_load_scene + 0x61u);
             }
             if (getenv("HLE_PUMP_TRACE")) fprintf(stderr, "pump total=%u scene_state=%d flag61=%u lr=0x%08X\n",
-                hle_pump_total, (int)guest_read32(hle_load_scene + 0x3Cu), guest_read32(hle_load_scene + 0x61u), ctx->r[14]);
-        } else if (!getenv("NGA_HEADLESS_GLES")) {
+                hle_pump_total, (int)guest_read32(hle_load_scene + 0x3Cu), (unsigned)flag, ctx->r[14]);
+            if (!flag) {
+                hle_load_scene = 0;
+            } else if (nga_realtime_clock()) {
+                /* Yield briefly in realtime windowed mode so wall-clock fade timers
+                   advance without burning 100% CPU or exhausting hle_pump_total. */
+                SDL_Delay(1);
+            }
+        } else if (nga_realtime_clock()) {
             /* Avoid 100% CPU busy-spin if anything else spin-sleeps in nanosleep. */
             SDL_Delay(1);
         }
@@ -3637,12 +3707,20 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         }
     }
     if (aligned == 0x1AC98u) {
-        static int tk_inited = 0; static uint32_t tk = 0;
-        if (!tk_inited) { tk_inited = 1; const char *e = getenv("NGA_TEST_KEY"); if (e) tk = (uint32_t)strtoul(e, NULL, 0); }
+        static int tk_inited = 0, tk_rep = 0; static uint32_t tk = 0;
+        if (!tk_inited) {
+            tk_inited = 1;
+            const char *e = getenv("NGA_TEST_KEY");
+            if (e) tk = (uint32_t)strtoul(e, NULL, 0);
+            const char *r = getenv("NGA_TEST_KEY_REPEAT");
+            if (r && atoi(r) != 0) tk_rep = 1;
+        }
         if (tk) {
             static int kt; kt++;
-            if (kt == 300 || kt == 450 || kt == 600) { fprintf(stderr, "test_key DOWN 0x%08X at tick %d\n", tk, kt); nga_send_key(ctx, tk, 1); }
-            if (kt == 302 || kt == 452 || kt == 602) { fprintf(stderr, "test_key UP 0x%08X at tick %d\n", tk, kt); nga_send_key(ctx, tk, 0); }
+            int down = (kt == 300 || kt == 450 || kt == 600) || (tk_rep && kt >= 300 && (kt % 150) == 0);
+            int up   = (kt == 302 || kt == 452 || kt == 602) || (tk_rep && kt >= 302 && (kt % 150) == 2);
+            if (down) { fprintf(stderr, "test_key DOWN 0x%08X at tick %d\n", tk, kt); nga_send_key(ctx, tk, 1); }
+            if (up)   { fprintf(stderr, "test_key UP 0x%08X at tick %d\n", tk, kt); nga_send_key(ctx, tk, 0); }
         }
     }
     if (aligned == 0x3B8A4u) { hle_load_scene = ctx->r[0]; hle_pump_total = 0; }
