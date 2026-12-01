@@ -670,13 +670,15 @@ def repair_scripts(buf: bytearray, up_entries: list, clean_node_names: list[str]
         arg_set.add("v3_" + n)
         arg_set.add("v2_" + n)
         arg_set.add("v1_" + n)
-    # Harvest EVERY clean individual token appearing in this level's scripts (even on lines with another corrupted token!)
+    # Harvest clean tokens appearing in action lines only (never harvest raw collisionmesh/collisiontype values!)
     for _, _, voff, vlen in up_entries:
         vb = bytes(buf[voff:voff + vlen])
         for line in vb.split(b"\n"):
             line_s = line.rstrip(b"\r")
             if b"=" in line_s:
-                _, rhs = line_s.split(b"=", 1)
+                lhs, rhs = line_s.split(b"=", 1)
+                if lhs in (b"collisionmesh", b"collisiontype", b"perspectivecorrection", b"state"):
+                    continue
                 for tok in rhs.split(b","):
                     t_b = tok.strip()
                     if t_b and is_clean_ascii(t_b):
@@ -885,7 +887,19 @@ def repair_scripts(buf: bytearray, up_entries: list, clean_node_names: list[str]
                     if mn is not None and mnd:
                         patch_bytes(buf, rhs_off + cm + 1, mn, log, f"script({owner_k}).load_node={mn.decode()}")
                         rhs[cm + 1:] = mn
-            elif key_b in (b"collisionmesh", b"collisiontype", b"executetrigger", b"executelibrarytrigger"):
+            elif key_b == b"collisionmesh":
+                cm_vocab = [b"this"] + [n.encode("latin1") for n in clean_node_names]
+                mv, mvd = match_token_bytes(bytes(rhs), cm_vocab)
+                if mv is not None and mvd:
+                    patch_bytes(buf, rhs_off, mv, log, f"script({owner_k}).colmesh={mv.decode()}")
+                    rhs[:] = mv
+            elif key_b == b"collisiontype":
+                ct_vocab = [b"OBB", b"AABB", b"SPHERE", b"MESH"]
+                mv, mvd = match_token_bytes(bytes(rhs), ct_vocab)
+                if mv is not None and mvd:
+                    patch_bytes(buf, rhs_off, mv, log, f"script({owner_k}).coltype={mv.decode()}")
+                    rhs[:] = mv
+            elif key_b in (b"executetrigger", b"executelibrarytrigger"):
                 mv, mvd = match_token_bytes(bytes(rhs), arg_vocab)
                 if mv is not None and mvd:
                     patch_bytes(buf, rhs_off, mv, log, f"script({owner_k}).val={mv.decode()}")
@@ -932,14 +946,16 @@ def repair_scripts(buf: bytearray, up_entries: list, clean_node_names: list[str]
                     args_off = cm + 1
                     args_b = bytearray(rhs[args_off:])
 
-                    # Try sibling-line exact tail match first (e.g. a52 vs a54, a09 vs a10)!
+                    # Try sibling-line exact tail match first (only when all diffs form a tight burst <= 6 bytes!)
                     if not is_clean_ascii(bytes(args_b)):
                         for sib in clean_lines_by_act.get(act_b, []):
                             sib_args = sib[len(act_b) + 1:]
                             if len(sib_args) == len(args_b) and bytes_can_corrupt_to(sib_args, bytes(args_b)):
-                                patch_bytes(buf, rhs_off + args_off, sib_args, log, f"script({owner_k}).sib_match")
-                                args_b[:] = sib_args
-                                break
+                                diff_idxs = [j for j, (a, b) in enumerate(zip(sib_args, args_b)) if a != b]
+                                if diff_idxs and (diff_idxs[-1] - diff_idxs[0] <= 6):
+                                    patch_bytes(buf, rhs_off + args_off, sib_args, log, f"script({owner_k}).sib_match")
+                                    args_b[:] = sib_args
+                                    break
 
                     # Walk comma-separated tokens
                     pos = 0

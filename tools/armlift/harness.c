@@ -354,6 +354,27 @@ static uint8_t *page_for(uint32_t address, int write) {
                     }
                     fprintf(stderr, "\"\n");
                 }
+                /* Also dump any Format arg String handles nearby in r1..r1+0x40 */
+                for (uint32_t off = 4; off <= 0x40; off += 4) {
+                    uint32_t ap = sp + off;
+                    uint8_t *pa = (ap < 0x30000000u) ? read_pages[ap >> PAGE_SHIFT] : NULL;
+                    if (!pa) continue;
+                    int asid = (int)*(uint32_t *)(pa + (ap & pm_mask));
+                    if (asid <= 0 || asid >= 100000 || !tab) continue;
+                    uint32_t te = tab + (uint32_t)asid * 4u;
+                    uint8_t *pas = (te < 0x30000000u) ? read_pages[te >> PAGE_SHIFT] : NULL;
+                    uint32_t aptr = pas ? *(uint32_t *)(pas + (te & pm_mask)) : 0;
+                    uint8_t *pastr = (aptr && aptr < 0x30000000u) ? read_pages[aptr >> PAGE_SHIFT] : NULL;
+                    if (pastr) {
+                        fprintf(stderr, "  fault arg[+0x%x] sid=%d: \"", off, asid);
+                        for (int i = 0; i < 80; i++) {
+                            uint8_t ch = read_pages[(aptr + (uint32_t)i) >> PAGE_SHIFT][(aptr + (uint32_t)i) & pm_mask];
+                            if (!ch) break;
+                            fputc((ch >= 32 && ch < 127) ? ch : '?', stderr);
+                        }
+                        fprintf(stderr, "\"\n");
+                    }
+                }
             }
         }
         fail(write ? "write to unmapped memory" : "read from unmapped memory", address);
@@ -1201,7 +1222,7 @@ static void hle_call_guest3(Context *ctx, uint32_t fn, uint32_t r0, uint32_t r1,
        the outer budget is still restored afterwards. */
     int refills = 0;
     if (code) code(ctx);
-    while (ctx->exit == EXIT_BUDGET && refills < 3) {
+    while (ctx->exit == EXIT_BUDGET && refills < 16) {
         refills++;
         if (getenv("HLE_THREAD_TRACE"))
             fprintf(stderr, "guest-call refill fn=0x%08X pc=0x%08X\n", fn, ctx->r[15]);
@@ -1213,8 +1234,11 @@ static void hle_call_guest3(Context *ctx, uint32_t fn, uint32_t r0, uint32_t r1,
         code(ctx);
     }
     if (getenv("HLE_CTOR_TRACE")) fprintf(stderr, "ctor fn=0x%08X budget %d -> %d\n", fn, before, ctx->budget);
-    if (ctx->exit != EXIT_NONE && getenv("HLE_THREAD_TRACE"))
-        fprintf(stderr, "guest-call fn=0x%08X exit=%u r15=0x%08X budget %d -> %d\n", fn, ctx->exit, ctx->r[15], before, ctx->budget);
+    if (ctx->exit != EXIT_NONE) {
+        if (ctx->exit == EXIT_UNWIND || ctx->exit == EXIT_BUDGET || getenv("HLE_THREAD_TRACE"))
+            fprintf(stderr, "WARN: guest-call fn=0x%08X exit=%u r15=0x%08X lr=0x%08X budget %d -> %d\n",
+                    fn, ctx->exit, ctx->r[15], ctx->r[14], before, ctx->budget);
+    }
     memcpy(ctx->r, saved, sizeof(saved));
     ctx->n = n; ctx->z = z; ctx->c = c; ctx->v = v;
     ctx->thumb = thumb; ctx->exit = exit; ctx->budget = budget;
@@ -1251,6 +1275,11 @@ static int load_guest_asset(Context *ctx, uint32_t path_address, uint8_t **data_
     while (base[n] && n + 1 < sizeof(leaf)) { leaf[n] = base[n]; n++; }
     leaf[n] = 0;
     if (!n) return 0;
+    const char *test_lvl = getenv("NGA_TEST_LEVEL");
+    if (test_lvl && *test_lvl &&
+        (strcmp(leaf, "skybean_level01.hgr") == 0 || strcmp(leaf, "skybean_level02.hgr") == 0)) {
+        snprintf(leaf, sizeof(leaf), "%s", test_lvl);
+    }
     const char *roots[4];
     const char *env = getenv("NGA_ASSETS");
     roots[0] = env;
@@ -1977,11 +2006,12 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
         return;
     }
     if (!strcmp(import->dll, "libc") && import->ordinal == 348) {
-        /* strchr-or-strcat by argument size (manual port thunk 0x15c): small
-           values are strchr, pointers are strcat. The join path in
-           FUN_00065EF8 appends ".ntx" through here. */
+        /* strchr-or-strcat by argument size (manual port thunk 0x15c): byte
+           values (< 0x100) are strchr, pointers (>= 0x8000 in .text/.rodata
+           or heap/stack) are strcat. Using 0x10000 previously misrouted
+           low-.rodata literals like "_" at 0x0000C448 / 0x0000D69C! */
         uint32_t text = ctx->r[0], arg = ctx->r[1];
-        if (arg < 0x10000u) {
+        if (arg < 0x100u) {
             uint32_t p = text;
             for (;; p++) {
                 uint8_t c = host_read8(ctx, p);
