@@ -477,6 +477,9 @@ static int nga_audio_opened;
 static int nga_audio_pending_open;
 static int nga_audio_muted;
 static int nga_fullscreen;
+static int nga_keep_cam_dist = 1; /* 1=AUTO (preserve apparent camera distance when wider than 3:4), 0=OFF */
+static float nga_cam_dist_scale = 1.0f;
+static int nga_in_cam_pos_hook = 0;
 static SDL_AudioStream *nga_sdl_audio;
 static int nga_sdl_audio_failed;
 static uint32_t hle_display_info;
@@ -2968,6 +2971,52 @@ static void nga_smooth_camera_trampoline(Context *ctx) {
     last_frame = nga_frame_count;
     hle_ret_lr(ctx);
 }
+
+/* Pull target camera position back along (cam_pos - look_at) by nga_cam_dist_scale
+   when the window aspect is wider than original 3:4 portrait, compensating for the
+   vertical FOV reduction caused by capping horizontal FOV below NRenderer's clipper
+   threshold. Because this wraps mode->vtable[13] (PlayerBall/Ball/GameObject
+   getCameraPos), both modern smooth camera, original camera, and GameCamera's own
+   wall-avoidance raycaster (0x2E8C4) automatically use the pulled-back position. */
+static void nga_cam_pos_trampoline(Context *ctx) {
+    uint32_t orig_fn = ctx->r[15] & ~1u;
+    uint32_t out_pos = ctx->r[0];
+    uint32_t obj = ctx->r[1];
+    uint32_t saved_sp = ctx->r[13];
+
+    nga_in_cam_pos_hook = 1;
+    hle_call_guest3(ctx, orig_fn, out_pos, obj, 0u);
+    nga_in_cam_pos_hook = 0;
+
+    if (nga_keep_cam_dist && nga_cam_dist_scale > 1.001f &&
+        out_pos >= 0x10000000u && obj >= HEAP_BASE && obj < HEAP_BASE + HEAP_SIZE) {
+        uint32_t vt = guest_read32(obj);
+        uint32_t look_fn = (vt >= 0x8000u && vt < 0x100000u) ? guest_read32(vt + 0x30u) : 0u;
+        if (look_fn >= 0x8000u && look_fn < 0x100000u) {
+            uint32_t sp = saved_sp - 32u;
+            ctx->r[13] = sp;
+            hle_call_guest3(ctx, look_fn, sp, obj, 0u);
+            ctx->r[13] = saved_sp;
+
+            float px = nga_read_f32(out_pos + 0u);
+            float py = nga_read_f32(out_pos + 4u);
+            float pz = nga_read_f32(out_pos + 8u);
+            float lx = nga_read_f32(sp + 0u);
+            float ly = nga_read_f32(sp + 4u);
+            float lz = nga_read_f32(sp + 8u);
+
+            float dx = px - lx, dy = py - ly, dz = pz - lz;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 > 1.0f && d2 < 1e10f) {
+                float s = nga_cam_dist_scale;
+                nga_write_f32(out_pos + 0u, lx + dx * s);
+                nga_write_f32(out_pos + 4u, ly + dy * s);
+                nga_write_f32(out_pos + 8u, lz + dz * s);
+            }
+        }
+    }
+    hle_ret_lr(ctx);
+}
 static int gles_is_nr_tri_fn(uint32_t addr) {
     switch (addr) {
     case 0x11082B24u: case 0x11081754u: case 0x11080720u: case 0x1107F880u:
@@ -3109,6 +3158,20 @@ static void nga_sync_window_size(void) {
             guest_write32(hle_display_info + 8, nga_fb_h);
         }
         nga_write_render_dims(nga_render_ctx);
+    }
+    if (nga_fb_w > 0u && nga_fb_h > 0u) {
+        float asp = (float)nga_fb_w / (float)nga_fb_h;
+        if (asp > 0.755f) {
+            float tan_h_orig = 1.111111f * asp;
+            float tan_h = tan_h_orig * sqrtf(0.75f / asp);
+            if (tan_h > 1.28f) tan_h = 1.28f;
+            float sc = tan_h_orig / tan_h;
+            if (sc < 1.0f) sc = 1.0f;
+            if (sc > 2.5f) sc = 2.5f;
+            nga_cam_dist_scale = sc;
+        } else {
+            nga_cam_dist_scale = 1.0f;
+        }
     }
     if (gles_ready) gles_update_fbo_for_window(nga_window, nga_fb_w, nga_fb_h);
 }
@@ -3346,9 +3409,9 @@ static void nga_draw_overlay(void) {
     gles_ui_begin(rw, rh);
     gles_ui_rect(0, 0, (float)rw, (float)rh, 0, 0, 0, 165);
 
-    float s = fminf((float)rw / 240.0f, (float)rh / 256.0f);
+    float s = fminf((float)rw / 240.0f, (float)rh / 276.0f);
     if (s < 1.5f) s = 1.5f;
-    float pw = 228.0f * s, ph = 248.0f * s;
+    float pw = 228.0f * s, ph = 268.0f * s;
     float px = ((float)rw - pw) * 0.5f;
     float py = ((float)rh - ph) * 0.5f;
 
@@ -3361,18 +3424,19 @@ static void nga_draw_overlay(void) {
 
     static const char *res_names[4] = { "1X (ORIG)", "2X HD", "3X HD", "NATIVE (AUTO)" };
     static const char *fps_names[5] = { "30 FPS (ORIG)", "60 FPS", "120 FPS", "VSYNC", "UNCAPPED" };
-    char lines[9][48];
+    char lines[10][48];
     snprintf(lines[0], sizeof(lines[0]), "GPU: %s", gles_enabled ? "OPENGL ES 2.0" : "SOFTWARE CPU");
     snprintf(lines[1], sizeof(lines[1]), "3D RES: %s", res_names[gles_res_preset]);
     snprintf(lines[2], sizeof(lines[2]), "3D SMOOTH: %s", gles_persp_fix ? "MODERN" : "ORIGINAL");
     snprintf(lines[3], sizeof(lines[3]), "FILTER: %s", gles_tex_linear ? "LINEAR" : "NEAREST");
     snprintf(lines[4], sizeof(lines[4]), "WIN SCALE: %dX", nga_win_scale);
     snprintf(lines[5], sizeof(lines[5]), "FULLSCREEN: %s", nga_fullscreen ? "ON" : "OFF");
-    snprintf(lines[6], sizeof(lines[6]), "FPS: %s", fps_names[nga_fps_mode]);
-    snprintf(lines[7], sizeof(lines[7]), "AUDIO: %s", nga_audio_muted ? "MUTED" : "ON");
-    snprintf(lines[8], sizeof(lines[8]), "RESUME GAME");
+    snprintf(lines[6], sizeof(lines[6]), "KEEP CAM DIST: %s", nga_keep_cam_dist ? "AUTO" : "OFF");
+    snprintf(lines[7], sizeof(lines[7]), "FPS: %s", fps_names[nga_fps_mode]);
+    snprintf(lines[8], sizeof(lines[8]), "AUDIO: %s", nga_audio_muted ? "MUTED" : "ON");
+    snprintf(lines[9], sizeof(lines[9]), "RESUME GAME");
 
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 10; i++) {
         float iy = py + (30 + i * 20) * s;
         if (i == nga_menu_cursor) {
             gles_ui_rect(px + 8 * s, iy - 3 * s, pw - 16 * s, 14 * s, 45, 90, 160, 220);
@@ -3416,11 +3480,14 @@ static void nga_menu_adjust(Context *ctx, int dir) {
         }
         break;
     case 6:
+        nga_keep_cam_dist = !nga_keep_cam_dist;
+        break;
+    case 7:
         nga_fps_mode = (nga_fps_mode + dir + 5) % 5;
         nga_next_tick_ns = 0;
         if (gles_ready && nga_window) SDL_GL_SetSwapInterval(nga_fps_mode == 3 ? 1 : 0);
         break;
-    case 7:
+    case 8:
         nga_audio_muted = !nga_audio_muted;
         if (!nga_audio_muted && !nga_sdl_audio) nga_audio_ensure();
         if (nga_sdl_audio) {
@@ -3428,11 +3495,11 @@ static void nga_menu_adjust(Context *ctx, int dir) {
             else if (nga_audio_playing) SDL_ResumeAudioStreamDevice(nga_sdl_audio);
         }
         break;
-    case 8: nga_menu_open = 0; break;
+    case 9: nga_menu_open = 0; break;
     }
-    nga_logf("menu adjust: cursor=%d gles=%d res=%d persp=%d filter=%d scale=%d full=%d fps=%d muted=%d",
+    nga_logf("menu adjust: cursor=%d gles=%d res=%d persp=%d filter=%d scale=%d full=%d camdist=%d fps=%d muted=%d",
              nga_menu_cursor, gles_enabled, gles_res_preset, gles_persp_fix, gles_tex_linear,
-             nga_win_scale, nga_fullscreen, nga_fps_mode, nga_audio_muted);
+             nga_win_scale, nga_fullscreen, nga_keep_cam_dist, nga_fps_mode, nga_audio_muted);
 }
 
 static void nga_audio_pump(Context *ctx) {
@@ -3568,9 +3635,9 @@ static void nga_present(Context *ctx) {
                     if (sc == SDL_SCANCODE_TAB || sc == SDL_SCANCODE_ESCAPE) {
                         nga_menu_open = 0;
                     } else if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_W) {
-                        nga_menu_cursor = (nga_menu_cursor + 8) % 9;
+                        nga_menu_cursor = (nga_menu_cursor + 9) % 10;
                     } else if (sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_S) {
-                        nga_menu_cursor = (nga_menu_cursor + 1) % 9;
+                        nga_menu_cursor = (nga_menu_cursor + 1) % 10;
                     } else if (sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_A) {
                         nga_menu_adjust(ctx, -1);
                     } else if (sc == SDL_SCANCODE_RIGHT || sc == SDL_SCANCODE_D || sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
@@ -3901,25 +3968,45 @@ static Code host_lookup(Context *ctx, uint32_t address) {
             gles_far_p = far_v;
         }
     }
-    if (aligned == 0x0007A514u && gles_ready && nga_fb_w > nga_fb_h) {
+    if (aligned == 0x0007A514u && gles_ready && nga_fb_w > 0u && nga_fb_h > 0u) {
+        static int cam_dist_env_checked = 0;
+        if (!cam_dist_env_checked) {
+            cam_dist_env_checked = 1;
+            const char *ce = getenv("NGA_KEEP_CAM_DIST");
+            if (ce && ce[0] == '0') nga_keep_cam_dist = 0;
+        }
         float asp = (float)nga_fb_w / (float)nga_fb_h;
         float orig_fov = 0.0f;
         uint32_t u_in = ctx->r[1];
         memcpy(&orig_fov, &u_in, 4);
-        if (orig_fov > 0.1f && orig_fov < 3.0f) {
+        if (asp > 0.755f && orig_fov > 0.1f && orig_fov < 3.0f) {
             /* Equal-area / constant-diagonal FOV scaling from 3:4 portrait:
                at 4:3 landscape this is an exact 90-deg rotation of 240x320;
                at 16:9+ it gives wide Hor+ view while capping hFOV below the
-               NRenderer fixed-point clipper's corner-cull threshold. */
-            float tan_h = tanf(orig_fov * 0.5f) * sqrtf(0.75f / asp);
+               NRenderer fixed-point clipper's corner-cull threshold. Record the
+               exact vertical zoom ratio (tan_h_orig / tan_h) so KEEP CAM DIST
+               can pull the camera back proportionally to preserve portrait framing. */
+            float tan_h_orig = tanf(orig_fov * 0.5f);
+            float tan_h = tan_h_orig * sqrtf(0.75f / asp);
             if (tan_h > 1.28f) tan_h = 1.28f;
+            if (tan_h < 0.1f) tan_h = 0.1f;
+            float sc = tan_h_orig / tan_h;
+            if (sc < 1.0f) sc = 1.0f;
+            if (sc > 2.5f) sc = 2.5f;
+            nga_cam_dist_scale = sc;
             float new_fov = 2.0f * atanf(tan_h);
             uint32_t u_fov, u_asp;
             memcpy(&u_fov, &new_fov, 4);
             memcpy(&u_asp, &asp, 4);
             ctx->r[1] = u_fov;
             guest_write32(ctx->r[13] + 0u, u_asp);
+        } else {
+            nga_cam_dist_scale = 1.0f;
         }
+    }
+    if ((aligned == 0x000D293Cu || aligned == 0x00019C6Cu || aligned == 0x000D2800u) &&
+        nga_keep_cam_dist && nga_cam_dist_scale > 1.001f && !nga_in_cam_pos_hook) {
+        return nga_cam_pos_trampoline;
     }
     if (aligned == 0x0002ECE8u && gles_persp_fix) {
         static int smooth_env_checked = 0;
