@@ -2293,6 +2293,9 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
             }
             if (getenv("HLE_PUMP_TRACE")) fprintf(stderr, "pump total=%u scene_state=%d flag61=%u lr=0x%08X\n",
                 hle_pump_total, (int)guest_read32(hle_load_scene + 0x3Cu), guest_read32(hle_load_scene + 0x61u), ctx->r[14]);
+        } else if (!getenv("NGA_HEADLESS_GLES")) {
+            /* Avoid 100% CPU busy-spin if anything else spin-sleeps in nanosleep. */
+            SDL_Delay(1);
         }
         return;
     }
@@ -3642,7 +3645,7 @@ static Code host_lookup(Context *ctx, uint32_t address) {
             if (kt == 302 || kt == 452 || kt == 602) { fprintf(stderr, "test_key UP 0x%08X at tick %d\n", tk, kt); nga_send_key(ctx, tk, 0); }
         }
     }
-    if (aligned == 0x3B8A4u) hle_load_scene = ctx->r[0];
+    if (aligned == 0x3B8A4u) { hle_load_scene = ctx->r[0]; hle_pump_total = 0; }
     if (nga_any_lookup_trace()) {
     if (getenv("HLE_UNWIND_TRACE2")) {
         static uint32_t ring[32]; static unsigned ri;
@@ -3926,7 +3929,7 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         harness->current_import = (int)((aligned - STUB_BASE) / STUB_STRIDE);
         return import_stub;
     }
-    if (aligned == 0x3B8A4u) hle_load_scene = ctx->r[0];
+    if (aligned == 0x3B8A4u) { hle_load_scene = ctx->r[0]; hle_pump_total = 0; }
     if (nga_any_lookup_trace()) {
     if (getenv("NGA_AUDIO_TRACE") && (aligned == 0x00008CB8u || aligned == 0x00008E18u || aligned == 0x00008FF4u)) {
         fprintf(stderr, "AUDIO fn=0x%08X r0=0x%08X r1=0x%08X r2=0x%08X lr=0x%08X\n",
