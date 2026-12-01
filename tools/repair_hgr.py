@@ -2514,13 +2514,18 @@ def repair_hgr_file(name: str, raw: bytes, all_tga: list[str], all_assets: list[
         # Repair corrupted floats inside this animation's tracks!
         bp = body_off
         anm_str = nd["name"].decode("latin1")
+        anim_pos0_off = None
         if comp == 0:
             for k, kind in enumerate(("pos", "rot", "scl")):
                 cnt, dim = struct.unpack_from(">ii", buf, bp)
+                if k == 0 and cnt == 1 and dim == 3:
+                    anim_pos0_off = bp + 8
                 fix_anim_floats(buf, bp + 8, cnt, dim, kind, log, f"anim[{ai}]({anm_str})")
                 bp += kf_seq_size(cnt, dim)
         else:
             c0 = struct.unpack_from(">i", buf, bp)[0]
+            if c0 == 1:
+                anim_pos0_off = bp + 4
             fix_anim_floats(buf, bp + 4, c0, 4, "pos", log, f"anim[{ai}]({anm_str})")
             bp += f4_anim_size(c0)
             c1, d1 = struct.unpack_from(">ii", buf, bp)
@@ -2530,6 +2535,34 @@ def repair_hgr_file(name: str, raw: bytes, all_tga: list[str], all_assets: list[
             fix_anim_floats(buf, bp + 4, c2, 4, "scl", log, f"anim[{ai}]({anm_str})")
             bp += f4_anim_size(c2)
             dur_entries.append((bp, f"anim[{ai}]({anm_str})"))
+
+        # Cross-repair static node translation (mat[3/7/11]) <-> animation pos[0]:
+        # Single-byte exponent flips can divide a translation by 64x (teleporting objects
+        # like skybean_level02 O_newplant 9,500 units below the map). Unidirectional
+        # bytes_can_corrupt_to recovers the exact original float with 0 clean FPs!
+        if anim_pos0_off is not None:
+            m_off = nd["off"] + 2 + nd["len"]
+            for ax, mi in enumerate((3, 7, 11)):
+                mo = m_off + mi * 4
+                ao = anim_pos0_off + ax * 4
+                mb = raw[mo:mo + 4]
+                ab = raw[ao:ao + 4]
+                if mb == ab:
+                    continue
+                mv = struct.unpack(">f", mb)[0]
+                av = struct.unpack(">f", ab)[0]
+                if math.isnan(mv) or math.isinf(mv) or math.isnan(av) or math.isinf(av):
+                    continue
+                if abs(mv - av) <= 5.0:
+                    continue
+                m2a = bytes_can_corrupt_to(mb, ab)
+                a2m = bytes_can_corrupt_to(ab, mb)
+                if a2m and not m2a:
+                    buf[mo:mo + 4] = ab
+                    log.append((mo, mb, ab, f"{nd['label']}({anm_str}).t[{ax}]<-anim={av:.2f}"))
+                elif m2a and not a2m:
+                    buf[ao:ao + 4] = mb
+                    log.append((ao, ab, mb, f"anim[{ai}]({anm_str}).pos[{ax}]<-mat={mv:.2f}"))
         cur_p = nxt_p
 
     valid_durs = Counter()
