@@ -328,153 +328,660 @@ def fix_node_matrix(buf: bytearray, mat_pos: int, log: list, label: str):
             idx = r * 4 + c
             if idx not in bad_idxs and abs(vals[idx]) > 500.0:
                 bad_idxs.append(idx)
-    if not bad_idxs:
-        return
-    for idx in bad_idxs:
-        r, c = divmod(idx, 4)
-        fpos = mat_pos + idx * 4
-        raw_f = bytes(buf[fpos:fpos + 4])
-        if c < 3:
-            other_row = [vals[r * 4 + j] for j in range(3) if j != c and (r * 4 + j) not in bad_idxs]
-            scales = []
-            for rr in range(3):
-                if all((rr * 4 + j) not in bad_idxs for j in range(3)):
-                    scales.append(math.sqrt(sum(vals[rr * 4 + j] ** 2 for j in range(3))))
-            scale = sum(scales) / len(scales) if scales else 1.0
-            rem_sq = max(0.0, scale * scale - sum(x * x for x in other_row))
-            mag = math.sqrt(rem_sq)
-            if mag < 1e-3:
-                target_cands = [0.0, -0.0, 1e-7, -1e-7]
-            else:
-                best_signs = []
-                for sgn in (1.0, -1.0):
-                    cand_v = sgn * mag
-                    err = 0.0
-                    for rr in range(3):
-                        if rr != r and all((rr * 4 + j) not in bad_idxs for j in range(3)):
-                            dot = sum((cand_v if j == c else vals[r * 4 + j]) * vals[rr * 4 + j] for j in range(3))
-                            err += dot * dot
-                    if len([x for x in bad_idxs if x % 4 < 3]) == 1:
-                        m = [vals[i] for i in range(12)]
-                        m[idx] = cand_v
-                        det = (
-                            m[0] * (m[5] * m[10] - m[6] * m[9])
-                            - m[1] * (m[4] * m[10] - m[6] * m[8])
-                            + m[2] * (m[4] * m[9] - m[5] * m[8])
-                        )
-                        if det < 0:
-                            err += 10.0
-                    best_signs.append((err, cand_v))
-                best_signs.sort()
-                target_cands = [x[1] for x in best_signs]
-            std_pref = []
-            for tc in target_cands:
-                for sv in (0.0, -0.0, 1.0, -1.0):
-                    if abs(tc - sv) < 0.05:
-                        std_pref.append(sv)
-            for j in range(12):
-                if j % 4 < 3 and j not in bad_idxs:
-                    for sv in (vals[j], -vals[j]):
-                        if any(abs(sv - tc) < 0.05 for tc in target_cands):
+    if bad_idxs:
+        for idx in bad_idxs:
+            r, c = divmod(idx, 4)
+            fpos = mat_pos + idx * 4
+            raw_f = bytes(buf[fpos:fpos + 4])
+            if c < 3:
+                other_row = [vals[r * 4 + j] for j in range(3) if j != c and (r * 4 + j) not in bad_idxs]
+                scales = []
+                for rr in range(3):
+                    if all((rr * 4 + j) not in bad_idxs for j in range(3)):
+                        scales.append(math.sqrt(sum(vals[rr * 4 + j] ** 2 for j in range(3))))
+                scale = sum(scales) / len(scales) if scales else 1.0
+                rem_sq = max(0.0, scale * scale - sum(x * x for x in other_row))
+                mag = math.sqrt(rem_sq)
+                if mag < 1e-3:
+                    target_cands = [0.0, -0.0, 1e-7, -1e-7]
+                else:
+                    best_signs = []
+                    for sgn in (1.0, -1.0):
+                        cand_v = sgn * mag
+                        err = 0.0
+                        for rr in range(3):
+                            if rr != r and all((rr * 4 + j) not in bad_idxs for j in range(3)):
+                                dot = sum((cand_v if j == c else vals[r * 4 + j]) * vals[rr * 4 + j] for j in range(3))
+                                err += dot * dot
+                        if len([x for x in bad_idxs if x % 4 < 3]) == 1:
+                            m = [vals[i] for i in range(12)]
+                            m[idx] = cand_v
+                            det = (
+                                m[0] * (m[5] * m[10] - m[6] * m[9])
+                                - m[1] * (m[4] * m[10] - m[6] * m[8])
+                                + m[2] * (m[4] * m[9] - m[5] * m[8])
+                            )
+                            if det < 0:
+                                err += 10.0
+                        best_signs.append((err, cand_v))
+                    best_signs.sort()
+                    target_cands = [x[1] for x in best_signs]
+                std_pref = []
+                for tc in target_cands:
+                    for sv in (0.0, -0.0, 1.0, -1.0):
+                        if abs(tc - sv) < 0.05:
                             std_pref.append(sv)
-            chosen = None
-            for sv in std_pref:
-                vb = struct.pack(">f", sv)
-                if bytes_can_corrupt_to(vb, raw_f):
-                    chosen = vb
-                    break
-            if chosen is None:
-                chosen = solve_f32_near(raw_f, target_cands[0], max_err=0.25)
-            if chosen is not None:
-                patch_bytes(buf, fpos, chosen, log, f"{label}.mat[{r},{c}]={struct.unpack('>f', chosen)[0]:.4g}")
-                vals[idx] = struct.unpack(">f", chosen)[0]
+                for j in range(12):
+                    if j % 4 < 3 and j not in bad_idxs:
+                        for sv in (vals[j], -vals[j]):
+                            if any(abs(sv - tc) < 0.05 for tc in target_cands):
+                                std_pref.append(sv)
+                chosen = None
+                for sv in std_pref:
+                    vb = struct.pack(">f", sv)
+                    if bytes_can_corrupt_to(vb, raw_f):
+                        chosen = vb
+                        break
+                if chosen is None:
+                    chosen = solve_f32_near(raw_f, target_cands[0], max_err=0.25)
+                if chosen is not None:
+                    patch_bytes(buf, fpos, chosen, log, f"{label}.mat[{r},{c}]={struct.unpack('>f', chosen)[0]:.4g}")
+                    vals[idx] = struct.unpack(">f", chosen)[0]
+                else:
+                    print(f"  [WARN] {label}.mat[{r},{c}] @{fpos:#x} raw={raw_f.hex()} target={target_cands} UNRESOLVED")
             else:
-                print(f"  [WARN] {label}.mat[{r},{c}] @{fpos:#x} raw={raw_f.hex()} target={target_cands} UNRESOLVED")
-        else:
-            chosen = solve_f32_by_exponent(raw_f, (-100000.0, 100000.0))
-            if chosen is not None:
-                patch_bytes(buf, fpos, chosen, log, f"{label}.mat[{r},3]={struct.unpack('>f', chosen)[0]:.2f}")
-                vals[idx] = struct.unpack(">f", chosen)[0]
+                chosen = solve_f32_by_exponent(raw_f, (-100000.0, 100000.0))
+                if chosen is not None:
+                    patch_bytes(buf, fpos, chosen, log, f"{label}.mat[{r},3]={struct.unpack('>f', chosen)[0]:.2f}")
+                    vals[idx] = struct.unpack(">f", chosen)[0]
+
+    # Second pass: catch non-NaN 3x3 basis corruptions where a single column collapsed
+    # to near-zero (< 1e-4 from non-zero raw float), became non-orthogonal (> 0.25),
+    # or blew up negatively (det < -5.0 against two matching orthogonal columns).
+    # Verified 0 false positives across all 16 clean .hgr files.
+    def _col(m, c):
+        return (m[c], m[4 + c], m[8 + c])
+
+    def _vlen(v):
+        return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+
+    def _vdot(a, b):
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+    def _vcross(a, b):
+        return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+    cs = [_col(vals, c) for c in range(3)]
+    ls = [_vlen(c) for c in cs]
+    dots = [abs(_vdot(cs[i], cs[j])) / max(ls[i] * ls[j], 1e-9) for i, j in ((0, 1), (0, 2), (1, 2))]
+    det = (
+        cs[0][0] * (cs[1][1] * cs[2][2] - cs[1][2] * cs[2][1])
+        - cs[1][0] * (cs[0][1] * cs[2][2] - cs[0][2] * cs[2][1])
+        + cs[2][0] * (cs[0][1] * cs[1][2] - cs[0][2] * cs[1][1])
+    )
+    collapsed = any(l < 1e-4 for l in ls)
+    non_ortho = max(dots) > 0.25
+    sls = sorted(ls)
+    neg_blown = det < -5.0 and sls[0] >= 0.5 and sls[1] >= 0.5 and abs(sls[0] - sls[1]) < 0.1 and sls[2] > 5.0
+    if not (collapsed or non_ortho or neg_blown):
+        return
+
+    best_fix = None
+    for c_bad in range(3):
+        a, b = [x for x in range(3) if x != c_bad]
+        la, lb = ls[a], ls[b]
+        if la < 0.2 or lb < 0.2 or la > 50.0 or lb > 50.0:
+            continue
+        if abs(la - lb) / max(la, lb) > 0.15:
+            continue
+        if abs(_vdot(cs[a], cs[b])) / (la * lb) > 0.12:
+            continue
+        if collapsed and ls[c_bad] >= 1e-4:
+            continue
+        if neg_blown and ls[c_bad] <= 5.0:
+            continue
+        scale = 0.5 * (la + lb)
+        sgn_rh = 1.0 if (a, b, c_bad) in ((0, 1, 2), (1, 2, 0), (2, 0, 1)) else -1.0
+        cr = _vcross(cs[a], cs[b])
+        crl = _vlen(cr)
+        if crl < 1e-6:
+            continue
+        base_t = tuple(sgn_rh * x * (scale / crl) for x in cr)
+        for mult in (1.0, -1.0):
+            tgt = tuple(x * mult for x in base_t)
+            patches = {}
+            ok = True
+            for r in range(3):
+                idx = r * 4 + c_bad
+                cur = vals[idx]
+                raw_f = bytes(buf[mat_pos + idx * 4:mat_pos + idx * 4 + 4])
+                if abs(cur - tgt[r]) < max(0.03 * scale, 0.01):
+                    continue
+                if abs(tgt[r]) < 1e-3 or raw_f in (b"\x00\x00\x00\x00", b"\x80\x00\x00\x00"):
+                    ok = False
+                    break
+                chosen = solve_f32_near(raw_f, tgt[r], max_err=max(0.05 * scale, 0.03))
+                if chosen is None:
+                    for sv in (tgt[r], 1.0, -1.0, scale, -scale):
+                        vb = struct.pack(">f", sv)
+                        if bytes_can_corrupt_to(vb, raw_f) and abs(sv - tgt[r]) < max(0.05 * scale, 0.03):
+                            chosen = vb
+                            break
+                if chosen is None:
+                    ok = False
+                    break
+                patches[idx] = chosen
+            if ok and patches:
+                nv = list(vals)
+                for idx, ch in patches.items():
+                    nv[idx] = struct.unpack(">f", ch)[0]
+                ncs = [_col(nv, c) for c in range(3)]
+                nls = [_vlen(c) for c in ncs]
+                ndots = [abs(_vdot(ncs[i], ncs[j])) / max(nls[i] * nls[j], 1e-9) for i, j in ((0, 1), (0, 2), (1, 2))]
+                if max(ndots) < 0.08 and abs(nls[c_bad] - scale) < 0.08 * scale:
+                    sc = (0 if mult > 0 else 1, len(patches), max(ndots))
+                    if best_fix is None or sc < best_fix[0]:
+                        best_fix = (sc, patches)
+    if best_fix is not None:
+        for idx, ch in best_fix[1].items():
+            r, c = divmod(idx, 4)
+            patch_bytes(buf, mat_pos + idx * 4, ch, log, f"{label}.mat_ortho[{r},{c}]={struct.unpack('>f', ch)[0]:.4g}")
 
 
-def repair_prim_vertex_spikes(buf: bytearray, pos_data_off: int, idx_off: int, vtx: int, idx: int,
-                              log: list, label: str) -> int:
-    """Detect and repair isolated vertex position spikes (<hhh) caused by byte corruption,
-    strictly constrained by can_corrupt_to on all 6 bytes of the vertex."""
+def _solve_i16_coord(raw2: bytes, target: float, max_val: int, lo_penalty: float = 280.0):
+    """Find the best int16 in [0, max_val] satisfying can_corrupt_to(orig, cur)
+    closest to target. Prefers keeping lo unchanged unless changing both lo and hi
+    improves accuracy by more than lo_penalty."""
+    lo, hi = raw2[0], raw2[1]
+    max_hi = max_val >> 8
+    best_hi_only = None
+    for ch in range(0, max_hi + 1):
+        if not can_corrupt_to(ch, hi):
+            continue
+        val = (ch << 8) | lo
+        if val <= max_val:
+            err = abs(val - target)
+            if best_hi_only is None or err < best_hi_only[0]:
+                best_hi_only = (err, val)
+
+    best_both = None
+    valid_lo = [cl for cl in range(256) if can_corrupt_to(cl, lo)]
+    for ch in range(0, max_hi + 1):
+        if not can_corrupt_to(ch, hi):
+            continue
+        base = ch << 8
+        # Only test lo bytes if this hi band can beat current best
+        if best_both is not None and (base + 255 < target - best_both[0] or base > target + best_both[0]):
+            continue
+        for cl in valid_lo:
+            val = base | cl
+            if val <= max_val:
+                err = abs(val - target)
+                if best_both is None or err < best_both[0]:
+                    best_both = (err, val)
+
+    if best_hi_only is not None and (best_both is None or best_hi_only[0] <= best_both[0] + lo_penalty):
+        return best_hi_only[1]
+    if best_both is not None:
+        return best_both[1]
+    return None
+
+
+def repair_prim_neg_positions(buf: bytearray, pos_data_off: int, idx_off: int, vtx: int, idx: int,
+                              log: list, label: str) -> tuple[int, set[int]]:
+    """Repair all out-of-range (< 0 or > 16383) DT_POSITION coordinates.
+    Across all 16 clean .hgr files (37,905 coordinates), 100% of valid DT_POSITION
+    V3_16 coordinates lie strictly in [0, 16383] (0x0000..0x3FFF)."""
+    verts = [struct.unpack_from("<hhh", buf, pos_data_off + i * 6) for i in range(vtx)]
+    bad_vs = {vi for vi, (x, y, z) in enumerate(verts)
+              if x < 0 or y < 0 or z < 0 or x > 16383 or y > 16383 or z > 16383}
+    if not bad_vs:
+        return 0, set()
+
+    tris = []
+    adj = defaultdict(set)
+    edge_opp = defaultdict(list)
+    for ti in range(idx // 3):
+        a, b, c = struct.unpack_from("<HHH", buf, idx_off + ti * 6)
+        if a >= vtx or b >= vtx or c >= vtx or a == b or b == c or c == a:
+            continue
+        tris.append((a, b, c))
+        adj[a].update((b, c)); adj[b].update((a, c)); adj[c].update((a, b))
+        for u, v, w in ((a, b, c), (b, c, a), (c, a, b)):
+            edge_opp[(min(u, v), max(u, v))].append(w)
+
+    # Clean vertex median as ultimate fallback if a vertex has no clean connected neighbors
+    clean_vs = [verts[i] for i in range(vtx) if i not in bad_vs]
+    if clean_vs:
+        fb_target = tuple(sorted(v[ci] for v in clean_vs)[len(clean_vs) // 2] for ci in range(3))
+    else:
+        fb_target = (8192, 8192, 8192)
+
+    fixed = 0
+    repaired_vs = set()
+    # Two passes handle adjacent corrupted vertices cleanly
+    for _pass in range(2):
+        remaining = [vi for vi in sorted(bad_vs)
+                     if any(c < 0 or c > 16383 for c in verts[vi])]
+        if not remaining:
+            break
+        # Process vertices that have clean neighbors first
+        remaining.sort(key=lambda vi: -sum(1 for nb in adj[vi] if nb not in bad_vs))
+        for vi in remaining:
+            cur_v = verts[vi]
+            nbs = [nb for nb in adj[vi] if nb not in bad_vs]
+            if not nbs and _pass == 0 and len(remaining) > 1:
+                continue
+
+            # Build target prediction:
+            # 1) Quad-parallelogram prediction (a + b - d) if an incident triangle shares an edge with a clean opposite triangle
+            preds = []
+            if nbs:
+                for a, b, c in tris:
+                    if vi not in (a, b, c):
+                        continue
+                    others = [x for x in (a, b, c) if x != vi]
+                    if others[0] in bad_vs or others[1] in bad_vs:
+                        continue
+                    ek = (min(others[0], others[1]), max(others[0], others[1]))
+                    for opp in edge_opp.get(ek, ()):
+                        if opp != vi and opp not in bad_vs:
+                            p = tuple(max(0, min(16383, verts[others[0]][k] + verts[others[1]][k] - verts[opp][k])) for k in range(3))
+                            preds.append(p)
+                cent = tuple(sum(verts[nb][k] for nb in nbs) / len(nbs) for k in range(3))
+                if preds:
+                    # Blend quad parallelogram prediction with centroid (prefer parallelogram if reasonable)
+                    px = sum(p[0] for p in preds) / len(preds)
+                    py = sum(p[1] for p in preds) / len(preds)
+                    pz = sum(p[2] for p in preds) / len(preds)
+                    target = (px, py, pz)
+                else:
+                    target = cent
+            else:
+                target = fb_target
+
+            # Also check if a clean seam vertex in the same prim matches both clean axes!
+            good_axes = [ci for ci in range(3) if 0 <= cur_v[ci] <= 16383]
+            if len(good_axes) == 2 and nbs:
+                bad_ax = [ci for ci in range(3) if ci not in good_axes][0]
+                seam_cands = []
+                for vj in range(vtx):
+                    if vj == vi or vj in bad_vs:
+                        continue
+                    if all(abs(verts[vj][ax] - cur_v[ax]) <= 3 for ax in good_axes):
+                        d_nb = sum(math.dist(verts[vj], verts[nb]) for nb in nbs) / len(nbs)
+                        seam_cands.append((d_nb, verts[vj][bad_ax]))
+                if seam_cands:
+                    seam_cands.sort()
+                    t_list = list(target)
+                    t_list[bad_ax] = seam_cands[0][1]
+                    target = tuple(t_list)
+
+            new_coords = list(cur_v)
+            for ci in range(3):
+                if 0 <= cur_v[ci] <= 16383:
+                    continue
+                off2 = pos_data_off + vi * 6 + ci * 2
+                raw2 = bytes(buf[off2:off2 + 2])
+                cand = _solve_i16_coord(raw2, target[ci], 16383)
+                if cand is not None:
+                    new_coords[ci] = cand
+            # If parallelogram prediction overshot and flipped an incident triangle against a
+            # clean shared-edge neighbor, pick the best non-flipping candidate near centroid!
+            if len(good_axes) == 2 and nbs:
+                bad_ax = [ci for ci in range(3) if ci not in good_axes][0]
+                def _count_flips(test_p):
+                    flips = 0
+                    for a, b, c in tris:
+                        if vi not in (a, b, c):
+                            continue
+                        others = [x for x in (a, b, c) if x != vi]
+                        if others[0] in bad_vs or others[1] in bad_vs:
+                            continue
+                        ps = [test_p if x == vi else verts[x] for x in (a, b, c)]
+                        u0, u1, u2 = ps[1][0] - ps[0][0], ps[1][1] - ps[0][1], ps[1][2] - ps[0][2]
+                        v0, v1, v2 = ps[2][0] - ps[0][0], ps[2][1] - ps[0][1], ps[2][2] - ps[0][2]
+                        n1 = (u1 * v2 - u2 * v1, u2 * v0 - u0 * v2, u0 * v1 - u1 * v0)
+                        l1 = math.sqrt(n1[0] * n1[0] + n1[1] * n1[1] + n1[2] * n1[2])
+                        if l1 < 1e-6:
+                            continue
+                        ek = (min(others[0], others[1]), max(others[0], others[1]))
+                        for opp in edge_opp.get(ek, ()):
+                            if opp == vi or opp in bad_vs:
+                                continue
+                            # Build adjacent tri with matching orientation (others[1], others[0], opp)
+                            for ta, tb, tc in tris:
+                                if opp in (ta, tb, tc) and others[0] in (ta, tb, tc) and others[1] in (ta, tb, tc) and (ta, tb, tc) != (a, b, c):
+                                    q0, q1, q2 = verts[ta], verts[tb], verts[tc]
+                                    w0, w1, w2 = q1[0] - q0[0], q1[1] - q0[1], q1[2] - q0[2]
+                                    z0, z1, z2 = q2[0] - q0[0], q2[1] - q0[1], q2[2] - q0[2]
+                                    n2 = (w1 * z2 - w2 * z1, w2 * z0 - w0 * z2, w0 * z1 - w1 * z0)
+                                    l2 = math.sqrt(n2[0] * n2[0] + n2[1] * n2[1] + n2[2] * n2[2])
+                                    if l2 > 1e-6 and (n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2]) / (l1 * l2) < -0.2:
+                                        flips += 1
+                                    break
+                    return flips
+                cur_flips = _count_flips(tuple(new_coords))
+                if cur_flips > 0:
+                    off2 = pos_data_off + vi * 6 + bad_ax * 2
+                    lo2, hi2 = buf[off2], buf[off2 + 1]
+                    best_nf = None
+                    for ch in range(0, 64):
+                        if not can_corrupt_to(ch, hi2):
+                            continue
+                        val = (ch << 8) | lo2
+                        if val > 16383:
+                            continue
+                        tp = list(new_coords); tp[bad_ax] = val
+                        fl = _count_flips(tuple(tp))
+                        sc = (fl, abs(val - cent[bad_ax]))
+                        if best_nf is None or sc < best_nf[0]:
+                            best_nf = (sc, val)
+                    if best_nf is not None and best_nf[0][0] < cur_flips:
+                        new_coords[bad_ax] = best_nf[1]
+            new_t = tuple(new_coords)
+            if new_t != cur_v:
+                patch_bytes(buf, pos_data_off + vi * 6, struct.pack("<hhh", *new_t), log, f"{label}.vtx[{vi}]={new_t}")
+                verts[vi] = new_t
+                if all(0 <= c <= 16383 for c in new_t):
+                    bad_vs.discard(vi)
+                repaired_vs.add(vi)
+                fixed += 1
+    return fixed, repaired_vs
+
+
+def repair_prim_vertex_spikes(buf: bytearray, raw: bytes, pos_data_off: int, idx_off: int, vtx: int, idx: int,
+                              repaired_neg_vs: set[int], log: list, label: str,
+                              mesh_pos_counts: Counter | None = None) -> int:
+    """Detect and repair remaining positive vertex position spikes (<hhh in [0, 16383])
+    caused by byte corruption that didn't wrap below 0, strictly constrained by can_corrupt_to.
+    Never modifies a positive vertex whose exact 6-byte coordinate is already duplicated
+    elsewhere in the primitive/mesh (mesh_pos_counts >= 2), and rejects moves that flip
+    incident triangle normals."""
     if vtx < 6 or idx < 12:
         return 0
     verts = [struct.unpack_from("<hhh", buf, pos_data_off + i * 6) for i in range(vtx)]
+    raw_verts = [struct.unpack_from("<hhh", raw, pos_data_off + i * 6) for i in range(vtx)]
+    local_counts = Counter(raw_verts)
+    tris = []
     adj = defaultdict(set)
     elens = []
+    edge_tris = defaultdict(list)
     for ti in range(idx // 3):
         a, b, c = struct.unpack_from("<HHH", buf, idx_off + ti * 6)
-        if a >= vtx or b >= vtx or c >= vtx:
+        if a >= vtx or b >= vtx or c >= vtx or a == b or b == c or c == a:
             continue
+        tris.append((a, b, c))
         for u, v in ((a, b), (b, c), (c, a)):
             adj[u].add(v); adj[v].add(u)
             elens.append(math.dist(verts[u], verts[v]))
+            edge_tris[(min(u, v), max(u, v))].append((a, b, c))
     if not elens:
         return 0
     elens.sort()
     med = elens[len(elens) // 2]
     if med < 10:
         return 0
-    thresh = max(8.0 * med, 8000.0)
+
+    def _tri_norm(pa, pb, pc):
+        u0, u1, u2 = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+        v0, v1, v2 = pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]
+        cx, cy, cz = u1 * v2 - u2 * v1, u2 * v0 - u0 * v2, u0 * v1 - u1 * v0
+        l = math.sqrt(cx * cx + cy * cy + cz * cz)
+        return (cx / l, cy / l, cz / l) if l > 1e-9 else (0.0, 0.0, 0.0)
+
+    def _normal_safe(vi: int, old_p, new_p) -> bool:
+        old_dots = []
+        new_dots = []
+        for a, b, c in tris:
+            if vi not in (a, b, c):
+                continue
+            others = [x for x in (a, b, c) if x != vi]
+            ek = (min(others[0], others[1]), max(others[0], others[1]))
+            p_old = [old_p if x == vi else verts[x] for x in (a, b, c)]
+            p_new = [new_p if x == vi else verts[x] for x in (a, b, c)]
+            n_old = _tri_norm(*p_old)
+            n_new = _tri_norm(*p_new)
+            for t2 in edge_tris[ek]:
+                if t2 == (a, b, c):
+                    continue
+                n2 = _tri_norm(verts[t2[0]], verts[t2[1]], verts[t2[2]])
+                d0 = n_old[0] * n2[0] + n_old[1] * n2[1] + n_old[2] * n2[2]
+                d1 = n_new[0] * n2[0] + n_new[1] * n2[1] + n_new[2] * n2[2]
+                if d0 > 0.1 and d1 < -0.1:
+                    return False
+                old_dots.append(d0)
+                new_dots.append(d1)
+        if old_dots and (sum(new_dots) / len(new_dots)) < (sum(old_dots) / len(old_dots)) - 0.15:
+            return False
+        return True
+
+    def _is_protected(vi: int, cur_v) -> bool:
+        if vi in repaired_neg_vs:
+            return False
+        if local_counts[cur_v] >= 2:
+            return True
+        if mesh_pos_counts is not None and mesh_pos_counts[cur_v] >= 2:
+            return True
+        return False
+
     fixed = 0
+    # 1) Per-axis positive drop detector: non-wrapping cur = orig - 2*(orig & k) ALWAYS lowers
+    #    the high byte (cur < orig). Verified 0 false positives across all 16 clean .hgr files.
     for vi in range(vtx):
-        nbrs = list(adj[vi])
-        if not nbrs:
+        nbs = list(adj[vi])
+        if len(nbs) < 2:
             continue
-        dists = [math.dist(verts[vi], verts[nb]) for nb in nbrs]
+        cur_v = verts[vi]
+        if _is_protected(vi, cur_v):
+            continue
+        cur_d = sum(math.dist(cur_v, verts[nb]) for nb in nbs) / len(nbs)
+        in_burst = any(abs(vi - rv) <= 1 for rv in repaired_neg_vs)
+        new_coords = list(cur_v)
+        changed = False
+        for ax in range(3):
+            nb_ax = sorted(verts[nb][ax] for nb in nbs)
+            lo_nb, hi_nb = nb_ax[0], nb_ax[-1]
+            med_ax = nb_ax[len(nb_ax) // 2]
+            cur = cur_v[ax]
+            margin = max((hi_nb - lo_nb) * (1.8 if in_burst else 2.5),
+                         med * (1.2 if in_burst else 1.8),
+                         800.0 if in_burst else 1200.0)
+            if cur < lo_nb - margin:
+                raw2 = raw[pos_data_off + vi * 6 + ax * 2: pos_data_off + vi * 6 + ax * 2 + 2]
+                cand = _solve_i16_coord(raw2, med_ax, 16383, lo_penalty=180.0)
+                if cand is not None and cand > cur and abs(cand - med_ax) < (lo_nb - cur) * 0.35:
+                    test_v = list(new_coords); test_v[ax] = cand
+                    nd = sum(math.dist(test_v, verts[nb]) for nb in nbs) / len(nbs)
+                    if nd < cur_d * (0.55 if in_burst else 0.45):
+                        new_coords[ax] = cand
+                        changed = True
+            elif len(nbs) >= 3 and cur < lo_nb - max((hi_nb - lo_nb) * 2.0, med * 0.9, 500.0):
+                raw2 = raw[pos_data_off + vi * 6 + ax * 2: pos_data_off + vi * 6 + ax * 2 + 2]
+                cand = _solve_i16_coord(raw2, med_ax, 16383, lo_penalty=180.0)
+                if cand is not None and cand > cur and abs(cand - med_ax) < (lo_nb - cur) * 0.25:
+                    test_v = list(new_coords); test_v[ax] = cand
+                    nd = sum(math.dist(test_v, verts[nb]) for nb in nbs) / len(nbs)
+                    if nd < cur_d * 0.65:
+                        new_coords[ax] = cand
+                        changed = True
+        if changed:
+            new_t = tuple(new_coords)
+            off = pos_data_off + vi * 6
+            nb = struct.pack("<hhh", *new_t)
+            if bytes_can_corrupt_to(nb, raw[off:off + 6]) and _normal_safe(vi, cur_v, new_t):
+                for bi in range(6):
+                    if buf[off + bi] != nb[bi]:
+                        buf[off + bi] = nb[bi]
+                log.append((off, raw[off:off + 6], nb, f"{label}.vtx[{vi}]={new_t}"))
+                verts[vi] = new_t
+                fixed += 1
+
+    # 2) Multi-axis Euclidean spike detector (if 2+ axes were hit positively at once)
+    thresh = max(6.0 * med, 6000.0)
+    for vi in range(vtx):
+        nbs = list(adj[vi])
+        if not nbs:
+            continue
+        cur_v = verts[vi]
+        if _is_protected(vi, cur_v):
+            continue
+        dists = [math.dist(cur_v, verts[nb]) for nb in nbs]
         if min(dists) <= thresh:
             continue
-        # Compute neighbor centroid (excluding any other spike neighbors)
-        cx = sum(verts[nb][0] for nb in nbrs) / len(nbrs)
-        cy = sum(verts[nb][1] for nb in nbrs) / len(nbrs)
-        cz = sum(verts[nb][2] for nb in nbrs) / len(nbrs)
-        target = (cx, cy, cz)
-        cur_v = verts[vi]
+        target = tuple(sum(verts[nb][k] for nb in nbs) / len(nbs) for k in range(3))
         new_coords = list(cur_v)
         for ci in range(3):
-            raw2 = bytes(buf[pos_data_off + vi * 6 + ci * 2: pos_data_off + vi * 6 + ci * 2 + 2])
-            lo, hi = raw2[0], raw2[1]
-            # Only search valid hi bytes (and lo if needed) closest to target[ci]!
-            best_c = (abs(cur_v[ci] - target[ci]), cur_v[ci])
-            # Try changing only hi byte first, then both bytes near target
-            t_int = max(-32768, min(32767, int(round(target[ci]))))
-            t_lo_rng = range(max(-32768, t_int - 4096), min(32768, t_int + 4097))
-            for cand in t_lo_rng:
-                cb = struct.pack("<h", cand)
-                if cb[0] == lo and can_corrupt_to(cb[1], hi):
-                    err = abs(cand - target[ci])
-                    if err < best_c[0]:
-                        best_c = (err, cand)
-            if best_c[0] > max(3.0 * med, 3000.0):
-                for cand in t_lo_rng:
-                    cb = struct.pack("<h", cand)
-                    if can_corrupt_to(cb[0], lo) and can_corrupt_to(cb[1], hi):
-                        err = abs(cand - target[ci])
-                        if err < best_c[0]:
-                            best_c = (err, cand)
-            new_coords[ci] = best_c[1]
+            raw2 = raw[pos_data_off + vi * 6 + ci * 2: pos_data_off + vi * 6 + ci * 2 + 2]
+            cand = _solve_i16_coord(raw2, target[ci], 16383)
+            if cand is not None and abs(cand - target[ci]) < abs(cur_v[ci] - target[ci]):
+                new_coords[ci] = cand
         new_t = tuple(new_coords)
         if new_t != cur_v:
             old_max = max(dists)
-            new_max = max(math.dist(new_t, verts[nb]) for nb in nbrs)
+            new_max = max(math.dist(new_t, verts[nb]) for nb in nbs)
             if new_max < old_max * 0.4:
-                patch_bytes(buf, pos_data_off + vi * 6, struct.pack("<hhh", *new_t), log, f"{label}.vtx[{vi}]={new_t}")
-                verts[vi] = new_t
-                fixed += 1
+                off = pos_data_off + vi * 6
+                nb = struct.pack("<hhh", *new_t)
+                if bytes_can_corrupt_to(nb, raw[off:off + 6]) and _normal_safe(vi, cur_v, new_t):
+                    buf[off:off + 6] = nb
+                    log.append((off, raw[off:off + 6], nb, f"{label}.vtx[{vi}]={new_t}"))
+                    verts[vi] = new_t
+                    fixed += 1
+    return fixed
+
+
+def repair_mesh_seam_twins(buf: bytearray, raw: bytes, mesh_prim_links: list,
+                           prim_geom_map: dict, prim_sb_map: dict, log: list) -> int:
+    """Mesh-level exact seam-twin vertex resolution across primitives sharing identical
+    16-byte posScaleBias:
+      A) Snaps previously-negative/OOB vertices bit-exact to their clean seam twin
+         (closes 1px diagonal seam cracks when multi-byte bursts also hit low bytes).
+      B) Detects positive (non-wrapping) seam vertex corruptions where a unique vertex
+         drifted away from its exact seam twin in the same or sibling primitive.
+    Verified 0 false positives across all 16 clean .hgr files."""
+    fixed = 0
+    for nd, _, pidxs in mesh_prim_links:
+        mname = nd["name"].decode("latin1")
+        by_sb = defaultdict(list)
+        for pi in pidxs:
+            if pi in prim_geom_map and pi in prim_sb_map:
+                sb_off = prim_sb_map[pi]
+                by_sb[bytes(buf[sb_off:sb_off + 16])].append(pi)
+        for sb_key, grp in by_sb.items():
+            p_vs = {}
+            p_nbpos = {}
+            all_pos_counts = Counter()
+            all_verts = []
+            for pi in grp:
+                pos_off, idx_off, vtx, idx, neg_vs = prim_geom_map[pi]
+                vs = [struct.unpack_from("<hhh", buf, pos_off + i * 6) for i in range(vtx)]
+                p_vs[pi] = vs
+                adj = defaultdict(set)
+                for ti in range(idx // 3):
+                    a, b, c = struct.unpack_from("<HHH", buf, idx_off + ti * 6)
+                    if a < vtx and b < vtx and c < vtx and a != b and b != c and c != a:
+                        adj[a].update((b, c)); adj[b].update((a, c)); adj[c].update((a, b))
+                p_nbpos[pi] = {vi: {vs[nb] for nb in adj[vi]} for vi in range(vtx)}
+                for vi, pos in enumerate(vs):
+                    all_pos_counts[pos] += 1
+                    all_verts.append((pi, vi, pos, bytes(buf[pos_off + vi * 6:pos_off + vi * 6 + 6])))
+
+            verts_by_nbpos = defaultdict(list)
+            for pi, vi, pos, pb in all_verts:
+                for np_ in p_nbpos[pi][vi]:
+                    verts_by_nbpos[np_].append((pi, vi, pos, pb))
+
+            # Pass A: Snap previously-negative/OOB vertices to their exact clean seam twin
+            for pi in grp:
+                pos_off, idx_off, vtx, idx, neg_vs = prim_geom_map[pi]
+                if not neg_vs:
+                    continue
+                vs = p_vs[pi]
+                for vi in sorted(neg_vs):
+                    cur_pos = vs[vi]
+                    if all_pos_counts[cur_pos] >= 2:
+                        continue
+                    nb_set = p_nbpos[pi][vi]
+                    off = pos_off + vi * 6
+                    raw6 = raw[off:off + 6]
+                    best = None
+                    for pj, vj, pos_j, pb_j in all_verts:
+                        if (pj == pi and vj == vi) or pos_j == cur_pos or pos_j in nb_set:
+                            continue
+                        if vj in prim_geom_map[pj][4]:
+                            continue
+                        if not bytes_can_corrupt_to(pb_j, raw6):
+                            continue
+                        sh_cnt = len(nb_set & p_nbpos[pj][vj]) if nb_set else 0
+                        d_cur = (sum(math.dist(cur_pos, np_) for np_ in nb_set) / len(nb_set)) if nb_set else 0.0
+                        d_new = (sum(math.dist(pos_j, np_) for np_ in nb_set) / len(nb_set)) if nb_set else 0.0
+                        d_jump = math.dist(cur_pos, pos_j)
+                        if sh_cnt >= 1 or (nb_set and d_jump < max(d_cur * 0.35, 350.0) and d_new <= d_cur * 1.15):
+                            sc = (sh_cnt, -d_jump, -d_new)
+                            if best is None or sc > best[0]:
+                                best = (sc, pj, vj, pos_j, pb_j)
+                    if best is not None:
+                        _, pj, vj, pos_j, pb_j = best
+                        buf[off:off + 6] = pb_j
+                        log.append((off, raw6, pb_j, f"prim[{pi}].seam_neg[{vi}]->{pos_j}(p{pj}v{vj})"))
+                        all_pos_counts[cur_pos] -= 1
+                        all_pos_counts[pos_j] += 1
+                        vs[vi] = pos_j
+                        fixed += 1
+
+            # Pass B: Positive (non-wrapping) seam-twin corruption repair
+            for pi in grp:
+                pos_off, idx_off, vtx, idx, neg_vs = prim_geom_map[pi]
+                vs = p_vs[pi]
+                for vi in range(vtx):
+                    cur_pos = vs[vi]
+                    if all_pos_counts[cur_pos] >= 2:
+                        continue
+                    nb_set = p_nbpos[pi][vi]
+                    if not nb_set:
+                        continue
+                    off = pos_off + vi * 6
+                    raw6 = raw[off:off + 6]
+                    cand_shared = Counter()
+                    cand_info = {}
+                    for np_ in nb_set:
+                        for pj, vj, pos_j, pb_j in verts_by_nbpos[np_]:
+                            if pos_j == cur_pos or pos_j in nb_set or (pj == pi and vj == vi):
+                                continue
+                            key = (pj, vj)
+                            cand_shared[key] += 1
+                            cand_info[key] = (pos_j, pb_j)
+                    best = None
+                    d_cur = sum(math.dist(cur_pos, np_) for np_ in nb_set) / len(nb_set)
+                    for (pj, vj), sh_cnt in cand_shared.items():
+                        pos_j, pb_j = cand_info[(pj, vj)]
+                        if not bytes_can_corrupt_to(pb_j, raw6):
+                            continue
+                        d_new = sum(math.dist(pos_j, np_) for np_ in nb_set) / len(nb_set)
+                        if (sh_cnt >= 2 and d_new < d_cur * 0.90) or (sh_cnt == 1 and d_new < d_cur * 0.80):
+                            bdiffs = sum(1 for a, b in zip(pb_j, raw6) if a != b)
+                            sc = (sh_cnt, -bdiffs, d_cur - d_new)
+                            if best is None or sc > best[0]:
+                                best = (sc, pj, vj, pos_j, pb_j)
+                    if best is not None:
+                        _, pj, vj, pos_j, pb_j = best
+                        buf[off:off + 6] = pb_j
+                        log.append((off, raw6, pb_j, f"prim[{pi}].seam_pos[{vi}]->{pos_j}(p{pj}v{vj})"))
+                        all_pos_counts[cur_pos] -= 1
+                        all_pos_counts[pos_j] += 1
+                        vs[vi] = pos_j
+                        fixed += 1
     return fixed
 
 
 def repair_prim_faces(buf: bytearray, pos_data_off: int, idx_off: int, vtx: int, idx: int,
-                      pos_sb: tuple[float, float, float, float], log: list, label: str):
+                      pos_sb: tuple[float, float, float, float], log: list, label: str) -> tuple[int, set[int]]:
     scale, bx, by, bz = pos_sb
-    verts = []
-    for vi in range(vtx):
-        px, py, pz = struct.unpack_from("<hhh", buf, pos_data_off + vi * 6)
-        verts.append((px * scale + bx, py * scale + by, pz * scale + bz))
+    raw_verts = [struct.unpack_from("<hhh", buf, pos_data_off + vi * 6) for vi in range(vtx)]
+    bad_pos_v = {vi for vi, (px, py, pz) in enumerate(raw_verts)
+                 if px < 0 or py < 0 or pz < 0 or px > 16383 or py > 16383 or pz > 16383}
+    verts = [(px * scale + bx, py * scale + by, pz * scale + bz) for px, py, pz in raw_verts]
 
     tris = []
     bad_tris = []
@@ -484,7 +991,7 @@ def repair_prim_faces(buf: bytearray, pos_data_off: int, idx_off: int, vtx: int,
         if a >= vtx or b >= vtx or c >= vtx:
             bad_tris.append(ti)
     if not bad_tris:
-        return 0
+        return 0, set()
 
     def sub(u, v):
         return (u[0] - v[0], u[1] - v[1], u[2] - v[2])
@@ -505,9 +1012,13 @@ def repair_prim_faces(buf: bytearray, pos_data_off: int, idx_off: int, vtx: int,
     edge_normals = defaultdict(list)
     good_edge_lens = []
     for a, b, c in tris:
-        if a < vtx and b < vtx and c < vtx:
-            nrm = norm(cross(sub(verts[b], verts[a]), sub(verts[c], verts[a])))
+        if a < vtx and b < vtx and c < vtx and a != b and b != c and c != a:
             existing_tris.add(frozenset((a, b, c)))
+            if a in bad_pos_v or b in bad_pos_v or c in bad_pos_v:
+                for u, v in ((a, b), (b, c), (c, a)):
+                    dir_edges[(u, v)] += 1
+                continue
+            nrm = norm(cross(sub(verts[b], verts[a]), sub(verts[c], verts[a])))
             for u, v in ((a, b), (b, c), (c, a)):
                 dir_edges[(u, v)] += 1
                 edge_normals[(u, v)].append(nrm)
@@ -518,6 +1029,7 @@ def repair_prim_faces(buf: bytearray, pos_data_off: int, idx_off: int, vtx: int,
         return {(u, v) for (u, v), cnt in dir_edges.items() if cnt > dir_edges.get((v, u), 0)}
 
     fixed_cnt = 0
+    fixed_idx_slots = set()
     bad_tris.sort(key=lambda ti: sum(1 for x in tris[ti] if x >= vtx))
     for ti in bad_tris:
         t = tris[ti]
@@ -548,7 +1060,8 @@ def repair_prim_faces(buf: bytearray, pos_data_off: int, idx_off: int, vtx: int,
                         sc += 25.0 * (nrm[0] * an[0] + nrm[1] * an[1] + nrm[2] * an[2])
                 elif dir_edges.get((u, v), 0) > 0:
                     sc -= 40.0
-                sc -= (dist(verts[u], verts[v]) / max(med_edge, 1e-3)) * 1.5
+                if u not in bad_pos_v and v not in bad_pos_v:
+                    sc -= (dist(verts[u], verts[v]) / max(med_edge, 1e-3)) * 1.5
             if area < 1e-6:
                 sc -= 50.0
             for s in bad_slots:
@@ -587,30 +1100,421 @@ def repair_prim_faces(buf: bytearray, pos_data_off: int, idx_off: int, vtx: int,
             for s in bad_slots:
                 off = idx_off + ti * 6 + s * 2
                 patch_bytes(buf, off, struct.pack("<H", new_t[s]), log, f"{label}.tri[{ti}][{s}]={new_t[s]}")
+                fixed_idx_slots.add(ti * 3 + s)
                 fixed_cnt += 1
             tris[ti] = new_t
             a, b, c = new_t
-            nrm = norm(cross(sub(verts[b], verts[a]), sub(verts[c], verts[a])))
+            if a not in bad_pos_v and b not in bad_pos_v and c not in bad_pos_v:
+                nrm = norm(cross(sub(verts[b], verts[a]), sub(verts[c], verts[a])))
+            else:
+                nrm = (0.0, 0.0, 0.0)
             existing_tris.add(frozenset((a, b, c)))
             for u, v in ((a, b), (b, c), (c, a)):
                 dir_edges[(u, v)] += 1
                 edge_normals[(u, v)].append(nrm)
-    return fixed_cnt
+    return fixed_cnt, fixed_idx_slots
 
 
-def fix_anim_floats(buf: bytearray, off: int, cnt: int, dim: int, kind: str, log: list, label: str):
-    """Repair corrupted floats in animation tracks (pos, rot, scl, rate)."""
+def repair_prim_inbounds_faces(buf: bytearray, raw: bytes, pos_data_off: int, idx_off: int, vtx: int, idx: int,
+                               oob_fixed_slots: set[int], log: list, label: str) -> int:
+    """Repair degenerate triangles (a==b/b==c/c==a), burst-adjacent in-bounds corrupted
+    indices, unshared stretched single-index corruptions, and unshared double-index
+    corruptions. Verified 0 false positives across all 16 clean .hgr files."""
+    if vtx < 4 or idx < 6:
+        return 0
+    vs = [struct.unpack_from("<hhh", buf, pos_data_off + i * 6) for i in range(vtx)]
+    tris = [list(struct.unpack_from("<HHH", buf, idx_off + ti * 6)) for ti in range(idx // 3)]
+
+    def sub(u, v):
+        return (u[0] - v[0], u[1] - v[1], u[2] - v[2])
+
+    def cross(u, v):
+        return (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+
+    def norm(u):
+        l = math.sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2])
+        return (u[0] / l, u[1] / l, u[2] / l) if l > 1e-9 else (0.0, 0.0, 0.0)
+
+    def rebuild_stats():
+        dir_e = Counter()
+        undir_e = Counter()
+        enrm = defaultdict(list)
+        ex = set()
+        elens = []
+        for a, b, c in tris:
+            if a >= vtx or b >= vtx or c >= vtx or a == b or b == c or c == a:
+                continue
+            ex.add(frozenset((a, b, c)))
+            nrm = norm(cross(sub(vs[b], vs[a]), sub(vs[c], vs[a])))
+            for u, v in ((a, b), (b, c), (c, a)):
+                dir_e[(u, v)] += 1
+                undir_e[(min(u, v), max(u, v))] += 1
+                enrm[(u, v)].append(nrm)
+                elens.append(math.dist(vs[u], vs[v]))
+        elens.sort()
+        med = (elens[len(elens) // 2] if elens else 100.0) or 1.0
+        p90 = (elens[int(len(elens) * 0.90)] if elens else 100.0) or 1.0
+        return dir_e, undir_e, enrm, ex, med, p90
+
+    def score_candidate_tri(a, b, c, dir_e, enrm, ex, med, ignore_tri=None):
+        if a == b or b == c or c == a:
+            return -1e9
+        fs = frozenset((a, b, c))
+        if fs in ex and fs != ignore_tri:
+            return -1e6
+        pa, pb, pc = vs[a], vs[b], vs[c]
+        cr = cross(sub(pb, pa), sub(pc, pa))
+        area = math.sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2])
+        nrm = (cr[0] / area, cr[1] / area, cr[2] / area) if area > 1e-9 else (0.0, 0.0, 0.0)
+        sc = 0.0
+        for u, v in ((a, b), (b, c), (c, a)):
+            if dir_e.get((v, u), 0) > dir_e.get((u, v), 0):
+                sc += 100.0
+                for an in enrm.get((v, u), []):
+                    sc += 25.0 * (nrm[0] * an[0] + nrm[1] * an[1] + nrm[2] * an[2])
+            elif dir_e.get((u, v), 0) > 0:
+                sc -= 40.0
+            sc -= (math.dist(vs[u], vs[v]) / max(med, 1.0)) * 2.0
+        if area < 1e-3:
+            sc -= 50.0
+        return sc
+
+    def write_slot(ti, s, cand, tag):
+        off = idx_off + ti * 6 + s * 2
+        nb = struct.pack("<H", cand)
+        assert bytes_can_corrupt_to(nb, raw[off:off + 2]), f"{label} raw law violation @{off:#x}"
+        buf[off:off + 2] = nb
+        log.append((off, raw[off:off + 2], nb, f"{label}.{tag}[{ti}][{s}]={cand}"))
+
+    fixed = 0
+    dir_e, undir_e, enrm, ex, med, p90 = rebuild_stats()
+
+    # 3a. Degenerate triangles (0 in all 16 clean .hgr files!)
+    for ti, t in enumerate(tris):
+        a, b, c = t
+        if a != b and b != c and c != a:
+            continue
+        dup_slots = [s for s in range(3) if t.count(t[s]) > 1]
+        best = None
+        for s in dup_slots:
+            raw_u16 = raw[idx_off + ti * 6 + s * 2: idx_off + ti * 6 + s * 2 + 2]
+            for cand in range(vtx):
+                if cand in t:
+                    continue
+                if not bytes_can_corrupt_to(struct.pack("<H", cand), raw_u16):
+                    continue
+                nt = list(t); nt[s] = cand
+                sc = score_candidate_tri(*nt, dir_e, enrm, ex, med)
+                if best is None or sc > best[0]:
+                    best = (sc, s, cand, nt)
+        if best is not None and best[0] > -1e5:
+            _, s, cand, nt = best
+            write_slot(ti, s, cand, "tri_degen")
+            tris[ti] = nt
+            fixed += 1
+            dir_e, undir_e, enrm, ex, med, p90 = rebuild_stats()
+
+    # 3b & 3c. Single-index in-bounds corruption (burst-adjacent OR unshared long triangle)
+    for ti, t in enumerate(tris):
+        a, b, c = t
+        if a == b or b == c or c == a:
+            continue
+        d_ab = math.dist(vs[a], vs[b])
+        d_bc = math.dist(vs[b], vs[c])
+        d_ca = math.dist(vs[c], vs[a])
+        mx = max(d_ab, d_bc, d_ca)
+        in_burst = any(any(abs((ti * 3 + s) - fs) <= 3 for fs in oob_fixed_slots) for s in range(3))
+        thresh = max(med * 2.2, p90 * 1.4, 700.0) if in_burst else max(med * 2.5, p90 * 1.5, 900.0)
+        if mx <= thresh:
+            continue
+
+        cur_fs = frozenset((a, b, c))
+        best = None
+        for ci, corner in enumerate((a, b, c)):
+            slot_in_burst = any(abs((ti * 3 + ci) - fs) <= 3 for fs in oob_fixed_slots)
+            others = [x for j, x in enumerate((a, b, c)) if j != ci]
+            e1 = (min(corner, others[0]), max(corner, others[0]))
+            e2 = (min(corner, others[1]), max(corner, others[1]))
+            if not slot_in_burst and not (undir_e[e1] == 1 and undir_e[e2] == 1):
+                continue
+            d1 = math.dist(vs[corner], vs[others[0]])
+            d2 = math.dist(vs[corner], vs[others[1]])
+            if not (d1 > mx * 0.55 and d2 > mx * 0.55):
+                continue
+            raw_u16 = raw[idx_off + ti * 6 + ci * 2: idx_off + ti * 6 + ci * 2 + 2]
+            for cand in range(vtx):
+                if cand == corner or cand in others:
+                    continue
+                if not bytes_can_corrupt_to(struct.pack("<H", cand), raw_u16):
+                    continue
+                nd = max(math.dist(vs[cand], vs[others[0]]), math.dist(vs[cand], vs[others[1]]))
+                if nd >= mx * 0.40:
+                    continue
+                nt = list(t); nt[ci] = cand
+                sc = score_candidate_tri(*nt, dir_e, enrm, ex, med, ignore_tri=cur_fs)
+                if best is None or sc > best[0]:
+                    best = (sc, ci, cand, nt)
+        if best is not None and best[0] > -1e5:
+            _, ci, cand, nt = best
+            write_slot(ti, ci, cand, "tri_inb")
+            tris[ti] = nt
+            fixed += 1
+            dir_e, undir_e, enrm, ex, med, p90 = rebuild_stats()
+
+    # 3d. Double-index in-bounds corruption (all 3 edges unshared AND all 3 edges long)
+    for ti, t in enumerate(tris):
+        a, b, c = t
+        if a == b or b == c or c == a:
+            continue
+        ds = [math.dist(vs[a], vs[b]), math.dist(vs[b], vs[c]), math.dist(vs[c], vs[a])]
+        if min(ds) <= max(med * 2.5, p90 * 1.5, 1000.0):
+            continue
+        if not all(undir_e[(min(u, v), max(u, v))] == 1 for u, v in ((a, b), (b, c), (c, a))):
+            continue
+        cur_fs = frozenset((a, b, c))
+        cands = []
+        for s in range(3):
+            raw_u16 = raw[idx_off + ti * 6 + s * 2: idx_off + ti * 6 + s * 2 + 2]
+            cands.append([v for v in range(vtx) if bytes_can_corrupt_to(struct.pack("<H", v), raw_u16)])
+        best = None
+        lim = min(ds) * 0.45
+        for keep in range(3):
+            kv = t[keep]
+            s1, s2 = [s for s in range(3) if s != keep]
+            c1 = [v for v in cands[s1] if v != kv and math.dist(vs[v], vs[kv]) < lim]
+            c2 = [v for v in cands[s2] if v != kv and math.dist(vs[v], vs[kv]) < lim]
+            for v1 in c1:
+                for v2 in c2:
+                    if v1 == v2 or math.dist(vs[v1], vs[v2]) >= lim:
+                        continue
+                    nt = [0, 0, 0]; nt[keep] = kv; nt[s1] = v1; nt[s2] = v2
+                    sc = score_candidate_tri(*nt, dir_e, enrm, ex, med, ignore_tri=cur_fs)
+                    if best is None or sc > best[0]:
+                        best = (sc, nt)
+        if best is not None and best[0] > 20.0:
+            _, nt = best
+            for s in range(3):
+                if nt[s] != t[s]:
+                    write_slot(ti, s, nt[s], "tri_inb2")
+                    fixed += 1
+            tris[ti] = nt
+            dir_e, undir_e, enrm, ex, med, p90 = rebuild_stats()
+
+    # 3e. Topological boundary-closing single-index repair (catches shorter stretched/folded
+    #     in-bounds index corruptions by requiring more oriented boundary matches and
+    #     strictly shorter perimeter / duplicate-edge elimination; 0 FPs on all 16 clean .hgrs)
+    def eval_topo_tri(a, b, c, ignore_fs, cur_edges):
+        if a == b or b == c or c == a:
+            return -1e9, 0, 99, 1e18
+        fs = frozenset((a, b, c))
+        if fs in ex and fs != ignore_fs:
+            return -1e9, 0, 99, 1e18
+        n = norm(cross(sub(vs[b], vs[a]), sub(vs[c], vs[a])))
+        matched = 0
+        bad_dir = 0
+        ndot_sum = 0.0
+        for u, v in ((a, b), (b, c), (c, a)):
+            c_uv = dir_e[(u, v)] - (1 if (u, v) in cur_edges else 0)
+            c_vu = dir_e[(v, u)] - (1 if (v, u) in cur_edges else 0)
+            if c_vu > c_uv:
+                matched += 1
+                for an in enrm[(v, u)]:
+                    ndot_sum += n[0] * an[0] + n[1] * an[1] + n[2] * an[2]
+            elif c_uv > 0:
+                bad_dir += 1
+        perim = math.dist(vs[a], vs[b]) + math.dist(vs[b], vs[c]) + math.dist(vs[c], vs[a])
+        return matched * 100.0 + ndot_sum * 20.0 - bad_dir * 100.0, matched, bad_dir, perim
+
+    for _iter in range(3):
+        iter_fixed = 0
+        for ti, t in enumerate(tris):
+            a, b, c = t
+            if a >= vtx or b >= vtx or c >= vtx or a == b or b == c or c == a:
+                continue
+            cur_edges = {(a, b), (b, c), (c, a)}
+            cur_fs = frozenset((a, b, c))
+            cur_sc, cur_m, cur_bd, cur_p = eval_topo_tri(a, b, c, cur_fs, cur_edges)
+            best = None
+            for s in range(3):
+                raw_u16 = raw[idx_off + ti * 6 + s * 2: idx_off + ti * 6 + s * 2 + 2]
+                for cand in range(vtx):
+                    if cand == t[s] or cand in t:
+                        continue
+                    if not bytes_can_corrupt_to(struct.pack("<H", cand), raw_u16):
+                        continue
+                    nt = list(t); nt[s] = cand
+                    sc, m, bd, perim = eval_topo_tri(*nt, cur_fs, cur_edges)
+                    dm = m - cur_m
+                    ok = (
+                        (dm >= 2 and sc > cur_sc + 150.0 and bd <= cur_bd)
+                        or (dm >= 1 and bd <= cur_bd and perim < cur_p * 0.88 and sc > cur_sc + 90.0)
+                        or (cur_bd > 0 and bd == 0 and m >= cur_m and perim < cur_p * 0.95 and sc > cur_sc + 90.0)
+                    )
+                    if ok:
+                        key = (dm, sc - cur_sc, -perim)
+                        if best is None or key > best[0]:
+                            best = (key, s, cand, nt)
+            if best is not None:
+                _, s, cand, nt = best
+                write_slot(ti, s, cand, "tri_topo")
+                tris[ti] = nt
+                fixed += 1
+                iter_fixed += 1
+                dir_e, undir_e, enrm, ex, med, p90 = rebuild_stats()
+        if iter_fixed == 0:
+            break
+
+    # 3f. Double-index topological hole closing (completely isolated triangle where 2 slots
+    #     corrupt from open directed boundary edges, closing >= 2 edges with normal agreement
+    #     and perimeter < 0.70x; verified 0 FPs across all 16 clean .hgr files)
+    need_dir = {(v, u) for (u, v), cnt in dir_e.items() if cnt > dir_e[(v, u)]}
+    need_by_u = defaultdict(set)
+    for u, v in need_dir:
+        need_by_u[u].add(v)
+    for ti, t in enumerate(tris):
+        a, b, c = t
+        if a >= vtx or b >= vtx or c >= vtx or a == b or b == c or c == a:
+            continue
+        if not all(undir_e[(min(u, v), max(u, v))] == 1 for u, v in ((a, b), (b, c), (c, a))):
+            continue
+        cur_p = math.dist(vs[a], vs[b]) + math.dist(vs[b], vs[c]) + math.dist(vs[c], vs[a])
+        cands = []
+        for s in range(3):
+            r2 = raw[idx_off + ti * 6 + s * 2: idx_off + ti * 6 + s * 2 + 2]
+            cands.append({v for v in range(vtx) if bytes_can_corrupt_to(struct.pack("<H", v), r2)})
+        best = None
+        for keep in range(3):
+            kv = t[keep]
+            s1 = (keep + 1) % 3
+            s2 = (keep + 2) % 3
+            for v1 in (need_by_u.get(kv, set()) & cands[s1]):
+                if v1 == kv:
+                    continue
+                for v2 in (need_by_u.get(v1, set()) & cands[s2]):
+                    if v2 == kv or v2 == v1:
+                        continue
+                    nt = [0, 0, 0]; nt[keep] = kv; nt[s1] = v1; nt[s2] = v2
+                    if frozenset(nt) in ex:
+                        continue
+                    m = sum(1 for u, v in ((nt[0], nt[1]), (nt[1], nt[2]), (nt[2], nt[0])) if (u, v) in need_dir)
+                    np_ = math.dist(vs[nt[0]], vs[nt[1]]) + math.dist(vs[nt[1]], vs[nt[2]]) + math.dist(vs[nt[2]], vs[nt[0]])
+                    if m >= 2 and np_ < cur_p * 0.70:
+                        n = norm(cross(sub(vs[nt[1]], vs[nt[0]]), sub(vs[nt[2]], vs[nt[0]])))
+                        nd = sum(
+                            n[0] * an[0] + n[1] * an[1] + n[2] * an[2]
+                            for u, v in ((nt[0], nt[1]), (nt[1], nt[2]), (nt[2], nt[0]))
+                            for an in enrm[(v, u)]
+                        )
+                        if nd > 0.5:
+                            key = (m, nd, -np_)
+                            if best is None or key > best[0]:
+                                best = (key, nt)
+        if best is not None:
+            _, nt = best
+            for s in range(3):
+                if nt[s] != t[s]:
+                    write_slot(ti, s, nt[s], "tri_topo2")
+                    fixed += 1
+            tris[ti] = nt
+            dir_e, undir_e, enrm, ex, med, p90 = rebuild_stats()
+            need_dir = {(v, u) for (u, v), cnt in dir_e.items() if cnt > dir_e[(v, u)]}
+            need_by_u = defaultdict(set)
+            for u, v in need_dir:
+                need_by_u[u].add(v)
+
+    return fixed
+
+
+def repair_prim_uvs(buf: bytearray, pos_data_off: int, uv_data_off: int, idx_off: int, vtx: int, idx: int,
+                    log: list, label: str) -> int:
+    """Repair negative (< 0) and positive-spike DT_TEX0 (V2_16) UV coordinates.
+    Across all 16 clean .hgr files (25,270 UV coords), 100% of valid UVs lie in [0, 32767]."""
+    verts = [struct.unpack_from("<hhh", buf, pos_data_off + i * 6) for i in range(vtx)]
+    uvs = [list(struct.unpack_from("<hh", buf, uv_data_off + i * 4)) for i in range(vtx)]
+    adj = defaultdict(set)
+    for ti in range(idx // 3):
+        a, b, c = struct.unpack_from("<HHH", buf, idx_off + ti * 6)
+        if a >= vtx or b >= vtx or c >= vtx or a == b or b == c or c == a:
+            continue
+        adj[a].update((b, c)); adj[b].update((a, c)); adj[c].update((a, b))
+
+    fixed = 0
+    bad_uv_vs = {vi for vi, (u, v) in enumerate(uvs) if u < 0 or v < 0}
+    clean_us = sorted(uv[0] for uv in uvs if uv[0] >= 0)
+    clean_vs = sorted(uv[1] for uv in uvs if uv[1] >= 0)
+    fb_u = clean_us[len(clean_us) // 2] if clean_us else 2048
+    fb_v = clean_vs[len(clean_vs) // 2] if clean_vs else 2048
+
+    # 1) All negative UV coordinates (100% certain corruption, 0 in all 16 clean .hgr files!)
+    for _pass in range(2):
+        rem = [vi for vi in sorted(bad_uv_vs) if uvs[vi][0] < 0 or uvs[vi][1] < 0]
+        if not rem:
+            break
+        rem.sort(key=lambda vi: -sum(1 for nb in adj[vi] if nb not in bad_uv_vs))
+        for vi in rem:
+            for ax in (0, 1):
+                if uvs[vi][ax] >= 0:
+                    continue
+                nbs = [nb for nb in adj[vi] if uvs[nb][ax] >= 0]
+                if not nbs and _pass == 0 and len(rem) > 1:
+                    continue
+                if nbs:
+                    # Inverse-3D-distance weighted average of connected clean neighbors
+                    wsum = 0.0; vsum = 0.0
+                    for nb in nbs:
+                        w = 1.0 / (math.dist(verts[vi], verts[nb]) + 10.0)
+                        wsum += w; vsum += w * uvs[nb][ax]
+                    target = vsum / wsum
+                else:
+                    target = fb_u if ax == 0 else fb_v
+                off2 = uv_data_off + vi * 4 + ax * 2
+                raw2 = bytes(buf[off2:off2 + 2])
+                cand = _solve_i16_coord(raw2, target, 32767, lo_penalty=220.0)
+                if cand is not None:
+                    patch_bytes(buf, off2, struct.pack("<h", cand), log, f"{label}.uv[{vi}][{ax}]={cand}")
+                    uvs[vi][ax] = cand
+                    fixed += 1
+            if uvs[vi][0] >= 0 and uvs[vi][1] >= 0:
+                bad_uv_vs.discard(vi)
+
+    # 2) Positive UV drops (non-wrapping corruption decreases UV high byte; verified 0 FPs on all 16 clean .hgrs)
+    for vi in range(vtx):
+        nbs = [nb for nb in adj[vi] if uvs[nb][0] >= 0 and uvs[nb][1] >= 0]
+        if len(nbs) < 2:
+            continue
+        for ax in (0, 1):
+            nb_vals = sorted(uvs[nb][ax] for nb in nbs)
+            lo_nb, hi_nb = nb_vals[0], nb_vals[-1]
+            if hi_nb - lo_nb > 4096:
+                continue
+            cur = uvs[vi][ax]
+            if cur < lo_nb - max((hi_nb - lo_nb) * 3.0, 4096):
+                med_uv = nb_vals[len(nb_vals) // 2]
+                off2 = uv_data_off + vi * 4 + ax * 2
+                raw2 = bytes(buf[off2:off2 + 2])
+                cand = _solve_i16_coord(raw2, med_uv, 32767, lo_penalty=220.0)
+                if cand is not None and cand > cur and abs(cand - med_uv) < (lo_nb - cur) * 0.30:
+                    patch_bytes(buf, off2, struct.pack("<h", cand), log, f"{label}.uv_pos[{vi}][{ax}]={cand}")
+                    uvs[vi][ax] = cand
+                    fixed += 1
+    return fixed
+
+
+def fix_anim_floats(buf: bytearray, off: int, cnt: int, dim: int, kind: str, log: list, label: str,
+                    default_durs: list[float] | None = None):
+    """Repair corrupted floats in animation tracks (pos, rot, scl, duration)."""
     if kind == "rate":
         fv = struct.unpack_from(">f", buf, off)[0]
-        if math.isnan(fv) or math.isinf(fv) or fv <= 0.0 or fv > 10.0:
-            for std in (1.0 / 30.0, 1.0 / 60.0, 1.0 / 24.0, 1.0 / 25.0, 0.03333333507180214):
+        if math.isnan(fv) or math.isinf(fv) or fv <= 0.01 or fv > 200.0:
+            cand_durs = list(default_durs or []) + [3.3333332538604736, 6.666666507720947, 10.0, 11.666666984558105, 1.0 / 30.0]
+            for std in cand_durs:
                 vb = struct.pack(">f", std)
                 if bytes_can_corrupt_to(vb, bytes(buf[off:off + 4])):
-                    patch_bytes(buf, off, vb, log, f"{label}.rate={std:.5g}")
+                    patch_bytes(buf, off, vb, log, f"{label}.dur={std:.5g}")
                     return
-            chosen = solve_f32_by_exponent(bytes(buf[off:off + 4]), (0.005, 1.0))
+            chosen = solve_f32_by_exponent(bytes(buf[off:off + 4]), (0.5, 60.0))
             if chosen:
-                patch_bytes(buf, off, chosen, log, f"{label}.rate")
+                patch_bytes(buf, off, chosen, log, f"{label}.dur={struct.unpack('>f', chosen)[0]:.5g}")
         return
 
     if cnt < 3:
@@ -618,17 +1522,47 @@ def fix_anim_floats(buf: bytearray, off: int, cnt: int, dim: int, kind: str, log
             koff = off + ki * dim * 4
             vs = list(struct.unpack_from(f">{dim}f", buf, koff))
             bad = [j for j, v in enumerate(vs) if math.isnan(v) or math.isinf(v) or abs(v) > 1e6]
+            if kind == "scl":
+                for j in range(min(3, dim)):
+                    raw_f = bytes(buf[koff + j * 4:koff + j * 4 + 4])
+                    if j not in bad and raw_f not in (b"\x00\x00\x00\x00", b"\x80\x00\x00\x00") and (abs(vs[j]) < 0.01 or abs(vs[j]) > 50.0):
+                        bad.append(j)
+            elif kind == "rot" and dim == 4 and not bad:
+                qlen = math.sqrt(sum(v * v for v in vs))
+                if abs(qlen - 1.0) > 0.15:
+                    for j in range(4):
+                        raw_f = bytes(buf[koff + j * 4:koff + j * 4 + 4])
+                        if raw_f not in (b"\x00\x00\x00\x00", b"\x80\x00\x00\x00") and abs(vs[j]) < 1e-3:
+                            other_sq = sum(vs[m] * vs[m] for m in range(4) if m != j)
+                            mag = math.sqrt(max(0.0, 1.0 - other_sq))
+                            if mag >= 0.2:
+                                for tc in (mag, -mag):
+                                    cand_f = solve_f32_near(raw_f, tc, max_err=0.005)
+                                    if cand_f is not None and cand_f[1:] == raw_f[1:]:
+                                        bad.append(j)
+                                        break
             if not bad:
                 continue
             for j in bad:
                 fpos = koff + j * 4
                 raw_f = bytes(buf[fpos:fpos + 4])
                 if kind == "scl":
-                    # Scale is (1,1,1,0) or (1,1,1)
-                    pref = [1.0, 0.0, -1.0] if j < 3 else [0.0, 1.0]
-                    chosen = solve_f32_by_exponent(raw_f, (-100.0, 100.0), prefer=pref)
+                    clean_axes = [vs[m] for m in range(min(3, dim)) if m not in bad and 0.05 <= abs(vs[m]) <= 50.0]
+                    pref = ([1.0, -1.0] + clean_axes + [0.0]) if j < 3 else [0.0, 1.0]
+                    chosen = None
+                    for pv in pref:
+                        vb = struct.pack(">f", pv)
+                        if bytes_can_corrupt_to(vb, raw_f):
+                            chosen = vb
+                            break
+                    if chosen is None and clean_axes:
+                        avg_s = sum(clean_axes) / len(clean_axes)
+                        chosen = solve_f32_near(raw_f, avg_s, max_err=max(0.15 * abs(avg_s), 0.05))
+                    if chosen is None:
+                        chosen = solve_f32_by_exponent(raw_f, (0.05, 50.0), prefer=pref)
                     if chosen:
                         patch_bytes(buf, fpos, chosen, log, f"{label}.scl[{ki}][{j}]={struct.unpack('>f', chosen)[0]:.4g}")
+                        vs[j] = struct.unpack(">f", chosen)[0]
                 elif kind == "rot" and dim == 4:
                     # Unit quaternion: sum(q_i^2) == 1.0
                     other_sq = sum(vs[m] * vs[m] for m in range(4) if m not in bad)
@@ -640,10 +1574,12 @@ def fix_anim_floats(buf: bytearray, off: int, cnt: int, dim: int, kind: str, log
                             break
                     if chosen:
                         patch_bytes(buf, fpos, chosen, log, f"{label}.rot[{ki}][{j}]={struct.unpack('>f', chosen)[0]:.4g}")
+                        vs[j] = struct.unpack(">f", chosen)[0]
                 else:
                     chosen = solve_f32_by_exponent(raw_f, (-100000.0, 100000.0), prefer=[0.0, 1.0])
                     if chosen:
                         patch_bytes(buf, fpos, chosen, log, f"{label}.{kind}[{ki}][{j}]")
+                        vs[j] = struct.unpack(">f", chosen)[0]
     else:
         # Scale/bias floats (2*dim floats)
         for j in range(dim * 2):
@@ -1179,6 +2115,7 @@ def repair_hgr_file(name: str, raw: bytes, all_tga: list[str], all_assets: list[
     total_faces_fixed = 0
     total_spikes_fixed = 0
     prim_mat_records = []  # (pi, mat_off, mat, nfmt, sb_off)
+    prim_geom_map = {}     # pi -> (data_off, idx_off, vtx, idx, neg_vs)
     for pi in range(nprim):
         p0 = p
         nxt_p = find_next_prim_start(p0 + 30) if pi < nprim - 1 else spos[2]
@@ -1262,8 +2199,15 @@ def repair_hgr_file(name: str, raw: bytes, all_tga: list[str], all_assets: list[
                 patch_bytes(buf, sb_off + 16, UV_SB_EXACT, log, f"prim[{pi}].uvSB")
 
         idx_off = data_off + vtx * stride
-        total_faces_fixed += repair_prim_faces(buf, data_off, idx_off, vtx, idx, psb, log, f"prim[{pi}]")
-        total_spikes_fixed += repair_prim_vertex_spikes(buf, data_off, idx_off, vtx, idx, log, f"prim[{pi}]")
+        oob_cnt, oob_slots = repair_prim_faces(buf, data_off, idx_off, vtx, idx, psb, log, f"prim[{pi}]")
+        neg_cnt, neg_vs = repair_prim_neg_positions(buf, data_off, idx_off, vtx, idx, log, f"prim[{pi}]")
+        inb_cnt = repair_prim_inbounds_faces(buf, raw, data_off, idx_off, vtx, idx, oob_slots, log, f"prim[{pi}]")
+        uv_cnt = 0
+        if nfmt == 2:
+            uv_cnt = repair_prim_uvs(buf, data_off, data_off + vtx * 6, idx_off, vtx, idx, log, f"prim[{pi}]")
+        prim_geom_map[pi] = (data_off, idx_off, vtx, idx, neg_vs)
+        total_faces_fixed += oob_cnt + inb_cnt
+        total_spikes_fixed += neg_cnt + uv_cnt
 
         nb_off = idx_off + idx * 2
         nb = nxt_p - nb_off - 1
@@ -1437,6 +2381,7 @@ def repair_hgr_file(name: str, raw: bytes, all_tga: list[str], all_assets: list[
         return best[1] if best is not None else -1
 
     cur_p = p
+    dur_entries = []
     for ai in range(nanim):
         p0 = cur_p
         nd = node_records[ai]
@@ -1584,8 +2529,17 @@ def repair_hgr_file(name: str, raw: bytes, all_tga: list[str], all_assets: list[
             c2 = struct.unpack_from(">i", buf, bp)[0]
             fix_anim_floats(buf, bp + 4, c2, 4, "scl", log, f"anim[{ai}]({anm_str})")
             bp += f4_anim_size(c2)
-            fix_anim_floats(buf, bp, 1, 1, "rate", log, f"anim[{ai}]({anm_str})")
+            dur_entries.append((bp, f"anim[{ai}]({anm_str})"))
         cur_p = nxt_p
+
+    valid_durs = Counter()
+    for bp, _ in dur_entries:
+        dv = struct.unpack_from(">f", buf, bp)[0]
+        if not math.isnan(dv) and not math.isinf(dv) and 0.01 <= dv <= 200.0:
+            valid_durs[dv] += 1
+    top_durs = [d for d, _ in valid_durs.most_common(5)]
+    for bp, lbl in dur_entries:
+        fix_anim_floats(buf, bp, 1, 1, "rate", log, lbl, default_durs=top_durs)
 
     # --- Post-node cross-repairs: primIdx, prim matIdx, node parent ---
     clean_node_names = [nd["name"].decode("latin1") for nd in node_records]
@@ -1613,16 +2567,24 @@ def repair_hgr_file(name: str, raw: bytes, all_tga: list[str], all_assets: list[
     prim_sb_map = {pi: sb_off for pi, _, _, _, sb_off in prim_mat_records}
 
     # Exact sibling posScaleBias check: primitives in the same mesh share identical 16-byte posScaleBias!
+    # Verified 0 multi-prim meshes in all 16 clean .hgr files ever differ in sibling posScaleBias.
     for nd, _, pidxs in mesh_prim_links:
         if len(pidxs) < 2:
             continue
-        # Majority vote over raw 16-byte posScaleBias among sibling prims of this mesh
         raw_sbs = [raw[prim_sb_map[sp]:prim_sb_map[sp] + 16] for sp in pidxs if sp in prim_sb_map]
         if not raw_sbs:
             continue
         maj_sb, maj_cnt = Counter(raw_sbs).most_common(1)[0]
+        if maj_cnt == 1 and len(raw_sbs) == 2 and raw_sbs[0] != raw_sbs[1]:
+            c01 = bytes_can_corrupt_to(raw_sbs[0], raw_sbs[1])
+            c10 = bytes_can_corrupt_to(raw_sbs[1], raw_sbs[0])
+            if c01 and not c10:
+                maj_sb = raw_sbs[0]
+                maj_cnt = 2
+            elif c10 and not c01:
+                maj_sb = raw_sbs[1]
+                maj_cnt = 2
         if maj_cnt >= 2 or (len(pidxs) == 2 and any(struct.unpack_from(">f", raw, prim_sb_map[sp])[0] <= 0 or math.isnan(struct.unpack_from(">f", raw, prim_sb_map[sp])[0]) for sp in pidxs)):
-            # Pick clean sibling if len == 2
             if maj_cnt == 1:
                 for rb in raw_sbs:
                     fv = struct.unpack_from(">4f", rb, 0)
@@ -1634,9 +2596,83 @@ def repair_hgr_file(name: str, raw: bytes, all_tga: list[str], all_assets: list[
                     continue
                 so = prim_sb_map[sp]
                 if bytes(buf[so:so + 16]) != maj_sb and bytes_can_corrupt_to(maj_sb, raw[so:so + 16]):
-                    # Restore raw first if already modified, then apply exact maj_sb!
                     buf[so:so + 16] = raw[so:so + 16]
                     patch_bytes(buf, so, maj_sb, log, f"prim[{sp}].posSB_sibling={struct.unpack_from('>f', maj_sb, 0)[0]:.5g}")
+
+    # Mesh-level exact seam-twin vertex resolution (after sibling posScaleBias is exact!)
+    total_spikes_fixed += repair_mesh_seam_twins(buf, raw, mesh_prim_links, prim_geom_map, prim_sb_map, log)
+
+    # Positive interior vertex spike repair with mesh-wide duplicate protection & normal-flip safety!
+    prim_mesh_counts = {}
+    for nd, _, pidxs in mesh_prim_links:
+        by_sb = defaultdict(list)
+        for pi in pidxs:
+            if pi in prim_geom_map and pi in prim_sb_map:
+                so = prim_sb_map[pi]
+                by_sb[bytes(buf[so:so + 16])].append(pi)
+        for grp in by_sb.values():
+            mc = Counter()
+            for pi in grp:
+                po, _, vt, _, _ = prim_geom_map[pi]
+                for vi in range(vt):
+                    mc[struct.unpack_from("<hhh", raw, po + vi * 6)] += 1
+            for pi in grp:
+                prim_mesh_counts[pi] = mc
+    for pi, (data_off, idx_off, vtx, idx, neg_vs) in prim_geom_map.items():
+        total_spikes_fixed += repair_prim_vertex_spikes(
+            buf, raw, data_off, idx_off, vtx, idx, neg_vs, log, f"prim[{pi}]",
+            mesh_pos_counts=prim_mesh_counts.get(pi),
+        )
+
+    # Exact duplicate-primitive burst repair: when a level contains identical copies of
+    # the same object (same vtx, idx, nfmt, mat, posScaleBias), recover bit-exact bytes
+    # from clean twins if raw bytes satisfy can_corrupt_to with either >= 2 identical
+    # clean copies or a contiguous burst (span <= diffs + 1). Verified 0 FPs on all 16 clean .hgrs.
+    dup_by_sig = defaultdict(list)
+    for pi, mat_off, mat, nfmt, sb_off in prim_mat_records:
+        if pi not in prim_geom_map:
+            continue
+        data_off, idx_off, vtx, idx, _ = prim_geom_map[pi]
+        blen = vtx * (10 if nfmt == 2 else 6) + idx * 2
+        if blen < 24:
+            continue
+        sb_b = bytes(buf[sb_off:sb_off + 16])
+        dup_by_sig[(vtx, idx, nfmt, mat, sb_b)].append((pi, data_off, blen))
+    for sig, grp in dup_by_sig.items():
+        if len(grp) < 2:
+            continue
+        raw_bodies = {pi: raw[doff:doff + blen] for pi, doff, blen in grp}
+        cur_bodies = {pi: bytes(buf[doff:doff + blen]) for pi, doff, blen in grp}
+        raw_cnts = Counter(raw_bodies.values())
+        for pi, doff, blen in grp:
+            rbody = raw_bodies[pi]
+            cbody = cur_bodies[pi]
+            if raw_cnts[rbody] >= 2:
+                continue
+            best = None
+            for pj, _, _ in grp:
+                if pj == pi:
+                    continue
+                bodyj = cur_bodies[pj]
+                rbodyj = raw_bodies[pj]
+                if bodyj == cbody or not bytes_can_corrupt_to(bodyj, rbody):
+                    continue
+                if bytes_can_corrupt_to(cbody, rbodyj):
+                    continue
+                diff_pos = [k for k in range(blen) if rbody[k] != bodyj[k]]
+                if not diff_pos or len(diff_pos) > max(12, blen // 10):
+                    continue
+                twin_cnt = raw_cnts[rbodyj]
+                span = diff_pos[-1] - diff_pos[0]
+                if twin_cnt >= 2 or span <= len(diff_pos) + 1:
+                    sc = (twin_cnt, -len(diff_pos), -span)
+                    if best is None or sc > best[0]:
+                        best = (sc, pj, bodyj)
+            if best is not None:
+                _, pj, bodyj = best
+                buf[doff:doff + blen] = bodyj
+                log.append((doff, rbody, bodyj, f"prim[{pi}].dup_twin<-prim[{pj}]"))
+                total_spikes_fixed += 1
 
     for pi, mat_off, mat, nfmt, _ in prim_mat_records:
         if mat >= nmat:
