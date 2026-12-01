@@ -1214,6 +1214,72 @@ def repair_prim_inbounds_faces(buf: bytearray, raw: bytes, pos_data_off: int, id
             fixed += 1
             dir_e, undir_e, enrm, ex, med, p90 = rebuild_stats()
 
+    # 3a2. Exact 3-edge topological hole closing (2-index burst repair) BEFORE tri_inb:
+    #      When a 4-byte burst corrupts 2 adjacent vertex indices in a triangle by the
+    #      same high-bit offset (e.g. (72, 70, 71) -> (72, 198, 197)), the 2 corrupted
+    #      indices often land on an already-closed interior edge (undir_e >= 3) while
+    #      leaving a 3-edge open boundary hole. Catching exact 3-edge hole closures first
+    #      prevents tri_inb from mis-rewriting the 1 clean vertex (72 -> 120).
+    need_dir0 = {(v, u) for (u, v), cnt in dir_e.items() if cnt > dir_e[(v, u)]}
+    need_by_u0 = defaultdict(set)
+    for u, v in need_dir0:
+        need_by_u0[u].add(v)
+    for ti, t in enumerate(tris):
+        a, b, c = t
+        if a >= vtx or b >= vtx or c >= vtx or a == b or b == c or c == a:
+            continue
+        cur_edges = ((a, b), (b, c), (c, a))
+        cur_m = sum(
+            1 for u, v in cur_edges
+            if (dir_e[(v, u)] - (1 if (v, u) in cur_edges else 0)) > (dir_e[(u, v)] - 1)
+        )
+        if cur_m > 0:
+            continue
+        cur_p = math.dist(vs[a], vs[b]) + math.dist(vs[b], vs[c]) + math.dist(vs[c], vs[a])
+        cands = []
+        for s in range(3):
+            r2 = raw[idx_off + ti * 6 + s * 2: idx_off + ti * 6 + s * 2 + 2]
+            cands.append({v for v in range(vtx) if bytes_can_corrupt_to(struct.pack("<H", v), r2)})
+        best = None
+        for keep in range(3):
+            kv = t[keep]
+            s1 = (keep + 1) % 3
+            s2 = (keep + 2) % 3
+            for v1 in (need_by_u0.get(kv, set()) & cands[s1]):
+                if v1 == kv:
+                    continue
+                for v2 in (need_by_u0.get(v1, set()) & cands[s2]):
+                    if v2 == kv or v2 == v1 or (v2, kv) not in need_dir0:
+                        continue
+                    nt = [0, 0, 0]; nt[keep] = kv; nt[s1] = v1; nt[s2] = v2
+                    if frozenset(nt) in ex:
+                        continue
+                    np_ = math.dist(vs[nt[0]], vs[nt[1]]) + math.dist(vs[nt[1]], vs[nt[2]]) + math.dist(vs[nt[2]], vs[nt[0]])
+                    if np_ >= cur_p * 0.70:
+                        continue
+                    n = norm(cross(sub(vs[nt[1]], vs[nt[0]]), sub(vs[nt[2]], vs[nt[0]])))
+                    nd = sum(
+                        n[0] * an[0] + n[1] * an[1] + n[2] * an[2]
+                        for u, v in ((nt[0], nt[1]), (nt[1], nt[2]), (nt[2], nt[0]))
+                        for an in enrm[(v, u)]
+                    )
+                    if nd > 1.5:
+                        key = (nd, -np_)
+                        if best is None or key > best[0]:
+                            best = (key, nt)
+        if best is not None:
+            _, nt = best
+            for s in range(3):
+                if nt[s] != t[s]:
+                    write_slot(ti, s, nt[s], "tri_hole2")
+                    fixed += 1
+            tris[ti] = nt
+            dir_e, undir_e, enrm, ex, med, p90 = rebuild_stats()
+            need_dir0 = {(v, u) for (u, v), cnt in dir_e.items() if cnt > dir_e[(v, u)]}
+            need_by_u0 = defaultdict(set)
+            for u, v in need_dir0:
+                need_by_u0[u].add(v)
+
     # 3b & 3c. Single-index in-bounds corruption (burst-adjacent OR unshared long triangle)
     for ti, t in enumerate(tris):
         a, b, c = t
@@ -1945,7 +2011,8 @@ def repair_scripts(buf: bytearray, up_entries: list, clean_node_names: list[str]
                 break
 
 
-def repair_hgr_file(name: str, raw: bytes, all_tga: list[str], all_assets: list[str], lib_nodes: list[str]):
+def repair_hgr_file(name: str, raw: bytes, all_tga: list[str], all_assets: list[str], lib_nodes: list[str],
+                    prim_corpus: dict | None = None):
     buf = bytearray(raw)
     log = []
     warnings = []
@@ -2632,6 +2699,175 @@ def repair_hgr_file(name: str, raw: bytes, all_tga: list[str], all_assets: list[
                     buf[so:so + 16] = raw[so:so + 16]
                     patch_bytes(buf, so, maj_sb, log, f"prim[{sp}].posSB_sibling={struct.unpack_from('>f', maj_sb, 0)[0]:.5g}")
 
+    # Cross-file identical-geometry & identical-mesh-name posScaleBias repair:
+    # Recovers exact 16-byte posScaleBias for single-prim props shared across levels
+    # (e.g. score_level01 start_box, score_level02 start_cylinder, hypno_level04 icespikes_COL,
+    # hypno_level01 prim[18]). Strictly validated via bytes_can_corrupt_to; 0 FPs on all 16 clean .hgrs.
+    if prim_corpus is not None:
+        by_geom_key = prim_corpus["by_geom"]
+        by_name_key = prim_corpus["by_name"]
+        for pi, mat_off, mat, nfmt, sb_off in prim_mat_records:
+            if pi not in prim_geom_map:
+                continue
+            data_off, idx_off, vtx, idx, _ = prim_geom_map[pi]
+            raw_psb = raw[sb_off:sb_off + 16]
+            cur_psb = bytes(buf[sb_off:sb_off + 16])
+            blen = vtx * (10 if nfmt == 2 else 6) + idx * 2
+            repaired_xf = False
+            # (a) Identical (vtx, idx, nfmt) + >=92% matching geometry bytes
+            if blen >= 30:
+                geom = bytes(buf[data_off:data_off + blen])
+                step = max(1, blen // 400)
+                tot = len(range(0, blen, step))
+                cand_w = Counter()
+                for pfn, ppi, pis_paid, psb_b, pgeom in by_geom_key.get((vtx, idx, nfmt), []):
+                    if pfn == name and ppi == pi:
+                        continue
+                    if len(pgeom) != blen:
+                        continue
+                    eq = sum(1 for k in range(0, blen, step) if geom[k] == pgeom[k])
+                    if eq / tot >= 0.92:
+                        cand_w[psb_b] += 10 if not pis_paid else 1
+                if cand_w:
+                    best_sb, bw = cand_w.most_common(1)[0]
+                    my_w = cand_w.get(cur_psb, 0)
+                    if (best_sb != cur_psb and my_w == 0 and bw >= 2
+                            and bytes_can_corrupt_to(best_sb, raw_psb)
+                            and not bytes_can_corrupt_to(cur_psb, best_sb)):
+                        buf[sb_off:sb_off + 16] = raw_psb
+                        patch_bytes(buf, sb_off, best_sb, log,
+                                    f"prim[{pi}].posSB_xgeom={[round(x, 3) for x in struct.unpack('>4f', best_sb)]}")
+                        repaired_xf = True
+            # (b) Same mesh name with >=3 of 4 posScaleBias floats bit-exact (incl. scale)
+            if not repaired_xf and pi in prim_to_mesh:
+                mname = prim_to_mesh[pi][0]
+                cur_f4 = [cur_psb[k * 4:k * 4 + 4] for k in range(4)]
+                cand_w = Counter()
+                for pfn, ppi, pis_paid, psb_b in by_name_key.get(mname, []):
+                    if pfn == name and ppi == pi:
+                        continue
+                    pf4 = [psb_b[k * 4:k * 4 + 4] for k in range(4)]
+                    if pf4[0] != cur_f4[0]:
+                        continue
+                    same_cnt = sum(1 for k in range(4) if pf4[k] == cur_f4[k])
+                    if same_cnt >= 3:
+                        cand_w[psb_b] += 10 if not pis_paid else 1
+                if cand_w:
+                    best_sb, bw = cand_w.most_common(1)[0]
+                    my_w = cand_w.get(cur_psb, 0)
+                    if (best_sb != cur_psb and my_w == 0 and bw >= 1
+                            and bytes_can_corrupt_to(best_sb, raw_psb)
+                            and not bytes_can_corrupt_to(cur_psb, best_sb)):
+                        buf[sb_off:sb_off + 16] = raw_psb
+                        patch_bytes(buf, sb_off, best_sb, log,
+                                    f"prim[{pi}].posSB_xname({mname})={[round(x, 3) for x in struct.unpack('>4f', best_sb)]}")
+
+    # Co-located visual <-> collision mesh posScaleBias repair:
+    # When a collision mesh shares parent + local position (< 1.0) with a visual ground mesh
+    # and its AABB disagrees by >25% of extent (e.g. score_level01 hill03_col vs ground03),
+    # solve corrupted posScaleBias components via can_corrupt_to against the sibling's psb.
+    def prim_vmax(pi_idx):
+        po, _, vt, _, _ = prim_geom_map[pi_idx]
+        mx = [0, 0, 0]
+        for vi in range(vt):
+            vx, vy, vz = struct.unpack_from("<hhh", buf, po + vi * 6)
+            if vx > mx[0]: mx[0] = vx
+            if vy > mx[1]: mx[1] = vy
+            if vz > mx[2]: mx[2] = vz
+        return mx
+
+    def aabb_from_psb(psb_f, vmax):
+        sc = psb_f[0]
+        return [(psb_f[k + 1], psb_f[k + 1] + vmax[k] * sc) for k in range(3)]
+
+    def aabb_err(a1, a2):
+        return sum(abs(a1[k][0] - a2[k][0]) + abs(a1[k][1] - a2[k][1]) for k in range(3))
+
+    for i in range(len(mesh_prim_links)):
+        nd1, _, pidxs1 = mesh_prim_links[i]
+        if not pidxs1 or pidxs1[0] not in prim_geom_map or pidxs1[0] not in prim_sb_map:
+            continue
+        m1 = nd1["name"].decode("latin1")
+        pos1 = struct.unpack_from(">12f", buf, nd1["off"] + 2 + nd1["len"])
+        par1 = struct.unpack_from(">i", buf, nd1["par_off"])[0]
+        for j in range(i + 1, len(mesh_prim_links)):
+            nd2, _, pidxs2 = mesh_prim_links[j]
+            if not pidxs2 or pidxs2[0] not in prim_geom_map or pidxs2[0] not in prim_sb_map:
+                continue
+            par2 = struct.unpack_from(">i", buf, nd2["par_off"])[0]
+            if par1 != par2:
+                continue
+            pos2 = struct.unpack_from(">12f", buf, nd2["off"] + 2 + nd2["len"])
+            if math.dist((pos1[3], pos1[7], pos1[11]), (pos2[3], pos2[7], pos2[11])) >= 1.0:
+                continue
+            m2 = nd2["name"].decode("latin1")
+            c1 = "col" in m1.lower()
+            c2 = "col" in m2.lower()
+            if c1 == c2:
+                continue  # require one collision mesh and one visual mesh
+            p_col, p_vis = (pidxs1[0], pidxs2[0]) if c1 else (pidxs2[0], pidxs1[0])
+            col_name = m1 if c1 else m2
+            if prim_geom_map[p_col][2] < 30 or prim_geom_map[p_vis][2] < 30:
+                continue
+            so_c = prim_sb_map[p_col]
+            so_v = prim_sb_map[p_vis]
+            psb_c = list(struct.unpack_from(">4f", buf, so_c))
+            psb_v = list(struct.unpack_from(">4f", buf, so_v))
+            if not all(math.isfinite(x) for x in psb_v) or psb_v[0] <= 1e-4 or psb_v[0] > 100:
+                continue
+            vm_c = prim_vmax(p_col)
+            vm_v = prim_vmax(p_vis)
+            a_v = aabb_from_psb(psb_v, vm_v)
+            max_ext = max(a_v[k][1] - a_v[k][0] for k in range(3))
+            if max_ext < 200.0:
+                continue
+            cur_err = aabb_err(aabb_from_psb(psb_c, vm_c), a_v)
+            if cur_err <= 0.25 * max_ext:
+                continue
+            # Solve any corrupted component of col's psb against vis's psb
+            new_psb = list(psb_c)
+            new_bytes = bytearray(buf[so_c:so_c + 16])
+            for comp in range(4):
+                tol = abs(psb_v[comp]) * 0.03 if comp == 0 else max_ext * 0.05
+                if abs(psb_c[comp] - psb_v[comp]) <= tol:
+                    continue
+                cand = solve_f32_near(raw[so_c + comp * 4:so_c + (comp + 1) * 4], psb_v[comp], max_err=tol)
+                if cand is not None:
+                    new_bytes[comp * 4:(comp + 1) * 4] = cand
+                    new_psb[comp] = struct.unpack(">f", cand)[0]
+            new_err = aabb_err(aabb_from_psb(new_psb, vm_c), a_v)
+            if new_err < cur_err * 0.20 and new_err < 0.15 * max_ext:
+                for comp in range(4):
+                    nb = bytes(new_bytes[comp * 4:(comp + 1) * 4])
+                    if nb != bytes(buf[so_c + comp * 4:so_c + (comp + 1) * 4]):
+                        buf[so_c + comp * 4:so_c + (comp + 1) * 4] = raw[so_c + comp * 4:so_c + (comp + 1) * 4]
+                        patch_bytes(buf, so_c + comp * 4, nb, log,
+                                    f"prim[{p_col}]({col_name}).posSB_coloc[{comp}]={new_psb[comp]:.5g}")
+
+    # Standalone collapsed-scale posScaleBias repair:
+    # If a single-prim mesh's scale (psb[0]) was collapsed to <=1e-4 or >100 (e.g.
+    # mushroom_level02 node02_hidden01 = 5.2e-16), recover scale from vmax + negative biases.
+    for pi, _, _, _, so in prim_mat_records:
+        if pi not in prim_geom_map:
+            continue
+        psb_f = struct.unpack_from(">4f", buf, so)
+        if math.isfinite(psb_f[0]) and 1e-4 < psb_f[0] <= 100.0:
+            continue
+        vm = prim_vmax(pi)
+        ests = []
+        for k in range(3):
+            if math.isfinite(psb_f[k + 1]) and -1e5 < psb_f[k + 1] < -5.0 and vm[k] >= 4000:
+                ests.append(2.0 * abs(psb_f[k + 1]) / vm[k])
+        if not ests:
+            continue
+        target_sc = max(ests)
+        cand = solve_f32_near(raw[so:so + 4], target_sc, max_err=target_sc * 0.25)
+        if cand is not None:
+            fv = struct.unpack(">f", cand)[0]
+            if 1e-4 < fv <= 100.0:
+                buf[so:so + 4] = raw[so:so + 4]
+                patch_bytes(buf, so, cand, log, f"prim[{pi}].posSB_scale={fv:.5g}")
+
     # Mesh-level exact seam-twin vertex resolution (after sibling posScaleBias is exact!)
     total_spikes_fixed += repair_mesh_seam_twins(buf, raw, mesh_prim_links, prim_geom_map, prim_sb_map, log)
 
@@ -2841,6 +3077,52 @@ def repair_hgr_file(name: str, raw: bytes, all_tga: list[str], all_assets: list[
     return bytes(buf), log, warnings, total_faces_fixed, total_spikes_fixed, up_entries
 
 
+def harvest_prim_corpus(clean_hgrs: dict[str, bytes], pass1_paid: dict[str, bytes]) -> dict:
+    """Harvest clean + pass-1 repaired primitives across all HGRs for cross-file posScaleBias repair."""
+    by_geom = defaultdict(list)
+    by_name = defaultdict(list)
+
+    def add_file(fname: str, data: bytes, is_paid: bool):
+        spos = [data.find(struct.pack(">I", 0x12345600 + i)) for i in range(10)]
+        if any(x == -1 for x in spos):
+            return
+        p = spos[1] + 4
+        nprim = struct.unpack_from(">i", data, p)[0]; p += 4
+        prims = []
+        for pi in range(nprim):
+            vtx, idx = struct.unpack_from(">ii", data, p)
+            nfmt = data[p + 8]
+            q = p + 9
+            for _ in range(nfmt):
+                q += 2 + struct.unpack_from(">H", data, q)[0]
+                q += 2 + struct.unpack_from(">H", data, q)[0]
+            sb_off = q + 4
+            psb_b = data[sb_off:sb_off + 16]
+            vsize = vtx * (10 if nfmt == 2 else 6)
+            isize = idx * 2
+            geom = data[sb_off + 32:sb_off + 32 + vsize + isize]
+            prims.append((pi, vtx, idx, nfmt, psb_b, geom))
+            by_geom[(vtx, idx, nfmt)].append((fname, pi, is_paid, psb_b, geom))
+            p = sb_off + 32 + vsize + isize + 1 + data[sb_off + 32 + vsize + isize]
+        p = spos[2] + 4
+        nm = struct.unpack_from(">I", data, p)[0]; p += 4
+        for _ in range(nm):
+            nl = struct.unpack_from(">H", data, p)[0]; p += 2
+            mname = data[p:p + nl].decode("latin1", "replace"); p += nl + 48 + 8 + 4
+            pc = struct.unpack_from(">I", data, p)[0]; p += 4
+            pidxs = struct.unpack_from(f">{pc}I", data, p); p += 4 * pc
+            bc = struct.unpack_from(">I", data, p)[0]; p += 4 + bc * 52
+            for pi in pidxs:
+                if 0 <= pi < len(prims):
+                    by_name[mname].append((fname, pi, is_paid, prims[pi][4]))
+
+    for fn, d in clean_hgrs.items():
+        add_file(fn, d, False)
+    for fn, d in pass1_paid.items():
+        add_file(fn, d, True)
+    return {"by_geom": by_geom, "by_name": by_name}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sis", default="build/ngage-parts/part3_Game.sis")
@@ -2849,13 +3131,20 @@ def main():
     args = ap.parse_args()
 
     all_tga, all_assets, lib_nodes, clean_hgrs, paid_hgrs = load_sis_assets(args.sis)
+    # Pass 1: repair paid files individually so we can harvest clean primitive posScaleBias across the corpus.
+    pass1_paid = {}
+    for name in sorted(paid_hgrs):
+        rep1, _, _, _, _, _ = repair_hgr_file(name, paid_hgrs[name], all_tga, all_assets, lib_nodes)
+        pass1_paid[name] = bytes(rep1)
+    prim_corpus = harvest_prim_corpus(clean_hgrs, pass1_paid)
+
     total_fixes = 0
     total_faces = 0
     total_spikes = 0
     total_rem_lines = 0
     for name in sorted(paid_hgrs):
         rep, log, warnings, faces_fixed, spikes_fixed, up_entries = repair_hgr_file(
-            name, paid_hgrs[name], all_tga, all_assets, lib_nodes
+            name, paid_hgrs[name], all_tga, all_assets, lib_nodes, prim_corpus=prim_corpus
         )
         rem_lines = []
         for _, k, voff, vlen in up_entries:
