@@ -3724,6 +3724,37 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         }
     }
     if (aligned == 0x3B8A4u) { hle_load_scene = ctx->r[0]; hle_pump_total = 0; }
+    if (aligned == 0x0003E168u) {
+        /* Skip the offline "Submit score to N-Gage Arena?" prompt (Menu page 19)
+           after completing a bonus/score level: redirect page 18's SK_OK softkey
+           from cmd=40/targetPage=19 directly to cmd=3/targetPage=-1 (return to
+           worldmap, matching normal level complete page 17 and page 19's SK_NO).
+           Local high scores and settings.sav are already saved in GameFlowManager
+           at 0x32360 before page 18 is entered, and saved again on cmd=3. */
+        static uint32_t arena_skip_menu = 0;
+        uint32_t menu = ctx->r[0];
+        if (menu && menu != arena_skip_menu) {
+            uint32_t pages = guest_read32(menu + 0x74u);
+            if (pages >= HEAP_BASE && pages < HEAP_BASE + HEAP_SIZE - 23u * 4u) {
+                uint32_t page18 = guest_read32(pages + 18u * 4u);
+                if (page18 >= HEAP_BASE && page18 < HEAP_BASE + HEAP_SIZE - 0x90u &&
+                    guest_read32(page18 + 0x88u) == 18u) {
+                    uint32_t sk_arr = guest_read32(page18 + 0x50u);
+                    if (sk_arr >= HEAP_BASE && sk_arr < HEAP_BASE + HEAP_SIZE - 8u) {
+                        uint32_t sk0 = guest_read32(sk_arr);
+                        if (sk0 >= HEAP_BASE && sk0 < HEAP_BASE + HEAP_SIZE - 0x80u &&
+                            guest_read32(sk0 + 0x7Cu) == 7u &&
+                            guest_read32(sk0 + 0x10u) == 40u &&
+                            guest_read32(sk0 + 0x14u) == 19u) {
+                            guest_write32(sk0 + 0x10u, 3u);
+                            guest_write32(sk0 + 0x14u, 0xFFFFFFFFu);
+                            arena_skip_menu = menu;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (nga_any_lookup_trace()) {
     if (getenv("HLE_UNWIND_TRACE2")) {
         static uint32_t ring[32]; static unsigned ri;
