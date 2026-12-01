@@ -2821,6 +2821,8 @@ static void import_stub(Context *ctx) {
 #include "gles_renderer.h"
 
 static SDL_Window *nga_window;
+static SDL_Gamepad *nga_gamepad;
+static uint32_t nga_gp_stick_mask;
 static uint32_t nga_last_present;
 static int nga_window_failed;
 static void hle_ret_lr(Context *ctx);
@@ -3201,7 +3203,20 @@ static void nga_ensure_window(void) {
     if (!want_win && !want_hidden) return;
     if (!nga_window && !nga_window_failed) {
         nga_prefer_discrete_gpu();
-        if (!SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "sdl: init failed (%s), continuing headless\n", SDL_GetError()); nga_window_failed = 1; return; }
+        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { fprintf(stderr, "sdl: init failed (%s), continuing headless\n", SDL_GetError()); nga_window_failed = 1; return; }
+        {
+            int gcnt = 0;
+            SDL_JoystickID *gids = SDL_GetGamepads(&gcnt);
+            if (gids) {
+                for (int i = 0; i < gcnt && !nga_gamepad; i++) {
+                    nga_gamepad = SDL_OpenGamepad(gids[i]);
+                    if (nga_gamepad) {
+                        fprintf(stderr, "sdl: gamepad connected: %s\n", SDL_GetGamepadName(nga_gamepad));
+                    }
+                }
+                SDL_free(gids);
+            }
+        }
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
@@ -3268,25 +3283,43 @@ static uint32_t nga_scancode_to_ngi(SDL_Scancode sc) {
     }
 }
 
-/* On softkey-only Menu screens (e.g. Level Complete, Game Over) where there are
-   no selectable list items (cur_screen+0x60 == -1) and a Left Softkey ("Ok") is
-   present, map Enter directly to LSK (0x00001000) so Enter confirms cleanly. */
-static int nga_enter_should_press_lsk(void) {
+/* Helper: returns 1 when the active top scene is live 3D gameplay (GameScene),
+   0 when a Menu, WorldMap, PopupScene, or Cutscene is on top. */
+static int nga_in_gameplay(void) {
     uint32_t app = guest_read32(0x00400058u);
-    if (app < 0x20000000u || app >= 0x30000000u) return 0;
+    if (app < HEAP_BASE || app >= HEAP_BASE + HEAP_SIZE) return 0;
     uint32_t gfm = guest_read32(app + 0x270u);
-    if (gfm < 0x20000000u || gfm >= 0x30000000u) return 0;
+    if (gfm < HEAP_BASE || gfm >= HEAP_BASE + HEAP_SIZE) return 0;
     uint32_t nsc = guest_read32(gfm + 0x128u);
     uint32_t sarr = guest_read32(gfm + 0x124u);
-    if (nsc == 0 || sarr < 0x20000000u || sarr >= 0x30000000u) return 0;
+    if (nsc == 0 || sarr < HEAP_BASE || sarr >= HEAP_BASE + HEAP_SIZE) return 0;
     uint32_t top = guest_read32(sarr + (nsc - 1u) * 4u);
+    uint32_t game_sc = guest_read32(gfm + 0x13Cu);
+    return (top != 0u && top == game_sc);
+}
+
+/* On softkey-only Menu screens (e.g. Level Complete, Game Over) or PopupScene
+   tutorials where there are no selectable list items and a Left Softkey ("Ok")
+   is present, map Enter / Gamepad A directly to LSK (0x00001000) so it confirms. */
+static int nga_enter_should_press_lsk(void) {
+    uint32_t app = guest_read32(0x00400058u);
+    if (app < HEAP_BASE || app >= HEAP_BASE + HEAP_SIZE) return 0;
+    uint32_t gfm = guest_read32(app + 0x270u);
+    if (gfm < HEAP_BASE || gfm >= HEAP_BASE + HEAP_SIZE) return 0;
+    uint32_t nsc = guest_read32(gfm + 0x128u);
+    uint32_t sarr = guest_read32(gfm + 0x124u);
+    if (nsc == 0 || sarr < HEAP_BASE || sarr >= HEAP_BASE + HEAP_SIZE) return 0;
+    uint32_t top = guest_read32(sarr + (nsc - 1u) * 4u);
+    if (!top) return 0;
+    /* PopupScene (vtbl 0xEFDC8): always confirm with LSK ("Ok"). */
+    if (top >= HEAP_BASE && top < HEAP_BASE + HEAP_SIZE && guest_read32(top) == 0x000EFDC8u) return 1;
     uint32_t menu_sc = guest_read32(gfm + 0x140u);
-    if (!top || top != menu_sc) return 0;
+    if (top != menu_sc) return 0;
     uint32_t cur_scr = guest_read32(menu_sc + 0x80u);
-    if (cur_scr < 0x20000000u || cur_scr >= 0x30000000u) return 0;
+    if (cur_scr < HEAP_BASE || cur_scr >= HEAP_BASE + HEAP_SIZE) return 0;
     if ((int32_t)guest_read32(cur_scr + 0x60u) != -1) return 0;
     uint32_t sk_arr = guest_read32(cur_scr + 0x50u);
-    if (sk_arr < 0x20000000u || sk_arr >= 0x30000000u) return 0;
+    if (sk_arr < HEAP_BASE || sk_arr >= HEAP_BASE + HEAP_SIZE) return 0;
     return guest_read32(sk_arr) != 0u;
 }
 
@@ -3562,27 +3595,110 @@ static void nga_poll_events(Context *ctx) {
             nga_sync_window_size();
             continue;
         }
+        if (ev.type == SDL_EVENT_GAMEPAD_ADDED) {
+            if (!nga_gamepad) {
+                nga_gamepad = SDL_OpenGamepad(ev.gdevice.which);
+                if (nga_gamepad) fprintf(stderr, "sdl: gamepad connected: %s\n", SDL_GetGamepadName(nga_gamepad));
+            }
+            continue;
+        }
+        if (ev.type == SDL_EVENT_GAMEPAD_REMOVED) {
+            if (nga_gamepad && SDL_GetGamepadID(nga_gamepad) == ev.gdevice.which) {
+                fprintf(stderr, "sdl: gamepad disconnected\n");
+                SDL_CloseGamepad(nga_gamepad);
+                nga_gamepad = NULL;
+                if (nga_gp_stick_mask) {
+                    for (uint32_t bit = 0x00020000u; bit <= 0x00100000u; bit <<= 1) {
+                        if (nga_gp_stick_mask & bit) nga_send_key(ctx, bit, 0);
+                    }
+                    nga_gp_stick_mask = 0;
+                }
+            }
+            continue;
+        }
         if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_TAB) {
+            nga_menu_open = !nga_menu_open;
+            continue;
+        }
+        if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && ev.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) {
             nga_menu_open = !nga_menu_open;
             continue;
         }
         if (nga_menu_open) continue;
         if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
-            static uint32_t enter_active_key = 0;
             uint32_t k = nga_scancode_to_ngi(ev.key.scancode);
-            if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER) {
-                k = nga_enter_should_press_lsk() ? 0x00001000u : 0x00010000u;
-                enter_active_key = k;
+            if (ev.key.scancode == SDL_SCANCODE_ESCAPE) {
+                /* Escape pauses during live gameplay (LSK), and goes Back/Resume in menus (RSK). */
+                k = nga_in_gameplay() ? 0x00001000u : 0x00002000u;
+            } else if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER) {
+                /* Enter confirms menus/popups/worldmap, but does NOT pause during live gameplay. */
+                if (nga_in_gameplay()) k = 0u;
+                else k = nga_enter_should_press_lsk() ? 0x00001000u : 0x00010000u;
             }
             if (k) nga_send_key(ctx, k, 1);
-            (void)enter_active_key;
         } else if (ev.type == SDL_EVENT_KEY_UP) {
             uint32_t k = nga_scancode_to_ngi(ev.key.scancode);
-            if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER) {
+            if (ev.key.scancode == SDL_SCANCODE_ESCAPE) {
+                nga_send_key(ctx, 0x00001000u, 0);
+                nga_send_key(ctx, 0x00002000u, 0);
+            } else if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER) {
                 nga_send_key(ctx, 0x00010000u, 0);
                 nga_send_key(ctx, 0x00001000u, 0);
             } else if (k) {
                 nga_send_key(ctx, k, 0);
+            }
+        } else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || ev.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+            int down = (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
+            uint8_t btn = ev.gbutton.button;
+            if (btn == SDL_GAMEPAD_BUTTON_DPAD_UP) nga_send_key(ctx, 0x00020000u, down);
+            else if (btn == SDL_GAMEPAD_BUTTON_DPAD_DOWN) nga_send_key(ctx, 0x00040000u, down);
+            else if (btn == SDL_GAMEPAD_BUTTON_DPAD_LEFT) nga_send_key(ctx, 0x00080000u, down);
+            else if (btn == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) nga_send_key(ctx, 0x00100000u, down);
+            else if (btn == SDL_GAMEPAD_BUTTON_SOUTH) { /* A / Cross */
+                if (down) {
+                    uint32_t k = nga_in_gameplay() ? 0x01000000u : (nga_enter_should_press_lsk() ? 0x00001000u : 0x00010000u);
+                    nga_send_key(ctx, k, 1);
+                } else {
+                    nga_send_key(ctx, 0x01000000u, 0);
+                    nga_send_key(ctx, 0x00010000u, 0);
+                    nga_send_key(ctx, 0x00001000u, 0);
+                }
+            } else if (btn == SDL_GAMEPAD_BUTTON_EAST) { /* B / Circle */
+                if (down) {
+                    nga_send_key(ctx, nga_in_gameplay() ? 0x02000000u : 0x00002000u, 1);
+                } else {
+                    nga_send_key(ctx, 0x02000000u, 0);
+                    nga_send_key(ctx, 0x00002000u, 0);
+                }
+            } else if (btn == SDL_GAMEPAD_BUTTON_WEST || btn == SDL_GAMEPAD_BUTTON_NORTH ||
+                       btn == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) { /* X / Y / RB -> Change Form */
+                nga_send_key(ctx, 0x02000000u, down);
+            } else if (btn == SDL_GAMEPAD_BUTTON_START) { /* Start -> Pause / Resume */
+                if (down) {
+                    nga_send_key(ctx, nga_in_gameplay() ? 0x00001000u : 0x00002000u, 1);
+                } else {
+                    nga_send_key(ctx, 0x00001000u, 0);
+                    nga_send_key(ctx, 0x00002000u, 0);
+                }
+            }
+        } else if (ev.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+            const int dz = 12000;
+            uint32_t new_mask = nga_gp_stick_mask;
+            if (ev.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
+                new_mask &= ~(0x00080000u | 0x00100000u);
+                if (ev.gaxis.value < -dz) new_mask |= 0x00080000u;
+                else if (ev.gaxis.value > dz) new_mask |= 0x00100000u;
+            } else if (ev.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
+                new_mask &= ~(0x00020000u | 0x00040000u);
+                if (ev.gaxis.value < -dz) new_mask |= 0x00020000u;
+                else if (ev.gaxis.value > dz) new_mask |= 0x00040000u;
+            }
+            uint32_t diff = new_mask ^ nga_gp_stick_mask;
+            if (diff) {
+                for (uint32_t bit = 0x00020000u; bit <= 0x00100000u; bit <<= 1) {
+                    if (diff & bit) nga_send_key(ctx, bit, (new_mask & bit) != 0);
+                }
+                nga_gp_stick_mask = new_mask;
             }
         }
     }
@@ -3641,6 +3757,19 @@ static void nga_present(Context *ctx) {
                     } else if (sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_A) {
                         nga_menu_adjust(ctx, -1);
                     } else if (sc == SDL_SCANCODE_RIGHT || sc == SDL_SCANCODE_D || sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
+                        nga_menu_adjust(ctx, 1);
+                    }
+                } else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                    uint8_t btn = ev.gbutton.button;
+                    if (btn == SDL_GAMEPAD_BUTTON_BACK || btn == SDL_GAMEPAD_BUTTON_EAST) {
+                        nga_menu_open = 0;
+                    } else if (btn == SDL_GAMEPAD_BUTTON_DPAD_UP) {
+                        nga_menu_cursor = (nga_menu_cursor + 9) % 10;
+                    } else if (btn == SDL_GAMEPAD_BUTTON_DPAD_DOWN) {
+                        nga_menu_cursor = (nga_menu_cursor + 1) % 10;
+                    } else if (btn == SDL_GAMEPAD_BUTTON_DPAD_LEFT) {
+                        nga_menu_adjust(ctx, -1);
+                    } else if (btn == SDL_GAMEPAD_BUTTON_DPAD_RIGHT || btn == SDL_GAMEPAD_BUTTON_SOUTH) {
                         nga_menu_adjust(ctx, 1);
                     }
                 }
@@ -3815,6 +3944,43 @@ static Code host_lookup(Context *ctx, uint32_t address) {
                             guest_read32(sk0 + 0x14u) == 19u) {
                             guest_write32(sk0 + 0x10u, 3u);
                             guest_write32(sk0 + 0x14u, 0xFFFFFFFFu);
+                            /* Also remove offline "N-Gage" item (locId=17, cmd=47) from
+                               Main Menu (page 0) and In-Game Pause Menu (page 22). */
+                            static const uint32_t ng_pages[2] = { 0u, 22u };
+                            for (int pi = 0; pi < 2; pi++) {
+                                uint32_t pg = guest_read32(pages + ng_pages[pi] * 4u);
+                                if (pg < HEAP_BASE || pg >= HEAP_BASE + HEAP_SIZE - 0x90u) continue;
+                                uint32_t arr = guest_read32(pg + 0x44u);
+                                uint32_t cnt = guest_read32(pg + 0x48u);
+                                if (arr < HEAP_BASE || arr >= HEAP_BASE + HEAP_SIZE || cnt > 32u) continue;
+                                uint32_t widx = 0;
+                                uint32_t removed_y14 = 0, removed_y2c = 0;
+                                int removed_any = 0;
+                                for (uint32_t j = 0; j < cnt; j++) {
+                                    uint32_t it = guest_read32(arr + j * 4u);
+                                    if (it >= HEAP_BASE && it < HEAP_BASE + HEAP_SIZE - 0x80u &&
+                                        guest_read32(it + 0x10u) == 47u &&
+                                        guest_read32(it + 0x7Cu) == 17u) {
+                                        removed_y14 = guest_read32(it + 0x14u);
+                                        removed_y2c = guest_read32(it + 0x2Cu);
+                                        removed_any = 1;
+                                        continue;
+                                    }
+                                    if (widx != j) {
+                                        guest_write32(arr + widx * 4u, it);
+                                        if (removed_any && it >= HEAP_BASE && it < HEAP_BASE + HEAP_SIZE - 0x80u) {
+                                            uint32_t cur_y14 = guest_read32(it + 0x14u);
+                                            uint32_t cur_y2c = guest_read32(it + 0x2Cu);
+                                            guest_write32(it + 0x14u, removed_y14);
+                                            guest_write32(it + 0x2Cu, removed_y2c);
+                                            removed_y14 = cur_y14;
+                                            removed_y2c = cur_y2c;
+                                        }
+                                    }
+                                    widx++;
+                                }
+                                if (widx != cnt) guest_write32(pg + 0x48u, widx);
+                            }
                             arena_skip_menu = menu;
                         }
                     }
