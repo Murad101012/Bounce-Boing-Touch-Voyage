@@ -1087,7 +1087,16 @@ static void call_save_file_close(Context *ctx) {
     ctx->r[0] = 0;
 }
 static void nga_audio_ensure(void) {
-    if (nga_sdl_audio || nga_sdl_audio_failed) return;
+    static int mute_env_checked = 0;
+    if (!mute_env_checked) {
+        mute_env_checked = 1;
+        const char *me = getenv("NGA_MUTE");
+        const char *hg = getenv("NGA_HEADLESS_GLES");
+        if ((me && me[0] && me[0] != '0') || (hg && hg[0] && hg[0] != '0')) {
+            nga_audio_muted = 1;
+        }
+    }
+    if (nga_audio_muted || nga_sdl_audio || nga_sdl_audio_failed) return;
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         fprintf(stderr, "sdl-audio: init failed (%s), continuing muted\n", SDL_GetError());
         nga_sdl_audio_failed = 1;
@@ -3340,6 +3349,7 @@ static void nga_menu_adjust(Context *ctx, int dir) {
         break;
     case 7:
         nga_audio_muted = !nga_audio_muted;
+        if (!nga_audio_muted && !nga_sdl_audio) nga_audio_ensure();
         if (nga_sdl_audio) {
             if (nga_audio_muted) SDL_PauseAudioStreamDevice(nga_sdl_audio);
             else if (nga_audio_playing) SDL_ResumeAudioStreamDevice(nga_sdl_audio);

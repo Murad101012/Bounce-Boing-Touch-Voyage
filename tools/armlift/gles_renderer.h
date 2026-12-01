@@ -199,10 +199,18 @@ static void gles_recreate_fbo(uint32_t w, uint32_t h) {
 
     glGenRenderbuffers(1, &gles_fbo_depth);
     glBindRenderbuffer(GL_RENDERBUFFER, gles_fbo_depth);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, (GLsizei)w, (GLsizei)h);
+#ifndef GL_DEPTH_COMPONENT24_OES
+#define GL_DEPTH_COMPONENT24_OES 0x81A6
+#endif
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24_OES, (GLsizei)w, (GLsizei)h);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, gles_fbo_depth);
 
     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (st != GL_FRAMEBUFFER_COMPLETE) {
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, (GLsizei)w, (GLsizei)h);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, gles_fbo_depth);
+        st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    }
     if (st != GL_FRAMEBUFFER_COMPLETE) {
         fprintf(stderr, "gles: FBO incomplete (0x%X)\n", st);
     }
@@ -403,7 +411,15 @@ static void gles_flush_batch(void) {
         glDisable(GL_DEPTH_TEST);
     }
     glDepthMask((f & 0x2u) ? GL_TRUE : GL_FALSE);
-    glDisable(GL_CULL_FACE);
+    /* NRenderer16 flag 0x400 = two-sided (CULL_NONE); when clear, all 12
+       NRenderer16 rasterizers cull back-facing (CW in OpenGL NDC) triangles. */
+    if (f & 0x400u) {
+        glDisable(GL_CULL_FACE);
+    } else {
+        glEnable(GL_CULL_FACE);
+        glFrontFace(GL_CCW);
+        glCullFace(GL_BACK);
+    }
 
     float src_alpha = 1.0f;
     if (f & 0x8000u) {
@@ -462,15 +478,16 @@ static void gles_flush_batch(void) {
 }
 
 static uint32_t gles_hash_tex(Context *ctx, uint32_t tex_data, uint32_t palette, uint32_t tw, uint32_t th, int is_8bit) {
-    uint32_t h = 2166136261u;
+    uint32_t h = 2166136261u ^ tw ^ (th << 10) ^ ((uint32_t)is_8bit << 20);
+    h *= 16777619u;
     uint32_t nbytes = tw * th * (is_8bit ? 1u : 2u);
-    uint32_t step = nbytes > 64u ? (nbytes / 64u) : 1u;
+    uint32_t step = nbytes > 256u ? (nbytes / 256u) : 1u;
     for (uint32_t i = 0; i < nbytes; i += step) {
         h ^= host_read8(ctx, tex_data + i);
         h *= 16777619u;
     }
     if (is_8bit && palette) {
-        for (uint32_t i = 0; i < 512u; i += 16u) {
+        for (uint32_t i = 0; i < 512u; i += 8u) {
             h ^= host_read8(ctx, palette + i);
             h *= 16777619u;
         }
@@ -664,16 +681,22 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
         uint32_t pal = guest_read32(nr + 0x18u);
         uint32_t tdata = guest_read32(nr + 0x1Cu);
         uint32_t tinfo = guest_read32(nr + 0x28u);
-        uint32_t tw = 1u << (tinfo & 0xFFu);
-        uint32_t th = 1u << ((tinfo >> 8) & 0xFFu);
+        uint32_t tw = 1u << (tinfo & 0x7Fu);
+        uint32_t th = 1u << ((tinfo >> 8) & 0x7Fu);
         gl_tex = gles_get_texture(ctx, tdata, pal, tw, th, is_8bit, (flags & 0x20u) != 0);
+    }
+
+    /* Read live N3D perspective flag (n3d+0x80 bit 0x40) rather than relying on cached state. */
+    int live_persp = gles_n3d_persp;
+    if (gles_n3d_obj >= 0x20000000u && gles_n3d_obj < 0x30000000u) {
+        live_persp = (guest_read32(gles_n3d_obj + 0x80u) & 0x40u) != 0;
     }
 
     /* Mask out non-batch-breaking bits (indirect vertex flag 0x800, dither 0x4000, smooth 0x2000, light bits handled per-vertex). */
     int has_tex  = (flags & 0x10u) != 0;
     int has_lit  = (flags & 0x1000u) != 0;
     uint32_t eff_tex_env = (has_lit && has_tex) ? tex_env : 0u;
-    uint32_t state_flags = flags & (0x1u | 0x2u | 0x10u | 0x20u | 0x8000u);
+    uint32_t state_flags = flags & (0x1u | 0x2u | 0x10u | 0x20u | 0x400u | 0x8000u);
     if (!gles_state.valid ||
         gles_state.tex != gl_tex ||
         gles_state.flags != state_flags ||
@@ -702,6 +725,7 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
     int rgb_lit  = (flags & 0x10000u) != 0;
     int smooth   = (flags & 0x2000u) != 0;
     int has_z    = (flags & 0x1u) != 0;
+    uint32_t vstride = (has_tex && !has_lit) ? (has_z ? 12u : 8u) : 16u;
 
     for (uint32_t t = 0; t < count; t++) {
         if (gles_vert_count + 3 > GLES_MAX_VERTS) gles_flush_batch();
@@ -713,10 +737,10 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
             va[1] = guest_read32(base + 4u);
             va[2] = guest_read32(base + 8u);
         } else {
-            uint32_t base = tris + t * 48u;
+            uint32_t base = tris + t * (vstride * 3u);
             va[0] = base + 0u;
-            va[1] = base + 16u;
-            va[2] = base + 32u;
+            va[1] = base + vstride;
+            va[2] = base + vstride * 2u;
         }
         if (!va[0] || !va[1] || !va[2]) continue;
 
@@ -770,6 +794,23 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
             cb[0] = cb[1] = cb[2] = flat_b;
         }
 
+        /* Ensure all 3 vertices of a triangle use a consistent projection path so
+           we never mix w_clip = vz with w_clip = 1.0f within the same triangle. */
+        int use_view_proj = 0;
+        float tvx[3], tvy[3], tvz[3];
+        if (gles_persp_fix && indirect && live_persp && gles_vp_focal > 1.0f) {
+            use_view_proj = 1;
+            float ox = gles_cam_err_valid ? gles_obj_err[0] : 0.0f;
+            float oy = gles_cam_err_valid ? gles_obj_err[1] : 0.0f;
+            float oz = gles_cam_err_valid ? gles_obj_err[2] : 0.0f;
+            for (int k = 0; k < 3; k++) {
+                tvx[k] = (float)(int32_t)guest_read32(va[k] + 0x14u) + ox;
+                tvy[k] = (float)(int32_t)guest_read32(va[k] + 0x18u) + oy;
+                tvz[k] = (float)(int32_t)guest_read32(va[k] + 0x1Cu) + oz;
+                if (tvz[k] <= 1.0f) { use_view_proj = 0; break; }
+            }
+        }
+
         for (int k = 0; k < 3; k++) {
             uint32_t vxy = guest_read32(va[k] + 0u);
             int16_t sx = (int16_t)(vxy >> 16);
@@ -783,45 +824,38 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
                 float d = (float)vz_buf / 16777215.0f;
                 z_ndc = 2.0f * d - 1.0f;
             }
-            if (gles_persp_fix && indirect && gles_n3d_persp && gles_vp_focal > 1.0f) {
+            if (use_view_proj) {
                 /* Indirect N3D vertices carry exact 32-bit view-space (vx, vy, vz)
                    at offsets +0x14/+0x18/+0x1C (both unclipped and clipped).
                    Projecting directly in IEEE-754 float with sub-unit matrix error
                    compensation gives exact perspective-correct UVs (w_clip = vz)
                    and infinite subpixel precision without int16 clamping or CPU
                    triangle subdivision. */
-                int32_t ivx = (int32_t)guest_read32(va[k] + 0x14u);
-                int32_t ivy = (int32_t)guest_read32(va[k] + 0x18u);
-                int32_t ivz = (int32_t)guest_read32(va[k] + 0x1Cu);
-                float vx = (float)ivx + (gles_cam_err_valid ? gles_obj_err[0] : 0.0f);
-                float vy = (float)ivy + (gles_cam_err_valid ? gles_obj_err[1] : 0.0f);
-                float vz = (float)ivz + (gles_cam_err_valid ? gles_obj_err[2] : 0.0f);
-                if (vz > 1.0f) {
-                    sx_f = gles_vp_cx - gles_vp_focal * (vx / vz);
-                    sy_f = gles_vp_cy - gles_vp_focal * (vy / vz);
-                    w_clip = vz;
-                    if (has_z && gles_far_p > gles_near_p) {
-                        /* True hyperbolic depth directly from exact view-space vz
-                           (avoids 16-bit vz_buf quantization & the +0x7F bias offset
-                           baked into NRenderer16's z_buf), plus live signed Z-bias
-                           from n3d+0x86 (stored as bias + 0x7F). */
-                        float z_eff = vz;
-                        if (gles_n3d_obj) {
-                            uint8_t raw_zb = host_read8(ctx, gles_n3d_obj + 0x86u);
-                            if (raw_zb != 0 && raw_zb != 0x7Fu) {
-                                int32_t zb = (int32_t)raw_zb - 0x7F;
-                                z_eff += (float)zb * ((gles_far_p - gles_near_p) / 65535.0f);
-                            }
+                float vx = tvx[k], vy = tvy[k], vz = tvz[k];
+                sx_f = gles_vp_cx - gles_vp_focal * (vx / vz);
+                sy_f = gles_vp_cy - gles_vp_focal * (vy / vz);
+                w_clip = vz;
+                if (has_z && gles_far_p > gles_near_p) {
+                    /* True hyperbolic depth directly from exact view-space vz
+                       (avoids 16-bit vz_buf quantization & the +0x7F bias offset
+                       baked into NRenderer16's z_buf), plus live signed Z-bias
+                       from n3d+0x86 (stored as bias + 0x7F). */
+                    float z_eff = vz;
+                    if (gles_n3d_obj) {
+                        uint8_t raw_zb = host_read8(ctx, gles_n3d_obj + 0x86u);
+                        if (raw_zb != 0 && raw_zb != 0x7Fu) {
+                            int32_t zb = (int32_t)raw_zb - 0x7F;
+                            z_eff += (float)zb * ((gles_far_p - gles_near_p) / 65535.0f);
                         }
-                        if (z_eff < gles_near_p) z_eff = gles_near_p;
-                        if (z_eff > gles_far_p) z_eff = gles_far_p;
-                        float inv_range = 1.0f / (gles_far_p - gles_near_p);
-                        float A = (gles_far_p + gles_near_p) * inv_range;
-                        float B = (-2.0f * gles_far_p * gles_near_p) * inv_range;
-                        z_ndc = (A * z_eff + B) / z_eff;
                     }
+                    if (z_eff < gles_near_p) z_eff = gles_near_p;
+                    if (z_eff > gles_far_p) z_eff = gles_far_p;
+                    float inv_range = 1.0f / (gles_far_p - gles_near_p);
+                    float A = (gles_far_p + gles_near_p) * inv_range;
+                    float B = (-2.0f * gles_far_p * gles_near_p) * inv_range;
+                    z_ndc = (A * z_eff + B) / z_eff;
                 }
-            } else if (has_z && gles_persp_fix) {
+            } else if (has_z && gles_persp_fix && live_persp) {
                 uint32_t vz_buf = guest_read32(va[k] + 8u) & 0xFFFFFFu;
                 float d = (float)vz_buf / 16777215.0f;
                 w_clip = gles_near_p + d * (gles_far_p - gles_near_p);
