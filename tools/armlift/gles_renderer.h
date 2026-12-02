@@ -944,6 +944,199 @@ static void gles_ui_flush(void) {
     gles_ui_count = 0;
 }
 
+#ifdef __ANDROID__
+/* Procedural anti-aliased SDF icon atlas (512x256 = 8 cells of 128x128) for sleek
+   white/transparent/black Android virtual controls (analog rings, knobs, jump arrow,
+   form swap arrows, pause bars, gyro crosshair, edge chevrons). */
+static GLuint gles_touch_icon_tex = 0;
+
+static float gles_sd_seg(float px, float py, float ax, float ay, float bx, float by) {
+    float pax = px - ax, pay = py - ay, bax = bx - ax, bay = by - ay;
+    float h = (pax * bax + pay * bay) / (bax * bax + bay * bay + 1e-6f);
+    if (h < 0.0f) h = 0.0f;
+    if (h > 1.0f) h = 1.0f;
+    float dx = pax - bax * h, dy = pay - bay * h;
+    return sqrtf(dx * dx + dy * dy);
+}
+
+static float gles_smooth_edge(float d, float w) {
+    float t = (w - d) / (2.0f * w);
+    if (t < 0.0f) return 0.0f;
+    if (t > 1.0f) return 1.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static void gles_blend_px(uint8_t *dst, float r, float g, float b, float a) {
+    if (a <= 0.001f) return;
+    float da = dst[3] / 255.0f;
+    float oa = a + da * (1.0f - a);
+    if (oa <= 0.001f) return;
+    float dr = dst[0] / 255.0f, dg = dst[1] / 255.0f, db = dst[2] / 255.0f;
+    float or_ = (r * a + dr * da * (1.0f - a)) / oa;
+    float og  = (g * a + dg * da * (1.0f - a)) / oa;
+    float ob  = (b * a + db * da * (1.0f - a)) / oa;
+    dst[0] = (uint8_t)(or_ * 255.0f + 0.5f);
+    dst[1] = (uint8_t)(og  * 255.0f + 0.5f);
+    dst[2] = (uint8_t)(ob  * 255.0f + 0.5f);
+    dst[3] = (uint8_t)(oa  * 255.0f + 0.5f);
+}
+
+static void gles_ensure_touch_icons(void) {
+    if (gles_touch_icon_tex) return;
+    const int CW = 128, CH = 128, AW = 512, AH = 256;
+    uint8_t *rgba = (uint8_t *)calloc((size_t)AW * (size_t)AH * 4u, 1);
+    if (!rgba) return;
+    const float aa = 0.018f;
+
+    for (int cell = 0; cell < 8; cell++) {
+        int ox = (cell % 4) * CW, oy = (cell / 4) * CH;
+        for (int py = 0; py < CH; py++) {
+            float y = ((float)py + 0.5f) / (float)CH * 2.0f - 1.0f; /* -1 top .. +1 bottom */
+            for (int px = 0; px < CW; px++) {
+                float x = ((float)px + 0.5f) / (float)CW * 2.0f - 1.0f;
+                float r = sqrtf(x * x + y * y);
+                uint8_t *dst = &rgba[((oy + py) * AW + (ox + px)) * 4];
+
+                if (cell == 0) {
+                    /* Analog Base Ring: dark glass interior + sleek white outer ring + 4 subtle dir dots */
+                    float fill = gles_smooth_edge(r - 0.88f, aa);
+                    gles_blend_px(dst, 0.0f, 0.0f, 0.0f, fill * 0.24f);
+                    float rim_blk = gles_smooth_edge(fabsf(r - 0.88f) - 0.055f, aa);
+                    gles_blend_px(dst, 0.0f, 0.0f, 0.0f, rim_blk * 0.40f);
+                    float rim_wht = gles_smooth_edge(fabsf(r - 0.88f) - 0.028f, aa);
+                    gles_blend_px(dst, 1.0f, 1.0f, 1.0f, rim_wht * 0.78f);
+                    /* 4 subtle directional pips (N/S/E/W) */
+                    float ddot = fminf(fminf(sqrtf(x*x + (y+0.64f)*(y+0.64f)),
+                                             sqrtf(x*x + (y-0.64f)*(y-0.64f))),
+                                       fminf(sqrtf((x+0.64f)*(x+0.64f) + y*y),
+                                             sqrtf((x-0.64f)*(x-0.64f) + y*y)));
+                    float pip = gles_smooth_edge(ddot - 0.045f, aa);
+                    gles_blend_px(dst, 1.0f, 1.0f, 1.0f, pip * 0.45f);
+                } else if (cell == 1) {
+                    /* Analog Thumb Knob: soft drop shadow + frosted white circle + subtle inner ring */
+                    float sh = gles_smooth_edge(r - 0.86f, 0.08f);
+                    gles_blend_px(dst, 0.0f, 0.0f, 0.0f, sh * 0.42f);
+                    float body = gles_smooth_edge(r - 0.76f, aa);
+                    gles_blend_px(dst, 1.0f, 1.0f, 1.0f, body * 0.78f);
+                    float inner = gles_smooth_edge(fabsf(r - 0.56f) - 0.025f, aa);
+                    gles_blend_px(dst, 0.0f, 0.0f, 0.0f, inner * 0.16f);
+                } else if (cell == 2) {
+                    /* Horizontal Rotate Track Pill with < > chevrons */
+                    float dpill = gles_sd_seg(x, y, -0.45f, 0.0f, 0.45f, 0.0f) - 0.44f;
+                    gles_blend_px(dst, 0.0f, 0.0f, 0.0f, gles_smooth_edge(dpill, aa) * 0.28f);
+                    gles_blend_px(dst, 0.0f, 0.0f, 0.0f, gles_smooth_edge(fabsf(dpill) - 0.045f, aa) * 0.35f);
+                    gles_blend_px(dst, 1.0f, 1.0f, 1.0f, gles_smooth_edge(fabsf(dpill) - 0.022f, aa) * 0.75f);
+                    float dl = fminf(gles_sd_seg(x, y, -0.52f, -0.17f, -0.68f, 0.0f),
+                                     gles_sd_seg(x, y, -0.68f,  0.0f, -0.52f, 0.17f));
+                    float dr = fminf(gles_sd_seg(x, y,  0.52f, -0.17f,  0.68f, 0.0f),
+                                     gles_sd_seg(x, y,  0.68f,  0.0f,  0.52f, 0.17f));
+                    float chev = fminf(dl, dr);
+                    gles_blend_px(dst, 0.0f, 0.0f, 0.0f, gles_smooth_edge(chev - 0.065f, aa) * 0.40f);
+                    gles_blend_px(dst, 1.0f, 1.0f, 1.0f, gles_smooth_edge(chev - 0.036f, aa) * 0.85f);
+                } else if (cell == 3 || cell == 4 || cell == 5 || cell == 6) {
+                    /* Circular Glass Button Base (shared by Jump, Form, Pause, Recenter) */
+                    gles_blend_px(dst, 0.0f, 0.0f, 0.0f, gles_smooth_edge(r - 0.86f, aa) * 0.30f);
+                    gles_blend_px(dst, 0.0f, 0.0f, 0.0f, gles_smooth_edge(fabsf(r - 0.86f) - 0.055f, aa) * 0.42f);
+                    gles_blend_px(dst, 1.0f, 1.0f, 1.0f, gles_smooth_edge(fabsf(r - 0.86f) - 0.028f, aa) * 0.82f);
+                    float dsym = 10.0f;
+                    if (cell == 3) {
+                        /* JUMP: sleek upward double chevron / arrow */
+                        float c1 = fminf(gles_sd_seg(x, y, -0.34f,  0.04f, 0.0f, -0.32f),
+                                         gles_sd_seg(x, y,  0.0f,  -0.32f, 0.34f, 0.04f));
+                        float c2 = fminf(gles_sd_seg(x, y, -0.26f,  0.34f, 0.0f,  0.06f),
+                                         gles_sd_seg(x, y,  0.0f,   0.06f, 0.26f, 0.34f));
+                        dsym = fminf(c1, c2);
+                    } else if (cell == 4) {
+                        /* FORM: circular morph/swap arrows (ring with gaps + arrowheads) */
+                        float ang = atan2f(y, x);
+                        float darc = fabsf(r - 0.40f);
+                        int in_gap = (fabsf(ang) < 0.38f || fabsf(fabsf(ang) - 3.14159f) < 0.38f);
+                        if (!in_gap) dsym = fminf(dsym, darc);
+                        /* Top-right arrowhead & bottom-left arrowhead */
+                        dsym = fminf(dsym, gles_sd_seg(x, y,  0.37f, -0.14f,  0.22f, -0.24f));
+                        dsym = fminf(dsym, gles_sd_seg(x, y,  0.37f, -0.14f,  0.46f, -0.30f));
+                        dsym = fminf(dsym, gles_sd_seg(x, y, -0.37f,  0.14f, -0.22f,  0.24f));
+                        dsym = fminf(dsym, gles_sd_seg(x, y, -0.37f,  0.14f, -0.46f,  0.30f));
+                    } else if (cell == 5) {
+                        /* PAUSE: two crisp vertical rounded bars */
+                        dsym = fminf(gles_sd_seg(x, y, -0.22f, -0.32f, -0.22f, 0.32f),
+                                     gles_sd_seg(x, y,  0.22f, -0.32f,  0.22f, 0.32f));
+                    } else if (cell == 6) {
+                        /* GYRO RECENTER: crisp crosshair + center dot */
+                        dsym = fminf(fabsf(r - 0.38f), r - 0.06f);
+                        dsym = fminf(dsym, gles_sd_seg(x, y, -0.56f, 0.0f, -0.22f, 0.0f));
+                        dsym = fminf(dsym, gles_sd_seg(x, y,  0.22f, 0.0f,  0.56f, 0.0f));
+                        dsym = fminf(dsym, gles_sd_seg(x, y,  0.0f, -0.56f, 0.0f, -0.22f));
+                        dsym = fminf(dsym, gles_sd_seg(x, y,  0.0f,  0.22f, 0.0f,  0.56f));
+                    }
+                    float sw = (cell == 5) ? 0.085f : 0.055f;
+                    gles_blend_px(dst, 0.0f, 0.0f, 0.0f, gles_smooth_edge(dsym - (sw + 0.035f), aa) * 0.45f);
+                    gles_blend_px(dst, 1.0f, 1.0f, 1.0f, gles_smooth_edge(dsym - sw, aa) * 0.92f);
+                } else if (cell == 7) {
+                    /* Sleek standalone left chevron '<' for subtle edge rotate hints */
+                    float dc = fminf(gles_sd_seg(x, y, 0.24f, -0.46f, -0.26f, 0.0f),
+                                     gles_sd_seg(x, y, -0.26f, 0.0f,   0.24f, 0.46f));
+                    gles_blend_px(dst, 0.0f, 0.0f, 0.0f, gles_smooth_edge(dc - 0.11f, aa) * 0.42f);
+                    gles_blend_px(dst, 1.0f, 1.0f, 1.0f, gles_smooth_edge(dc - 0.065f, aa) * 0.85f);
+                }
+            }
+        }
+    }
+
+    glGenTextures(1, &gles_touch_icon_tex);
+    glBindTexture(GL_TEXTURE_2D, gles_touch_icon_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, AW, AH, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    free(rgba);
+}
+
+static void gles_ui_draw_icon(int cell, float x, float y, float w, float h, float alpha, int flip_x) {
+    if (!gles_ready || cell < 0 || cell > 7) return;
+    gles_ensure_touch_icons();
+    if (!gles_touch_icon_tex) return;
+
+    float x0 = (2.0f * x / (float)gles_ui_w) - 1.0f;
+    float y0 = 1.0f - (2.0f * y / (float)gles_ui_h);
+    float x1 = (2.0f * (x + w) / (float)gles_ui_w) - 1.0f;
+    float y1 = 1.0f - (2.0f * (y + h) / (float)gles_ui_h);
+    float u0 = ((float)(cell % 4) + 0.005f) * 0.25f;
+    float u1 = ((float)(cell % 4) + 0.995f) * 0.25f;
+    float v0 = ((float)(cell / 4) + 0.005f) * 0.50f;
+    float v1 = ((float)(cell / 4) + 0.995f) * 0.50f;
+    if (flip_x) { float t = u0; u0 = u1; u1 = t; }
+
+    glUseProgram(gles_prog_2d);
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, gles_touch_icon_tex);
+    glUniform1i(gles_2d_u_tex, 0);
+    glUniform1i(gles_2d_u_use_tex, 1);
+    glUniform3f(gles_2d_u_tint, 0.0f, 0.0f, 0.0f);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glEnableVertexAttribArray(2);
+    GlesVert q[6] = {
+        { x0, y1, 0, 1, u0, v1, 1, 1, 1, alpha },
+        { x1, y1, 0, 1, u1, v1, 1, 1, 1, alpha },
+        { x1, y0, 0, 1, u1, v0, 1, 1, 1, alpha },
+        { x0, y1, 0, 1, u0, v1, 1, 1, 1, alpha },
+        { x1, y0, 0, 1, u1, v0, 1, 1, 1, alpha },
+        { x0, y0, 0, 1, u0, v0, 1, 1, 1, alpha },
+    };
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].x);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].u);
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].r);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+#endif
+
 static GLuint gles_get_2d_texture(Context *ctx, uint32_t pixels, uint32_t w, uint32_t h) {
     if (!pixels || w == 0 || h == 0 || w > 1024 || h > 1024) return 0;
     gles_2d_tex_tick++;

@@ -4314,69 +4314,59 @@ static void nga_draw_touch_hud(void) {
     SDL_GetWindowSizeInPixels(nga_window, &rw, &rh);
     gles_ui_begin(rw, rh);
     float fw = (float)rw, fh = (float)rh;
-    float s = fh / 240.0f;
-    if (s < 1.0f) s = 1.0f;
 
-    /* Top-left Pause pill */
-    gles_ui_rect(fw * 0.02f, fh * 0.03f, fw * 0.08f, fh * 0.10f, 20, 30, 48, 120);
-    nga_draw_text(fw * 0.042f, fh * 0.06f, s * 0.9f, "II", 230, 240, 255);
+    /* Top-left Pause icon (cell 5) */
+    float p_sz = fh * 0.115f;
+    gles_ui_draw_icon(5, fw * 0.02f, fh * 0.03f, p_sz, p_sz, 0.85f, 0);
 
     if (nga_touch_mode == 1) {
-        /* Left Virtual Analog Stick (Movement) */
-        float lcx = fw * 0.15f, lcy = fh * 0.72f, lr = fh * 0.17f;
-        gles_ui_rect(lcx - lr, lcy - lr, lr * 2.0f, lr * 2.0f, 30, 50, 80, 95);
-        gles_ui_rect(lcx - lr + 2, lcy - lr + 2, lr * 2.0f - 4, lr * 2.0f - 4, 18, 28, 45, 75);
-        float kr = lr * 0.36f;
-        float lkx = lcx + nga_touch_ax * (lr * 0.72f);
-        float lky = lcy - nga_touch_ay * (lr * 0.72f);
-        gles_ui_rect(lkx - kr, lky - kr, kr * 2.0f, kr * 2.0f, 110, 185, 255, 175);
+        /* Left Virtual Analog Stick (Movement): cell 0 ring + cell 1 frosted knob */
+        float lcx = fw * 0.15f, lcy = fh * 0.72f, lr = fh * 0.175f;
+        gles_ui_draw_icon(0, lcx - lr, lcy - lr, lr * 2.0f, lr * 2.0f, 0.88f, 0);
+        float kr = lr * 0.44f;
+        float lkx = lcx + nga_touch_ax * (lr * 0.66f);
+        float lky = lcy - nga_touch_ay * (lr * 0.66f);
+        gles_ui_draw_icon(1, lkx - kr, lky - kr, kr * 2.0f, kr * 2.0f, 0.92f, 0);
 
-        /* Right Virtual Analog Stick (Camera Rotate L/R) */
-        float rcx = fw * 0.85f, rcy = fh * 0.72f, rr = fh * 0.15f;
-        gles_ui_rect(rcx - rr, rcy - rr * 0.65f, rr * 2.0f, rr * 1.3f, 30, 50, 80, 95);
-        float rkr = rr * 0.36f;
-        float rkx = rcx + nga_rstick_ax * (rr * 0.70f);
-        gles_ui_rect(rkx - rkr, rcy - rkr, rkr * 2.0f, rkr * 2.0f, 255, 210, 95, 175);
-        nga_draw_text(rcx - rr * 0.85f, rcy - 3.5f * s, s * 0.85f, "<", 220, 230, 245);
-        nga_draw_text(rcx + rr * 0.62f, rcy - 3.5f * s, s * 0.85f, ">", 220, 230, 245);
+        /* Right Virtual Analog Stick (Camera Rotate L/R): cell 2 track + cell 1 knob */
+        float rcx = fw * 0.85f, rcy = fh * 0.72f, rr = fh * 0.155f;
+        gles_ui_draw_icon(2, rcx - rr, rcy - rr, rr * 2.0f, rr * 2.0f, 0.88f, 0);
+        float rkr = rr * 0.40f;
+        float rkx = rcx + nga_rstick_ax * (rr * 0.52f);
+        gles_ui_draw_icon(1, rkx - rkr, rcy - rkr, rkr * 2.0f, rkr * 2.0f, 0.92f, 0);
 
-        /* JUMP button */
-        gles_ui_rect(fw * 0.61f, fh * 0.68f, fw * 0.14f, fh * 0.20f, 45, 140, 85, 135);
-        nga_draw_text(fw * 0.642f, fh * 0.755f, s * 0.90f, "JUMP", 240, 255, 240);
+        /* JUMP icon (cell 3) */
+        float j_sz = fh * 0.19f;
+        gles_ui_draw_icon(3, fw * 0.685f - j_sz * 0.5f, fh * 0.78f - j_sz * 0.5f, j_sz, j_sz, 0.90f, 0);
 
-        /* FORM button */
-        gles_ui_rect(fw * 0.80f, fh * 0.34f, fw * 0.14f, fh * 0.14f, 130, 85, 45, 135);
-        nga_draw_text(fw * 0.832f, fh * 0.39f, s * 0.85f, "FORM", 255, 240, 210);
+        /* FORM icon (cell 4) */
+        float f_sz = fh * 0.145f;
+        gles_ui_draw_icon(4, fw * 0.87f - f_sz * 0.5f, fh * 0.41f - f_sz * 0.5f, f_sz, f_sz, 0.88f, 0);
     } else if (nga_touch_mode == 2) {
-        /* Subtle 10% left/right edge rotate strips */
-        gles_ui_rect(0, fh * 0.25f, fw * 0.08f, fh * 0.50f, 30, 50, 80, 70);
-        gles_ui_rect(fw * 0.92f, fh * 0.25f, fw * 0.08f, fh * 0.50f, 30, 50, 80, 70);
-        nga_draw_text(fw * 0.025f, fh * 0.48f, s * 1.1f, "<", 220, 235, 255);
-        nga_draw_text(fw * 0.945f, fh * 0.48f, s * 1.1f, ">", 220, 235, 255);
+        /* Subtle left/right edge rotate chevrons (cell 7) */
+        float c_sz = fh * 0.14f;
+        gles_ui_draw_icon(7, fw * 0.01f, fh * 0.50f - c_sz * 0.5f, c_sz, c_sz, 0.70f, 0);
+        gles_ui_draw_icon(7, fw * 0.99f - c_sz, fh * 0.50f - c_sz * 0.5f, c_sz, c_sz, 0.70f, 1);
 
-        /* JUMP button */
-        gles_ui_rect(fw * 0.74f, fh * 0.70f, fw * 0.14f, fh * 0.20f, 45, 140, 85, 135);
-        nga_draw_text(fw * 0.772f, fh * 0.775f, s * 0.90f, "JUMP", 240, 255, 240);
+        /* JUMP icon (cell 3) */
+        float j_sz = fh * 0.19f;
+        gles_ui_draw_icon(3, fw * 0.81f - j_sz * 0.5f, fh * 0.80f - j_sz * 0.5f, j_sz, j_sz, 0.90f, 0);
 
-        /* FORM button */
-        gles_ui_rect(fw * 0.74f, fh * 0.46f, fw * 0.14f, fh * 0.15f, 130, 85, 45, 135);
-        nga_draw_text(fw * 0.772f, fh * 0.515f, s * 0.85f, "FORM", 255, 240, 210);
+        /* FORM icon (cell 4) */
+        float f_sz = fh * 0.145f;
+        gles_ui_draw_icon(4, fw * 0.81f - f_sz * 0.5f, fh * 0.54f - f_sz * 0.5f, f_sz, f_sz, 0.88f, 0);
 
-        /* ZERO (Recenter Gyro) button top-right */
-        gles_ui_rect(fw * 0.86f, fh * 0.03f, fw * 0.12f, fh * 0.10f, 45, 80, 130, 125);
-        nga_draw_text(fw * 0.882f, fh * 0.06f, s * 0.78f, "ZERO", 210, 235, 255);
+        /* Recenter Gyro crosshair icon top-right (cell 6) */
+        gles_ui_draw_icon(6, fw * 0.98f - p_sz, fh * 0.03f, p_sz, p_sz, 0.88f, 0);
 
-        /* Live mini tilt indicator (bottom-left) showing exact calibrated tilt vector */
-        float gcx = fw * 0.16f, gcy = fh * 0.82f, gr = fh * 0.10f;
-        gles_ui_rect(gcx - gr, gcy - gr, gr * 2.0f, gr * 2.0f, 20, 35, 58, 95);
-        gles_ui_rect(gcx - 1.5f, gcy - gr, 3.0f, gr * 2.0f, 70, 100, 140, 80);
-        gles_ui_rect(gcx - gr, gcy - 1.5f, gr * 2.0f, 3.0f, 70, 100, 140, 80);
-        float dkr = gr * 0.28f;
-        float dkx = gcx + nga_touch_ax * (gr * 0.78f);
-        float dky = gcy - nga_touch_ay * (gr * 0.78f);
-        gles_ui_rect(dkx - dkr, dky - dkr, dkr * 2.0f, dkr * 2.0f, 120, 230, 160, 200);
+        /* Live mini tilt indicator (bottom-left): sleek mini ring + moving white dot */
+        float gcx = fw * 0.15f, gcy = fh * 0.82f, gr = fh * 0.105f;
+        gles_ui_draw_icon(0, gcx - gr, gcy - gr, gr * 2.0f, gr * 2.0f, 0.72f, 0);
+        float dkr = gr * 0.36f;
+        float dkx = gcx + nga_touch_ax * (gr * 0.66f);
+        float dky = gcy - nga_touch_ay * (gr * 0.66f);
+        gles_ui_draw_icon(1, dkx - dkr, dky - dkr, dkr * 2.0f, dkr * 2.0f, 0.90f, 0);
     }
-    gles_ui_flush();
 }
 #endif
 
