@@ -1065,10 +1065,20 @@ static void gles_submit_2d_sprite(Context *ctx, uint32_t fb_addr, uint32_t fb_w,
     s->y0 = 1.0f - (2.0f * (float)cy0 / (float)dst_h);
     s->x1 = (2.0f * (float)cx1 / (float)dst_w) - 1.0f;
     s->y1 = 1.0f - (2.0f * (float)cy1 / (float)dst_h);
-    s->u0 = ((float)sx + tx0 * (float)sw) / (float)src_w;
-    s->v0 = ((float)sy + ty0 * (float)sh) / (float)src_h;
-    s->u1 = ((float)sx + tx1 * (float)sw) / (float)src_w;
-    s->v1 = ((float)sy + ty1 * (float)sh) / (float)src_h;
+    float su0 = (float)sx + tx0 * (float)sw;
+    float sv0 = (float)sy + ty0 * (float)sh;
+    float su1 = (float)sx + tx1 * (float)sw;
+    float sv1 = (float)sy + ty1 * (float)sh;
+    /* Half-texel UV inset for atlas sub-rectangles under GL_LINEAR filtering
+       prevents neighboring glyphs/cells in font/UI atlases from bleeding into edges. */
+    if (gles_tex_linear) {
+        if (sw < (int32_t)src_w && (su1 - su0) > 1.0f) { su0 += 0.5f; su1 -= 0.5f; }
+        if (sh < (int32_t)src_h && (sv1 - sv0) > 1.0f) { sv0 += 0.5f; sv1 -= 0.5f; }
+    }
+    s->u0 = su0 / (float)src_w;
+    s->v0 = sv0 / (float)src_h;
+    s->u1 = su1 / (float)src_w;
+    s->v1 = sv1 / (float)src_h;
     s->alpha = af.f;
     s->tr = ((float)((tint_rgb >> 16) & 0xFFu) / 255.0f) * taf.f;
     s->tg = ((float)((tint_rgb >> 8) & 0xFFu) / 255.0f) * taf.f;
