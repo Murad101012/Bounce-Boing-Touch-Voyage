@@ -304,16 +304,17 @@ static void fail(const char *what, uint32_t address) {
     exit(1);
 }
 
+static int hle_watch_inited = 0;
+static int hle_watch_on = 0;
+static uint32_t hle_watch_addr = 0;
+
 static uint8_t *page_for(uint32_t address, int write) {
-    static int watch_inited = 0;
-    static int watch_on = 0;
-    static uint32_t watch_addr = 0;
-    if (!watch_inited) {
-        watch_inited = 1;
+    if (__builtin_expect(!hle_watch_inited, 0)) {
+        hle_watch_inited = 1;
         const char *w = getenv("HLE_WATCH_ADDR");
-        if (w && w[0]) { watch_on = 1; watch_addr = (uint32_t)strtoul(w, 0, 0); }
+        if (w && w[0]) { hle_watch_on = 1; hle_watch_addr = (uint32_t)strtoul(w, 0, 0); }
     }
-    if (write && watch_on && address == watch_addr && active_context) {
+    if (__builtin_expect(write && hle_watch_on && address == hle_watch_addr && active_context != NULL, 0)) {
         fprintf(stderr, "watch write 0x%08X pc=0x%08X\n", address, active_context->r[15]);
     }
     uint8_t **pages = write ? write_pages : read_pages;
@@ -423,23 +424,45 @@ static void map_region(uint32_t base, const void *bytes, size_t size) {
     }
 }
 
-static uint32_t guest_read32(uint32_t address) {
+static inline uint32_t guest_read32(uint32_t address) {
+    uint32_t off = address & (PAGE_SIZE - 1u);
+    uint8_t *p = read_pages[address >> PAGE_SHIFT];
+    if (__builtin_expect(p != NULL && off <= PAGE_SIZE - 4u, 1)) {
+        uint32_t value;
+        memcpy(&value, p + off, 4);
+        return value;
+    }
     uint32_t value = 0;
     for (int i = 0; i < 4; i++) value |= (uint32_t)page_for(address + i, 0)[(address + i) & (PAGE_SIZE - 1)] << (8 * i);
     return value;
 }
 
-static void guest_write32(uint32_t address, uint32_t value) {
+static inline void guest_write32(uint32_t address, uint32_t value) {
+    uint32_t off = address & (PAGE_SIZE - 1u);
+    uint8_t *p = write_pages[address >> PAGE_SHIFT];
+    if (__builtin_expect(p != NULL && off <= PAGE_SIZE - 4u && !hle_watch_on, 1)) {
+        memcpy(p + off, &value, 4);
+        return;
+    }
     for (int i = 0; i < 4; i++) page_for(address + i, 1)[(address + i) & (PAGE_SIZE - 1)] = (uint8_t)(value >> (8 * i));
 }
 
 static uint8_t host_read8(Context *ctx, uint32_t address) {
     (void)ctx;
+    uint8_t *p = read_pages[address >> PAGE_SHIFT];
+    if (__builtin_expect(p != NULL, 1)) return p[address & (PAGE_SIZE - 1u)];
     return page_for(address, 0)[address & (PAGE_SIZE - 1)];
 }
 
 static uint16_t host_read16(Context *ctx, uint32_t address) {
     (void)ctx;
+    uint32_t off = address & (PAGE_SIZE - 1u);
+    uint8_t *p = read_pages[address >> PAGE_SHIFT];
+    if (__builtin_expect(p != NULL && off <= PAGE_SIZE - 2u, 1)) {
+        uint16_t value;
+        memcpy(&value, p + off, 2);
+        return value;
+    }
     uint16_t value = 0;
     for (int i = 0; i < 2; i++) value |= (uint16_t)page_for(address + i, 0)[(address + i) & (PAGE_SIZE - 1)] << (8 * i);
     return value;
@@ -452,11 +475,22 @@ static uint32_t host_read32(Context *ctx, uint32_t address) {
 
 static void host_write8(Context *ctx, uint32_t address, uint8_t value) {
     (void)ctx;
+    uint8_t *p = write_pages[address >> PAGE_SHIFT];
+    if (__builtin_expect(p != NULL && !hle_watch_on, 1)) {
+        p[address & (PAGE_SIZE - 1u)] = value;
+        return;
+    }
     page_for(address, 1)[address & (PAGE_SIZE - 1)] = value;
 }
 
 static void host_write16(Context *ctx, uint32_t address, uint16_t value) {
     (void)ctx;
+    uint32_t off = address & (PAGE_SIZE - 1u);
+    uint8_t *p = write_pages[address >> PAGE_SHIFT];
+    if (__builtin_expect(p != NULL && off <= PAGE_SIZE - 2u && !hle_watch_on, 1)) {
+        memcpy(p + off, &value, 2);
+        return;
+    }
     for (int i = 0; i < 2; i++) page_for(address + i, 1)[(address + i) & (PAGE_SIZE - 1)] = (uint8_t)(value >> (8 * i));
 }
 

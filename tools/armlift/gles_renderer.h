@@ -7,6 +7,7 @@
 #define NGA_GLES_RENDERER_H
 
 #include <GLES2/gl2.h>
+#include <stddef.h>
 #include <SDL3/SDL.h>
 #include <math.h>
 #include <stdint.h>
@@ -98,6 +99,7 @@ static char gles_vendor_name[64] = "";
 #define GLES_MAX_VERTS 24576
 static GlesVert gles_verts[GLES_MAX_VERTS];
 static int gles_vert_count;
+static GLuint gles_vbo_3d;
 
 /* Tracked GL batch state */
 typedef struct {
@@ -349,6 +351,7 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
     /* 1x1 white texture */
     uint32_t white = 0xFFFFFFFFu;
     glGenTextures(1, &gles_tex_white);
+    glGenBuffers(1, &gles_vbo_3d);
     glBindTexture(GL_TEXTURE_2D, gles_tex_white);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -471,26 +474,40 @@ static void gles_flush_batch(void) {
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
-    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &gles_verts[0].x);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &gles_verts[0].u);
-    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &gles_verts[0].r);
-
-    glDrawArrays(GL_TRIANGLES, 0, gles_vert_count);
+    if (gles_vbo_3d) {
+        glBindBuffer(GL_ARRAY_BUFFER, gles_vbo_3d);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)gles_vert_count * sizeof(GlesVert)), gles_verts, GL_STREAM_DRAW);
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), (const void *)offsetof(GlesVert, x));
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GlesVert), (const void *)offsetof(GlesVert, u));
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), (const void *)offsetof(GlesVert, r));
+        glDrawArrays(GL_TRIANGLES, 0, gles_vert_count);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    } else {
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &gles_verts[0].x);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &gles_verts[0].u);
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &gles_verts[0].r);
+        glDrawArrays(GL_TRIANGLES, 0, gles_vert_count);
+    }
     gles_vert_count = 0;
+}
+
+static inline uint8_t gles_fast_read8(Context *ctx, uint32_t addr) {
+    uint8_t *p = read_pages[addr >> PAGE_SHIFT];
+    return __builtin_expect(p != NULL, 1) ? p[addr & (PAGE_SIZE - 1u)] : host_read8(ctx, addr);
 }
 
 static uint32_t gles_hash_tex(Context *ctx, uint32_t tex_data, uint32_t palette, uint32_t tw, uint32_t th, int is_8bit) {
     uint32_t h = 2166136261u ^ tw ^ (th << 10) ^ ((uint32_t)is_8bit << 20);
     h *= 16777619u;
     uint32_t nbytes = tw * th * (is_8bit ? 1u : 2u);
-    uint32_t step = nbytes > 256u ? (nbytes / 256u) : 1u;
+    uint32_t step = nbytes > 64u ? (nbytes >> 6) : 1u;
     for (uint32_t i = 0; i < nbytes; i += step) {
-        h ^= host_read8(ctx, tex_data + i);
+        h ^= gles_fast_read8(ctx, tex_data + i);
         h *= 16777619u;
     }
     if (is_8bit && palette) {
-        for (uint32_t i = 0; i < 512u; i += 8u) {
-            h ^= host_read8(ctx, palette + i);
+        for (uint32_t i = 0; i < 512u; i += 16u) {
+            h ^= gles_fast_read8(ctx, palette + i);
             h *= 16777619u;
         }
     }
@@ -502,6 +519,15 @@ static GLuint gles_get_texture(Context *ctx, uint32_t tex_data, uint32_t palette
     if (is_8bit && !palette) return 0;
     gles_tex_tick++;
     uint32_t hash = gles_hash_tex(ctx, tex_data, palette, tw, th, is_8bit);
+    static int last_slot = 0;
+    {
+        GlesTexEntry *le = &gles_tex_cache[last_slot];
+        if (le->gl_tex && le->tex_data == tex_data && le->palette == palette && le->tw == tw && le->th == th &&
+            le->is_8bit == (uint8_t)is_8bit && le->colorkey == (uint8_t)colorkey && le->hash == hash) {
+            le->last_use = gles_tex_tick;
+            return le->gl_tex;
+        }
+    }
     int free_idx = -1, lru_idx = 0;
     uint32_t lru_tick = 0xFFFFFFFFu;
 
@@ -511,6 +537,7 @@ static GLuint gles_get_texture(Context *ctx, uint32_t tex_data, uint32_t palette
             if (e->tex_data == tex_data && e->palette == palette && e->tw == tw && e->th == th &&
                 e->is_8bit == (uint8_t)is_8bit && e->colorkey == (uint8_t)colorkey && e->hash == hash) {
                 e->last_use = gles_tex_tick;
+                last_slot = i;
                 return e->gl_tex;
             }
             if (e->last_use < lru_tick) { lru_tick = e->last_use; lru_idx = i; }
@@ -628,18 +655,41 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
         static uint32_t bg_rgba[720 * 960];
         uint32_t npix = lw * lh;
         int any_bg = 0;
-        for (uint32_t i = 0; i < npix; i++) {
+        uint32_t i = 0;
+        while (i < npix) {
             uint32_t a = fb_addr + i * 2u;
-            uint16_t px = (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));
-            if (px != clr565 && px != GLES_SENTINEL) {
-                any_bg = 1;
-                bg_rgba[i] = gles_rgb565_to_rgba8888(px, 255);
+            uint32_t off = a & (PAGE_SIZE - 1u);
+            uint8_t *rp = read_pages[a >> PAGE_SHIFT];
+            uint8_t *wp = write_pages[a >> PAGE_SHIFT];
+            if (__builtin_expect(rp != NULL && wp != NULL && (off & 1u) == 0u, 1)) {
+                uint32_t chunk = (PAGE_SIZE - off) >> 1;
+                if (chunk > npix - i) chunk = npix - i;
+                const uint16_t *src16 = (const uint16_t *)(rp + off);
+                uint16_t *dst16 = (uint16_t *)(wp + off);
+                uint32_t *out32 = bg_rgba + i;
+                for (uint32_t k = 0; k < chunk; k++) {
+                    uint16_t px = src16[k];
+                    if (px != clr565 && px != GLES_SENTINEL) {
+                        any_bg = 1;
+                        out32[k] = gles_rgb565_to_rgba8888(px, 255);
+                    } else {
+                        out32[k] = 0;
+                    }
+                    dst16[k] = GLES_SENTINEL;
+                }
+                i += chunk;
             } else {
-                bg_rgba[i] = 0;
+                uint16_t px = (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));
+                if (px != clr565 && px != GLES_SENTINEL) {
+                    any_bg = 1;
+                    bg_rgba[i] = gles_rgb565_to_rgba8888(px, 255);
+                } else {
+                    bg_rgba[i] = 0;
+                }
+                host_write8(ctx, a, (uint8_t)(GLES_SENTINEL & 0xFFu));
+                host_write8(ctx, a + 1u, (uint8_t)(GLES_SENTINEL >> 8));
+                i++;
             }
-            /* Stamp sentinel so any 2D HUD/UI drawn AFTER 3D is detected cleanly. */
-            host_write8(ctx, a, (uint8_t)(GLES_SENTINEL & 0xFFu));
-            host_write8(ctx, a + 1u, (uint8_t)(GLES_SENTINEL >> 8));
         }
         gles_sentinel_active = 1;
         if (any_bg) {
@@ -1363,24 +1413,62 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
         if (gles_enabled && gles_frame_tris > 0) {
             gles_had_3d_scene = 1;
             if (gles_2d_sprite_count == 0 && gles_sentinel_active) {
-                for (uint32_t i = 0; i < npix; i++) {
+                uint32_t i = 0;
+                while (i < npix) {
                     uint32_t a = fb_addr + i * 2u;
-                    uint16_t px = (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));
-                    if (px != GLES_SENTINEL) {
-                        rgba_2d[i] = gles_rgb565_to_rgba8888(px, 255);
-                        has_2d_overlay = 1;
+                    uint32_t off = a & (PAGE_SIZE - 1u);
+                    uint8_t *rp = read_pages[a >> PAGE_SHIFT];
+                    if (__builtin_expect(rp != NULL && (off & 1u) == 0u, 1)) {
+                        uint32_t chunk = (PAGE_SIZE - off) >> 1;
+                        if (chunk > npix - i) chunk = npix - i;
+                        const uint16_t *src16 = (const uint16_t *)(rp + off);
+                        uint32_t *out32 = rgba_2d + i;
+                        for (uint32_t k = 0; k < chunk; k++) {
+                            uint16_t px = src16[k];
+                            if (px != GLES_SENTINEL) {
+                                out32[k] = gles_rgb565_to_rgba8888(px, 255);
+                                has_2d_overlay = 1;
+                            } else {
+                                out32[k] = 0;
+                            }
+                        }
+                        i += chunk;
                     } else {
-                        rgba_2d[i] = 0;
+                        uint16_t px = (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));
+                        if (px != GLES_SENTINEL) {
+                            rgba_2d[i] = gles_rgb565_to_rgba8888(px, 255);
+                            has_2d_overlay = 1;
+                        } else {
+                            rgba_2d[i] = 0;
+                        }
+                        i++;
                     }
                 }
             }
         } else {
             uint32_t dark_cnt = 0;
-            for (uint32_t i = 0; i < npix; i++) {
+            uint32_t i = 0;
+            while (i < npix) {
                 uint32_t a = fb_addr + i * 2u;
-                uint16_t px = (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));
-                if (px == 0 || px == GLES_SENTINEL) dark_cnt++;
-                rgba_2d[i] = gles_rgb565_to_rgba8888(px, 255);
+                uint32_t off = a & (PAGE_SIZE - 1u);
+                uint8_t *rp = read_pages[a >> PAGE_SHIFT];
+                if (__builtin_expect(rp != NULL && (off & 1u) == 0u, 1)) {
+                    uint32_t chunk = (PAGE_SIZE - off) >> 1;
+                    if (chunk > npix - i) chunk = npix - i;
+                    const uint16_t *src16 = (const uint16_t *)(rp + off);
+                    uint32_t *out32 = rgba_2d + i;
+                    for (uint32_t k = 0; k < chunk; k++) {
+                        uint16_t px = src16[k];
+                        if (px == 0 || px == GLES_SENTINEL) dark_cnt++;
+                        out32[k] = gles_rgb565_to_rgba8888(px, 255);
+                    }
+                    i += chunk;
+                } else {
+                    uint16_t px = (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));
+                    if (px == 0 || px == GLES_SENTINEL) dark_cnt++;
+                    rgba_2d[i] = gles_rgb565_to_rgba8888(px, 255);
+                    i++;
+                }
             }
             if (gles_enabled && gles_had_3d_scene && dark_cnt > (npix * 55u) / 100u && dark_cnt < npix - 256u) {
                 is_popup_over_3d = 1;

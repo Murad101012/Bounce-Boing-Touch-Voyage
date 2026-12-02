@@ -8,7 +8,8 @@ set(RECOMP_NR_DIR "${REPO_ROOT}/build/recomp/nrenderer")
 
 add_subdirectory("${SDL3_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/SDL3" EXCLUDE_FROM_ALL)
 
-set(RECOMP_CFLAGS -Os -w -ffunction-sections -fdata-sections -ffp-contract=off -fno-math-errno -fno-strict-aliasing)
+set(RECOMP_CFLAGS -O2 -w -ffunction-sections -fdata-sections -ffp-contract=off -fno-math-errno -fno-strict-aliasing)
+set(HARNESS_CFLAGS -O3 -w -ffunction-sections -fdata-sections -ffp-contract=off -fno-math-errno -fno-strict-aliasing)
 
 file(GLOB GAME_CODE_SRCS "${RECOMP_GAME_DIR}/code*.c")
 list(APPEND GAME_CODE_SRCS "${RECOMP_GAME_DIR}/entries.c")
@@ -33,7 +34,7 @@ target_include_directories(main PRIVATE
     "${REPO_ROOT}/tools/armlift"
 )
 
-target_compile_options(main PRIVATE ${RECOMP_CFLAGS})
+target_compile_options(main PRIVATE ${HARNESS_CFLAGS})
 target_link_options(main PRIVATE -Wl,--gc-sections -Wl,--strip-all)
 
 target_link_libraries(main PRIVATE
