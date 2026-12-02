@@ -626,6 +626,7 @@ static const char *nga_gp_btn_name(int btn) {
     }
 }
 static int nga_in_all_levels_hook = 0;
+static int nga_in_death_scene_hook = 0;
 static int nga_in_inf_health_hook = 0;
 static int nga_in_apply_force_hook = 0;
 static int nga_in_speed_cap_hook = 0;
@@ -3158,6 +3159,25 @@ static void nga_all_levels_trampoline(Context *ctx) {
     hle_ret_lr(ctx);
 }
 
+/* Keep DeathScene's displayed lives (+0x50) locked to settings->lives (+0x98) so
+   the death animation never visually ticks the number down when LOCK HEALTH is ON. */
+static void nga_death_scene_trampoline(Context *ctx) {
+    uint32_t orig_fn = ctx->r[15] & ~1u;
+    uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3];
+    nga_in_death_scene_hook = 1;
+    uint32_t ret = hle_call_guest4_ret(ctx, orig_fn, a0, a1, a2, a3);
+    nga_in_death_scene_hook = 0;
+    if (nga_cheat_inf_health && a0 >= HEAP_BASE && a0 < HEAP_BASE + HEAP_SIZE) {
+        uint32_t settings = nga_get_settings_ptr();
+        if (settings) {
+            uint32_t lives = guest_read32(settings + 0x98u);
+            guest_write32(a0 + 0x50u, lives);
+        }
+    }
+    ctx->r[0] = ret;
+    hle_ret_lr(ctx);
+}
+
 /* Temporarily scale PlayerBall maxSpeed (+0x1E8) and moveSpeedCap (+0x15C) during
    PlayerBall::vfunc_2 (0x00048E20) and Game::vfunc_3 (0x000286C0), restoring immediately. */
 static void nga_speed_cap_trampoline(Context *ctx) {
@@ -4656,6 +4676,9 @@ static Code host_lookup(Context *ctx, uint32_t address) {
     if ((aligned == 0x000560C0u || aligned == 0x000555BCu || aligned == 0x00046A40u) &&
         !nga_in_all_levels_hook) {
         return nga_all_levels_trampoline;
+    }
+    if (aligned == 0x00024640u && nga_cheat_inf_health && !nga_in_death_scene_hook) {
+        return nga_death_scene_trampoline;
     }
     if (aligned == 0x000300FCu && nga_cheat_inf_health && ctx->r[1] == 0x16u) {
         uint32_t settings = nga_get_settings_ptr();
