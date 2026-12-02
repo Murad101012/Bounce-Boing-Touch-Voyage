@@ -576,7 +576,16 @@ static int nga_filter_linear = 0; /* 0=Nearest (Crisp), 1=Linear (Smooth) */
 static int nga_fps_mode = 0; /* 0=30 FPS (Orig), 1=60 FPS, 2=120 FPS, 3=VSync, 4=Uncapped */
 static int nga_win_scale = 2; /* 2=480x640, 3=720x960, 4=960x1280 */
 static int nga_menu_open = 0;
+static int nga_menu_tab = 0; /* 0=GRAPHICS, 1=CHEATS */
 static int nga_menu_cursor = 0;
+static int nga_cheat_all_levels = 0; /* 0=OFF, 1=ON (non-destructive) */
+static int nga_cheat_inf_health = 0; /* 0=OFF, 1=ON (lives never decrease) */
+static int nga_cheat_speed_mult = 10; /* 10..50 -> 1.0x..5.0x */
+static int nga_cheat_jump_mult = 10;  /* 10..50 -> 1.0x..5.0x */
+static int nga_in_all_levels_hook = 0;
+static int nga_in_inf_health_hook = 0;
+static int nga_in_apply_force_hook = 0;
+static int nga_in_speed_cap_hook = 0;
 static uint32_t nga_n3d_ctx = 0, nga_n3d_arg1 = 0, nga_n3d_arg2 = 0;
 static uint32_t nga_render_ctx = 0;
 static int gles_ready;
@@ -3020,6 +3029,123 @@ static void nga_cam_pos_trampoline(Context *ctx) {
     }
     hle_ret_lr(ctx);
 }
+
+static uint32_t hle_call_guest4_ret(Context *ctx, uint32_t fn,
+                                    uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    if (!fn) return 0u;
+    uint32_t saved[16];
+    memcpy(saved, ctx->r, sizeof(saved));
+    uint8_t n = ctx->n, z = ctx->z, c = ctx->c, v = ctx->v, thumb = ctx->thumb, ex = (uint8_t)ctx->exit;
+    int32_t budget = ctx->budget;
+    ctx->r[0] = r0;
+    ctx->r[1] = r1;
+    ctx->r[2] = r2;
+    ctx->r[3] = r3;
+    ctx->r[14] = RETURN_SENTINEL;
+    ctx->r[15] = fn & ~1u;
+    ctx->thumb = (uint8_t)(fn & 1);
+    ctx->exit = EXIT_NONE;
+    ctx->budget = 2147483647;
+    Code code = ctx->host->lookup(ctx, fn | (fn & 1));
+    if (code) {
+        code(ctx);
+        while (ctx->exit == EXIT_NONE && ctx->r[15] != RETURN_SENTINEL) {
+            Code next = ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb);
+            if (!next) break;
+            next(ctx);
+        }
+    }
+    uint32_t ret = ctx->r[0];
+    memcpy(ctx->r, saved, sizeof(saved));
+    ctx->n = n; ctx->z = z; ctx->c = c; ctx->v = v; ctx->thumb = thumb; ctx->exit = ex;
+    ctx->budget = budget;
+    return ret;
+}
+
+static uint32_t nga_get_settings_ptr(void) {
+    uint32_t app = guest_read32(0x00400058u);
+    if (app < HEAP_BASE || app >= HEAP_BASE + HEAP_SIZE) return 0u;
+    uint32_t s = guest_read32(app + 0x3DCu);
+    if (s < HEAP_BASE || s >= HEAP_BASE + HEAP_SIZE) return 0u;
+    return s;
+}
+
+/* Non-destructive All Levels Unlocked: temporarily spoof settings->current_normal_level (12)
+   and current_score_level (3) ONLY inside WorldMap/Menu read-only UI/navigation functions,
+   restoring the real progress immediately on return so settings.sav is never overwritten. */
+static void nga_all_levels_trampoline(Context *ctx) {
+    static int last_worldmap_state = -1;
+    uint32_t orig_fn = ctx->r[15] & ~1u;
+    uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3];
+    uint32_t settings = nga_get_settings_ptr();
+    uint32_t orig_norm = 0u, orig_score = 0u;
+    int spoofed = 0;
+
+    if (nga_cheat_all_levels && settings) {
+        orig_norm = guest_read32(settings + 0x90u);
+        orig_score = guest_read32(settings + 0x94u);
+        guest_write32(settings + 0x90u, 12u);
+        guest_write32(settings + 0x94u, 3u);
+        spoofed = 1;
+    }
+
+    nga_in_all_levels_hook = 1;
+    uint32_t ret = hle_call_guest4_ret(ctx, orig_fn, a0, a1, a2, a3);
+    /* If toggled while already on WorldMap, refresh node visuals immediately. */
+    if (orig_fn == 0x000555BCu && last_worldmap_state != nga_cheat_all_levels &&
+        a0 >= HEAP_BASE && a0 < HEAP_BASE + HEAP_SIZE) {
+        last_worldmap_state = nga_cheat_all_levels;
+        hle_call_guest4_ret(ctx, 0x000560C0u, a0, 0u, 0u, 1u);
+    }
+    nga_in_all_levels_hook = 0;
+
+    if (spoofed) {
+        guest_write32(settings + 0x90u, orig_norm);
+        guest_write32(settings + 0x94u, orig_score);
+    }
+    ctx->r[0] = ret;
+    hle_ret_lr(ctx);
+}
+
+/* Temporarily scale PlayerBall maxSpeed (+0x1E8) and moveSpeedCap (+0x15C) during
+   PlayerBall::vfunc_2 (0x00048E20) and Game::vfunc_3 (0x000286C0), restoring immediately. */
+static void nga_speed_cap_trampoline(Context *ctx) {
+    uint32_t orig_fn = ctx->r[15] & ~1u;
+    uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3];
+    uint32_t ball = 0u;
+    if (orig_fn == 0x00048E20u) {
+        ball = a0;
+    } else if (orig_fn == 0x000286C0u && a0 >= HEAP_BASE && a0 < HEAP_BASE + HEAP_SIZE) {
+        ball = guest_read32(a0 + 0xE4u);
+    }
+    uint32_t orig_15c = 0u, orig_1e8 = 0u;
+    int scaled = 0;
+    if (nga_cheat_speed_mult > 10 && ball >= HEAP_BASE && ball < HEAP_BASE + HEAP_SIZE) {
+        float mult = (float)nga_cheat_speed_mult * 0.1f;
+        orig_15c = guest_read32(ball + 0x15Cu);
+        orig_1e8 = guest_read32(ball + 0x1E8u);
+        float v15c, v1e8;
+        memcpy(&v15c, &orig_15c, 4);
+        memcpy(&v1e8, &orig_1e8, 4);
+        v15c *= mult;
+        v1e8 *= mult;
+        uint32_t n15c, n1e8;
+        memcpy(&n15c, &v15c, 4);
+        memcpy(&n1e8, &v1e8, 4);
+        guest_write32(ball + 0x15Cu, n15c);
+        guest_write32(ball + 0x1E8u, n1e8);
+        scaled = 1;
+    }
+    nga_in_speed_cap_hook = 1;
+    uint32_t ret = hle_call_guest4_ret(ctx, orig_fn, a0, a1, a2, a3);
+    nga_in_speed_cap_hook = 0;
+    if (scaled) {
+        guest_write32(ball + 0x15Cu, orig_15c);
+        guest_write32(ball + 0x1E8u, orig_1e8);
+    }
+    ctx->r[0] = ret;
+    hle_ret_lr(ctx);
+}
 static int gles_is_nr_tri_fn(uint32_t addr) {
     switch (addr) {
     case 0x11082B24u: case 0x11081754u: case 0x11080720u: case 0x1107F880u:
@@ -3239,6 +3365,10 @@ static void nga_port_settings_load(void) {
         else if (!strcmp(key, "keep_cam_dist")) nga_keep_cam_dist = val ? 1 : 0;
         else if (!strcmp(key, "fps_mode") && val >= 0 && val <= 4) nga_fps_mode = val;
         else if (!strcmp(key, "audio_muted")) nga_audio_muted = val ? 1 : 0;
+        else if (!strcmp(key, "cheat_all_levels")) nga_cheat_all_levels = val ? 1 : 0;
+        else if (!strcmp(key, "cheat_inf_health")) nga_cheat_inf_health = val ? 1 : 0;
+        else if (!strcmp(key, "cheat_speed_mult") && val >= 10 && val <= 50) nga_cheat_speed_mult = val;
+        else if (!strcmp(key, "cheat_jump_mult") && val >= 10 && val <= 50) nga_cheat_jump_mult = val;
     }
     fclose(fp);
     nga_logf("port_settings: loaded \"%s\"", path);
@@ -3259,9 +3389,14 @@ static void nga_port_settings_save(void) {
             "fullscreen=%d\n"
             "keep_cam_dist=%d\n"
             "fps_mode=%d\n"
-            "audio_muted=%d\n",
+            "audio_muted=%d\n"
+            "cheat_all_levels=%d\n"
+            "cheat_inf_health=%d\n"
+            "cheat_speed_mult=%d\n"
+            "cheat_jump_mult=%d\n",
             gles_enabled, gles_res_preset, gles_persp_fix, gles_tex_linear,
-            nga_win_scale, nga_fullscreen, nga_keep_cam_dist, nga_fps_mode, nga_audio_muted);
+            nga_win_scale, nga_fullscreen, nga_keep_cam_dist, nga_fps_mode, nga_audio_muted,
+            nga_cheat_all_levels, nga_cheat_inf_health, nga_cheat_speed_mult, nga_cheat_jump_mult);
     int ok = (fflush(fp) == 0);
     if (fclose(fp) != 0) ok = 0;
     if (ok && rename(tmp, path) == 0) {
@@ -3517,15 +3652,28 @@ static void nga_draw_text(float x, float y, float scale, const char *s, Uint8 r,
     }
 }
 
+static int nga_menu_row_count(void) {
+    return nga_menu_tab == 0 ? 11 : 6;
+}
+
+static void nga_menu_switch_tab(int new_tab) {
+    new_tab = (new_tab + 2) % 2;
+    if (new_tab != nga_menu_tab) {
+        nga_menu_tab = new_tab;
+        int n = nga_menu_row_count();
+        if (nga_menu_cursor >= n) nga_menu_cursor = n - 1;
+    }
+}
+
 static void nga_draw_overlay(void) {
     int rw = 480, rh = 640;
     SDL_GetWindowSizeInPixels(nga_window, &rw, &rh);
     gles_ui_begin(rw, rh);
     gles_ui_rect(0, 0, (float)rw, (float)rh, 0, 0, 0, 165);
 
-    float s = fminf((float)rw / 240.0f, (float)rh / 276.0f);
+    float s = fminf((float)rw / 240.0f, (float)rh / 292.0f);
     if (s < 1.5f) s = 1.5f;
-    float pw = 228.0f * s, ph = 268.0f * s;
+    float pw = 228.0f * s, ph = 284.0f * s;
     float px = ((float)rw - pw) * 0.5f;
     float py = ((float)rh - ph) * 0.5f;
 
@@ -3533,88 +3681,174 @@ static void nga_draw_overlay(void) {
     gles_ui_rect(px - s, py - s, pw + 2 * s, ph + 2 * s, 95, 165, 255, 255);
     gles_ui_rect(px, py, pw, ph, 20, 26, 38, 240);
 
-    nga_draw_text(px + 10 * s, py + 10 * s, s * 1.15f, "PORT SETTINGS", 255, 220, 90);
-    gles_ui_rect(px + 8 * s, py + 22 * s, pw - 16 * s, s, 70, 95, 135, 255);
+    nga_draw_text(px + 10 * s, py + 9 * s, s * 1.12f, "PORT SETTINGS", 255, 220, 90);
+    gles_ui_rect(px + 8 * s, py + 21 * s, pw - 16 * s, s, 70, 95, 135, 255);
 
-    static const char *res_names[4] = { "1X (ORIG)", "2X HD", "3X HD", "NATIVE (AUTO)" };
-    static const char *fps_names[5] = { "30 FPS (ORIG)", "60 FPS", "120 FPS", "VSYNC", "UNCAPPED" };
+    /* Tab bar (cursor == 0) */
+    float ty = py + 26 * s;
+    float tw = (pw - 22 * s) * 0.5f;
+    float tx0 = px + 8 * s;
+    float tx1 = tx0 + tw + 6 * s;
+    if (nga_menu_cursor == 0) {
+        gles_ui_rect(px + 6 * s, ty - 2 * s, pw - 12 * s, 18 * s, 55, 105, 185, 150);
+    }
+    /* Tab 0: GRAPHICS */
+    gles_ui_rect(tx0, ty, tw, 14 * s,
+        nga_menu_tab == 0 ? 55 : 30,
+        nga_menu_tab == 0 ? 110 : 38,
+        nga_menu_tab == 0 ? 195 : 54,
+        nga_menu_tab == 0 ? 245 : 220);
+    nga_draw_text(tx0 + 18 * s, ty + 3.5f * s, s * 0.92f, "GRAPHICS",
+        nga_menu_tab == 0 ? 255 : 155,
+        nga_menu_tab == 0 ? 235 : 170,
+        nga_menu_tab == 0 ? 110 : 190);
+    /* Tab 1: CHEATS */
+    gles_ui_rect(tx1, ty, tw, 14 * s,
+        nga_menu_tab == 1 ? 55 : 30,
+        nga_menu_tab == 1 ? 110 : 38,
+        nga_menu_tab == 1 ? 195 : 54,
+        nga_menu_tab == 1 ? 245 : 220);
+    nga_draw_text(tx1 + 26 * s, ty + 3.5f * s, s * 0.92f, "CHEATS",
+        nga_menu_tab == 1 ? 255 : 155,
+        nga_menu_tab == 1 ? 235 : 170,
+        nga_menu_tab == 1 ? 110 : 190);
+    gles_ui_rect(px + 8 * s, ty + 17 * s, pw - 16 * s, s, 70, 95, 135, 255);
+
     char lines[10][48];
-    snprintf(lines[0], sizeof(lines[0]), "GPU: %s", gles_enabled ? "OPENGL ES 2.0" : "SOFTWARE CPU");
-    snprintf(lines[1], sizeof(lines[1]), "3D RES: %s", res_names[gles_res_preset]);
-    snprintf(lines[2], sizeof(lines[2]), "3D SMOOTH: %s", gles_persp_fix ? "MODERN" : "ORIGINAL");
-    snprintf(lines[3], sizeof(lines[3]), "FILTER: %s", gles_tex_linear ? "LINEAR" : "NEAREST");
-    snprintf(lines[4], sizeof(lines[4]), "WIN SCALE: %dX", nga_win_scale);
-    snprintf(lines[5], sizeof(lines[5]), "FULLSCREEN: %s", nga_fullscreen ? "ON" : "OFF");
-    snprintf(lines[6], sizeof(lines[6]), "KEEP CAM DIST: %s", nga_keep_cam_dist ? "AUTO" : "OFF");
-    snprintf(lines[7], sizeof(lines[7]), "FPS: %s", fps_names[nga_fps_mode]);
-    snprintf(lines[8], sizeof(lines[8]), "AUDIO: %s", nga_audio_muted ? "MUTED" : "ON");
-    snprintf(lines[9], sizeof(lines[9]), "RESUME GAME");
+    int n_items = 0;
+    if (nga_menu_tab == 0) {
+        static const char *res_names[4] = { "1X (ORIG)", "2X HD", "3X HD", "NATIVE (AUTO)" };
+        static const char *fps_names[5] = { "30 FPS (ORIG)", "60 FPS", "120 FPS", "VSYNC", "UNCAPPED" };
+        snprintf(lines[0], sizeof(lines[0]), "GPU: %s", gles_enabled ? "OPENGL ES 2.0" : "SOFTWARE CPU");
+        snprintf(lines[1], sizeof(lines[1]), "3D RES: %s", res_names[gles_res_preset]);
+        snprintf(lines[2], sizeof(lines[2]), "3D SMOOTH: %s", gles_persp_fix ? "MODERN" : "ORIGINAL");
+        snprintf(lines[3], sizeof(lines[3]), "FILTER: %s", gles_tex_linear ? "LINEAR" : "NEAREST");
+        snprintf(lines[4], sizeof(lines[4]), "WIN SCALE: %dX", nga_win_scale);
+        snprintf(lines[5], sizeof(lines[5]), "FULLSCREEN: %s", nga_fullscreen ? "ON" : "OFF");
+        snprintf(lines[6], sizeof(lines[6]), "KEEP CAM DIST: %s", nga_keep_cam_dist ? "AUTO" : "OFF");
+        snprintf(lines[7], sizeof(lines[7]), "FPS: %s", fps_names[nga_fps_mode]);
+        snprintf(lines[8], sizeof(lines[8]), "AUDIO: %s", nga_audio_muted ? "MUTED" : "ON");
+        snprintf(lines[9], sizeof(lines[9]), "RESUME GAME");
+        n_items = 10;
+    } else {
+        snprintf(lines[0], sizeof(lines[0]), "ALL LEVELS: %s", nga_cheat_all_levels ? "ON" : "OFF");
+        snprintf(lines[1], sizeof(lines[1]), "INF HEALTH: %s", nga_cheat_inf_health ? "ON" : "OFF");
+        snprintf(lines[2], sizeof(lines[2]), "SPEED MULT: %d.%dX", nga_cheat_speed_mult / 10, nga_cheat_speed_mult % 10);
+        snprintf(lines[3], sizeof(lines[3]), "JUMP MULT: %d.%dX", nga_cheat_jump_mult / 10, nga_cheat_jump_mult % 10);
+        snprintf(lines[4], sizeof(lines[4]), "RESUME GAME");
+        n_items = 5;
+    }
 
-    for (int i = 0; i < 10; i++) {
-        float iy = py + (30 + i * 20) * s;
-        if (i == nga_menu_cursor) {
+    float row_step = (nga_menu_tab == 0) ? 19.5f : 22.0f;
+    for (int i = 0; i < n_items; i++) {
+        int row_idx = i + 1;
+        float iy = py + (50.0f + i * row_step) * s;
+        if (row_idx == nga_menu_cursor) {
             gles_ui_rect(px + 8 * s, iy - 3 * s, pw - 16 * s, 14 * s, 45, 90, 160, 220);
             nga_draw_text(px + 12 * s, iy, s, ">", 255, 230, 100);
         }
         nga_draw_text(px + 22 * s, iy, s, lines[i],
-            i == nga_menu_cursor ? 255 : 210,
-            i == nga_menu_cursor ? 255 : 220,
-            i == nga_menu_cursor ? 255 : 230);
+            row_idx == nga_menu_cursor ? 255 : 210,
+            row_idx == nga_menu_cursor ? 255 : 220,
+            row_idx == nga_menu_cursor ? 255 : 230);
+    }
+
+    if (nga_menu_tab == 1) {
+        nga_draw_text(px + 10 * s, py + ph - 38 * s, s * 0.68f, "ALL LEVELS DOES NOT OVERWRITE SAVE", 145, 225, 165);
     }
     char dev_line[64];
     snprintf(dev_line, sizeof(dev_line), "DEV: %s", gles_enabled ? gles_renderer_short : "SOFTWARE CPU");
-    nga_draw_text(px + 10 * s, py + ph - 26 * s, s * 0.68f, dev_line, 130, 210, 255);
-    nga_draw_text(px + 10 * s, py + ph - 13 * s, s * 0.72f, "ARROWS:CHANGE  TAB:CLOSE", 150, 175, 205);
+    nga_draw_text(px + 10 * s, py + ph - 25 * s, s * 0.68f, dev_line, 130, 210, 255);
+    nga_draw_text(px + 10 * s, py + ph - 12 * s, s * 0.68f, "ARROWS:CHANGE  Q/E:TAB  TAB:CLOSE", 150, 175, 205);
     gles_ui_flush();
 }
 
 static void nga_menu_adjust(Context *ctx, int dir) {
-    switch (nga_menu_cursor) {
-    case 0: gles_enabled = !gles_enabled; break;
-    case 1: nga_apply_resolution(ctx, (gles_res_preset + dir + 4) % 4); break;
-    case 2: gles_persp_fix = !gles_persp_fix; break;
-    case 3: nga_apply_filter(!gles_tex_linear); break;
-    case 4: {
-        if (nga_fullscreen && nga_window) {
-            nga_fullscreen = 0;
-            SDL_SetWindowFullscreen(nga_window, false);
-        }
-        int next = nga_win_scale + dir;
-        if (next < 2) next = 4;
-        if (next > 4) next = 2;
-        nga_apply_win_scale(next);
-        break;
+    if (nga_menu_cursor == 0) {
+        nga_menu_switch_tab(nga_menu_tab + dir);
+        return;
     }
-    case 5:
-        nga_fullscreen = !nga_fullscreen;
-        if (nga_window) {
-            SDL_SetWindowFullscreen(nga_window, nga_fullscreen ? true : false);
-            SDL_SyncWindow(nga_window);
-            nga_sync_window_size();
+    int item = nga_menu_cursor - 1;
+    int saved = 0;
+    if (nga_menu_tab == 0) {
+        switch (item) {
+        case 0: gles_enabled = !gles_enabled; saved = 1; break;
+        case 1: nga_apply_resolution(ctx, (gles_res_preset + dir + 4) % 4); saved = 1; break;
+        case 2: gles_persp_fix = !gles_persp_fix; saved = 1; break;
+        case 3: nga_apply_filter(!gles_tex_linear); saved = 1; break;
+        case 4: {
+            if (nga_fullscreen && nga_window) {
+                nga_fullscreen = 0;
+                SDL_SetWindowFullscreen(nga_window, false);
+            }
+            int next = nga_win_scale + dir;
+            if (next < 2) next = 4;
+            if (next > 4) next = 2;
+            nga_apply_win_scale(next);
+            saved = 1;
+            break;
         }
-        break;
-    case 6:
-        nga_keep_cam_dist = !nga_keep_cam_dist;
-        break;
-    case 7:
-        nga_fps_mode = (nga_fps_mode + dir + 5) % 5;
-        nga_next_tick_ns = 0;
-        if (gles_ready && nga_window) SDL_GL_SetSwapInterval(nga_fps_mode == 3 ? 1 : 0);
-        break;
-    case 8:
-        nga_audio_muted = !nga_audio_muted;
-        if (!nga_audio_muted && !nga_sdl_audio) nga_audio_ensure();
-        if (nga_sdl_audio) {
-            if (nga_audio_muted) SDL_PauseAudioStreamDevice(nga_sdl_audio);
-            else if (nga_audio_playing) SDL_ResumeAudioStreamDevice(nga_sdl_audio);
+        case 5:
+            nga_fullscreen = !nga_fullscreen;
+            if (nga_window) {
+                SDL_SetWindowFullscreen(nga_window, nga_fullscreen ? true : false);
+                SDL_SyncWindow(nga_window);
+                nga_sync_window_size();
+            }
+            saved = 1;
+            break;
+        case 6:
+            nga_keep_cam_dist = !nga_keep_cam_dist;
+            saved = 1;
+            break;
+        case 7:
+            nga_fps_mode = (nga_fps_mode + dir + 5) % 5;
+            nga_next_tick_ns = 0;
+            if (gles_ready && nga_window) SDL_GL_SetSwapInterval(nga_fps_mode == 3 ? 1 : 0);
+            saved = 1;
+            break;
+        case 8:
+            nga_audio_muted = !nga_audio_muted;
+            if (!nga_audio_muted && !nga_sdl_audio) nga_audio_ensure();
+            if (nga_sdl_audio) {
+                if (nga_audio_muted) SDL_PauseAudioStreamDevice(nga_sdl_audio);
+                else if (nga_audio_playing) SDL_ResumeAudioStreamDevice(nga_sdl_audio);
+            }
+            saved = 1;
+            break;
+        case 9: nga_menu_open = 0; break;
         }
-        break;
-    case 9: nga_menu_open = 0; break;
+    } else {
+        switch (item) {
+        case 0:
+            nga_cheat_all_levels = !nga_cheat_all_levels;
+            saved = 1;
+            break;
+        case 1:
+            nga_cheat_inf_health = !nga_cheat_inf_health;
+            saved = 1;
+            break;
+        case 2:
+            nga_cheat_speed_mult += dir * 5;
+            if (nga_cheat_speed_mult < 10) nga_cheat_speed_mult = 50;
+            if (nga_cheat_speed_mult > 50) nga_cheat_speed_mult = 10;
+            saved = 1;
+            break;
+        case 3:
+            nga_cheat_jump_mult += dir * 5;
+            if (nga_cheat_jump_mult < 10) nga_cheat_jump_mult = 50;
+            if (nga_cheat_jump_mult > 50) nga_cheat_jump_mult = 10;
+            saved = 1;
+            break;
+        case 4:
+            nga_menu_open = 0;
+            break;
+        }
     }
-    if (nga_menu_cursor < 9) nga_port_settings_save();
-    nga_logf("menu adjust: cursor=%d gles=%d res=%d persp=%d filter=%d scale=%d full=%d camdist=%d fps=%d muted=%d",
-             nga_menu_cursor, gles_enabled, gles_res_preset, gles_persp_fix, gles_tex_linear,
-             nga_win_scale, nga_fullscreen, nga_keep_cam_dist, nga_fps_mode, nga_audio_muted);
+    if (saved) nga_port_settings_save();
+    nga_logf("menu adjust: tab=%d cursor=%d all_lvl=%d inf_hp=%d spd=%d jmp=%d",
+             nga_menu_tab, nga_menu_cursor, nga_cheat_all_levels, nga_cheat_inf_health,
+             nga_cheat_speed_mult, nga_cheat_jump_mult);
 }
 
 static void nga_audio_pump(Context *ctx) {
@@ -3833,12 +4067,17 @@ static void nga_present(Context *ctx) {
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
                     SDL_Scancode sc = ev.key.scancode;
+                    int nrows = nga_menu_row_count();
                     if (sc == SDL_SCANCODE_TAB || sc == SDL_SCANCODE_ESCAPE) {
                         nga_menu_open = 0;
+                    } else if (sc == SDL_SCANCODE_Q) {
+                        nga_menu_switch_tab(nga_menu_tab - 1);
+                    } else if (sc == SDL_SCANCODE_E) {
+                        nga_menu_switch_tab(nga_menu_tab + 1);
                     } else if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_W) {
-                        nga_menu_cursor = (nga_menu_cursor + 9) % 10;
+                        nga_menu_cursor = (nga_menu_cursor + nrows - 1) % nrows;
                     } else if (sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_S) {
-                        nga_menu_cursor = (nga_menu_cursor + 1) % 10;
+                        nga_menu_cursor = (nga_menu_cursor + 1) % nrows;
                     } else if (sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_A) {
                         nga_menu_adjust(ctx, -1);
                     } else if (sc == SDL_SCANCODE_RIGHT || sc == SDL_SCANCODE_D || sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
@@ -3846,12 +4085,17 @@ static void nga_present(Context *ctx) {
                     }
                 } else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
                     uint8_t btn = ev.gbutton.button;
+                    int nrows = nga_menu_row_count();
                     if (btn == SDL_GAMEPAD_BUTTON_BACK || btn == SDL_GAMEPAD_BUTTON_EAST) {
                         nga_menu_open = 0;
+                    } else if (btn == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) {
+                        nga_menu_switch_tab(nga_menu_tab - 1);
+                    } else if (btn == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) {
+                        nga_menu_switch_tab(nga_menu_tab + 1);
                     } else if (btn == SDL_GAMEPAD_BUTTON_DPAD_UP) {
-                        nga_menu_cursor = (nga_menu_cursor + 9) % 10;
+                        nga_menu_cursor = (nga_menu_cursor + nrows - 1) % nrows;
                     } else if (btn == SDL_GAMEPAD_BUTTON_DPAD_DOWN) {
-                        nga_menu_cursor = (nga_menu_cursor + 1) % 10;
+                        nga_menu_cursor = (nga_menu_cursor + 1) % nrows;
                     } else if (btn == SDL_GAMEPAD_BUTTON_DPAD_LEFT) {
                         nga_menu_adjust(ctx, -1);
                     } else if (btn == SDL_GAMEPAD_BUTTON_DPAD_RIGHT || btn == SDL_GAMEPAD_BUTTON_SOUTH) {
@@ -4261,6 +4505,35 @@ static Code host_lookup(Context *ctx, uint32_t address) {
     if ((aligned == 0x000D293Cu || aligned == 0x00019C6Cu || aligned == 0x000D2800u) &&
         nga_keep_cam_dist && nga_cam_dist_scale > 1.001f && !nga_in_cam_pos_hook) {
         return nga_cam_pos_trampoline;
+    }
+    if ((aligned == 0x000560C0u || aligned == 0x000555BCu || aligned == 0x00046A40u) &&
+        !nga_in_all_levels_hook) {
+        return nga_all_levels_trampoline;
+    }
+    if (aligned == 0x000300FCu && nga_cheat_inf_health && ctx->r[1] == 0x16u) {
+        uint32_t settings = nga_get_settings_ptr();
+        if (settings) {
+            int32_t lives = (int32_t)guest_read32(settings + 0x98u);
+            if (lives < 99) guest_write32(settings + 0x98u, (uint32_t)(lives + 1));
+        }
+    }
+    if (aligned == 0x000CE418u && (nga_cheat_speed_mult > 10 || nga_cheat_jump_mult > 10)) {
+        uint32_t lr = ctx->r[14] & ~1u;
+        if (nga_cheat_jump_mult > 10 && lr >= 0x0004B4B0u && lr < 0x0004BCD0u) {
+            float mag;
+            memcpy(&mag, &ctx->r[2], 4);
+            mag *= (float)nga_cheat_jump_mult * 0.1f;
+            memcpy(&ctx->r[2], &mag, 4);
+        } else if (nga_cheat_speed_mult > 10 && lr >= 0x000286C0u && lr < 0x00029D5Cu) {
+            float mag;
+            memcpy(&mag, &ctx->r[2], 4);
+            mag *= (float)nga_cheat_speed_mult * 0.1f;
+            memcpy(&ctx->r[2], &mag, 4);
+        }
+    }
+    if ((aligned == 0x00048E20u || aligned == 0x000286C0u) && nga_cheat_speed_mult > 10 &&
+        !nga_in_speed_cap_hook) {
+        return nga_speed_cap_trampoline;
     }
     if (aligned == 0x0002ECE8u && gles_persp_fix) {
         static int smooth_env_checked = 0;
