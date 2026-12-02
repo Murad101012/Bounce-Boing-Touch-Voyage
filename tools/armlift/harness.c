@@ -3919,6 +3919,12 @@ static Code host_lookup(Context *ctx, uint32_t address) {
             if (up)   { fprintf(stderr, "test_key UP 0x%08X at tick %d\n", tk, kt); nga_send_key(ctx, tk, 0); }
         }
     }
+    if (ctx->r[14] == 0x000328F4u) {
+        /* Repurposed MI_MAIN_NGAGE (cmd=47) in Main Menu & Pause Menu -> open Port Settings overlay. */
+        nga_menu_open = 1;
+        ctx->r[0] = 0u;
+        return hle_ret_lr;
+    }
     if (aligned == 0x3B8A4u) { hle_load_scene = ctx->r[0]; hle_pump_total = 0; }
     if (aligned == 0x0003E168u) {
         /* Skip the offline "Submit score to N-Gage Arena?" prompt (Menu page 19)
@@ -3944,42 +3950,25 @@ static Code host_lookup(Context *ctx, uint32_t address) {
                             guest_read32(sk0 + 0x14u) == 19u) {
                             guest_write32(sk0 + 0x10u, 3u);
                             guest_write32(sk0 + 0x14u, 0xFFFFFFFFu);
-                            /* Also remove offline "N-Gage" item (locId=17, cmd=47) from
-                               Main Menu (page 0) and In-Game Pause Menu (page 22). */
-                            static const uint32_t ng_pages[2] = { 0u, 22u };
-                            for (int pi = 0; pi < 2; pi++) {
-                                uint32_t pg = guest_read32(pages + ng_pages[pi] * 4u);
-                                if (pg < HEAP_BASE || pg >= HEAP_BASE + HEAP_SIZE - 0x90u) continue;
-                                uint32_t arr = guest_read32(pg + 0x44u);
-                                uint32_t cnt = guest_read32(pg + 0x48u);
-                                if (arr < HEAP_BASE || arr >= HEAP_BASE + HEAP_SIZE || cnt > 32u) continue;
-                                uint32_t widx = 0;
-                                uint32_t removed_y14 = 0, removed_y2c = 0;
-                                int removed_any = 0;
-                                for (uint32_t j = 0; j < cnt; j++) {
-                                    uint32_t it = guest_read32(arr + j * 4u);
-                                    if (it >= HEAP_BASE && it < HEAP_BASE + HEAP_SIZE - 0x80u &&
-                                        guest_read32(it + 0x10u) == 47u &&
-                                        guest_read32(it + 0x7Cu) == 17u) {
-                                        removed_y14 = guest_read32(it + 0x14u);
-                                        removed_y2c = guest_read32(it + 0x2Cu);
-                                        removed_any = 1;
-                                        continue;
-                                    }
-                                    if (widx != j) {
-                                        guest_write32(arr + widx * 4u, it);
-                                        if (removed_any && it >= HEAP_BASE && it < HEAP_BASE + HEAP_SIZE - 0x80u) {
-                                            uint32_t cur_y14 = guest_read32(it + 0x14u);
-                                            uint32_t cur_y2c = guest_read32(it + 0x2Cu);
-                                            guest_write32(it + 0x14u, removed_y14);
-                                            guest_write32(it + 0x2Cu, removed_y2c);
-                                            removed_y14 = cur_y14;
-                                            removed_y2c = cur_y2c;
+                            /* Remove N-Gage phone orientation "Display"/"Ekran" item
+                               (locId=24) from Options menu (page 10). */
+                            uint32_t pg10 = guest_read32(pages + 10u * 4u);
+                            if (pg10 >= HEAP_BASE && pg10 < HEAP_BASE + HEAP_SIZE - 0x90u) {
+                                uint32_t arr = guest_read32(pg10 + 0x44u);
+                                uint32_t cnt = guest_read32(pg10 + 0x48u);
+                                if (arr >= HEAP_BASE && arr < HEAP_BASE + HEAP_SIZE && cnt <= 32u) {
+                                    uint32_t widx = 0;
+                                    for (uint32_t j = 0; j < cnt; j++) {
+                                        uint32_t it = guest_read32(arr + j * 4u);
+                                        if (it >= HEAP_BASE && it < HEAP_BASE + HEAP_SIZE - 0x80u &&
+                                            guest_read32(it + 0x7Cu) == 24u) {
+                                            continue;
                                         }
+                                        if (widx != j) guest_write32(arr + widx * 4u, it);
+                                        widx++;
                                     }
-                                    widx++;
+                                    if (widx != cnt) guest_write32(pg10 + 0x48u, widx);
                                 }
-                                if (widx != cnt) guest_write32(pg + 0x48u, widx);
                             }
                             arena_skip_menu = menu;
                         }

@@ -36,7 +36,7 @@ AZ_STRINGS = [
     "Oyna",                                                             # 14 MI_MAIN_PLAY
     "Reytinqlər",                                                       # 15 MI_MAIN_HIGHSCORES
     "Seçimlər",                                                         # 16 MI_MAIN_OPTIONS
-    "N\xadGage",                                                        # 17 MI_MAIN_NGAGE
+    "Port seçimləri",                                                   # 17 MI_MAIN_NGAGE (repurposed for Port Settings)
     "Çıxış",                                                            # 18 MI_MAIN_EXIT
     "Seçimlər",                                                         # 19 MT_OPTIONS
     "Oyun məlumatı",                                                    # 20 MI_OPTIONS_GAMEDATA
@@ -466,17 +466,46 @@ def patch_localization():
     pos += nlangs * 4
     str_data = loc[pos:]
 
+    # Rewrite key[17] (MI_MAIN_NGAGE) in all existing languages to "Port Settings"
+    # so the repurposed menu item looks natural in every language.
+    PORT_SETTINGS_BY_ID = {
+        0: "Port Settings",       # English
+        1: "Paramètres port",     # Français
+        3: "Impostazioni port",   # Italiano
+        2: "Port-Optionen",       # Deutsch
+        4: "Ajustes port",        # Español
+        20: "Port Settings",      # 简体中文
+        73: "Port Settings",      # 繁體中文
+    }
+    rebuilt_blocks = []
+    for li in range(nlangs):
+        p = offsets[li]
+        blk = bytearray()
+        for ki in range(cnt):
+            l = struct.unpack_from(">H", str_data, p)[0]
+            p += 2
+            s_bytes = str_data[p : p + l]
+            p += l
+            if ki == 17 and lang_ids[li] in PORT_SETTINGS_BY_ID:
+                s_bytes = PORT_SETTINGS_BY_ID[lang_ids[li]].encode("utf-8")
+            blk += struct.pack(">H", len(s_bytes)) + s_bytes
+        rebuilt_blocks.append(bytes(blk))
+
     # Encode Azerbaijani string block
     az_block = bytearray()
     for s in AZ_STRINGS:
         b = s.encode("utf-8")
         az_block += struct.pack(">H", len(b)) + b
+    rebuilt_blocks.append(bytes(az_block))
 
     # Rebuild localization.bin with Azerbaijani appended
     new_lang_ids = lang_ids + [AZ_LANG_ID]
     new_lang_names = lang_names + ["Azərbaycanca"]
-    new_offsets = offsets + [len(str_data)]
-    new_str_data = str_data + bytes(az_block)
+    new_offsets = []
+    new_str_data = bytearray()
+    for blk in rebuilt_blocks:
+        new_offsets.append(len(new_str_data))
+        new_str_data += blk
 
     out = bytearray()
     out += struct.pack(">HH", cnt, 0)
