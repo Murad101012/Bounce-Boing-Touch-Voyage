@@ -4238,22 +4238,29 @@ static void nga_update_gyro_movement(void) {
     float d[3] = {0.0f, 0.0f, 0.0f};
     if (!SDL_GetSensorData(nga_accel_sensor, d, 3)) return;
 
-    /* In Android landscape: d[1] is left/right tilt, d[0] is forward/back tilt.
-       Flip sign if device is in reverse landscape. */
+    /* Compute true tilt angles in degrees via atan2 so sensitivity is uniform
+       at ANY holding angle (flat, 45 deg, or upright). Just ~12 deg of tilt
+       reaches full speed while keeping the screen comfortably facing you. */
     float sign = 1.0f;
     SDL_DisplayID did = SDL_GetDisplayForWindow(nga_window);
     if (did && SDL_GetCurrentDisplayOrientation(did) == SDL_ORIENTATION_LANDSCAPE_FLIPPED) {
         sign = -1.0f;
     }
-    float raw_lr = d[1] * sign;
-    float raw_fb = d[0] * sign;
+    float roll_deg  = atan2f(d[1] * sign, sqrtf(d[0] * d[0] + d[2] * d[2])) * 57.29578f;
+    float pitch_deg = atan2f(d[0] * sign, d[2]) * 57.29578f;
     if (!nga_gyro_calibrated) {
-        nga_gyro_cal_x = raw_lr;
-        nga_gyro_cal_y = raw_fb;
+        nga_gyro_cal_x = roll_deg;
+        nga_gyro_cal_y = pitch_deg;
         nga_gyro_calibrated = 1;
     }
-    float ax = (raw_lr - nga_gyro_cal_x) / 3.6f;
-    float ay = -(raw_fb - nga_gyro_cal_y) / 3.6f;
+    float dr = roll_deg - nga_gyro_cal_x;
+    float dp = pitch_deg - nga_gyro_cal_y;
+    if (dp > 180.0f) dp -= 360.0f;
+    if (dp < -180.0f) dp += 360.0f;
+
+    const float full_deg = 12.0f; /* 12 degrees of gentle tilt = 100% full speed */
+    float ax = dr / full_deg;
+    float ay = -dp / full_deg;
     float mag = sqrtf(ax * ax + ay * ay);
     if (mag > 0.14f) {
         if (mag > 1.0f) { ax /= mag; ay /= mag; mag = 1.0f; }
