@@ -4715,35 +4715,31 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         uint32_t u_in = ctx->r[1];
         memcpy(&orig_fov, &u_in, 4);
         if (asp > 0.755f && orig_fov > 0.1f && orig_fov < 3.0f) {
+            /* Equal-area / constant-diagonal FOV scaling from 3:4 portrait:
+               at 4:3 landscape this is an exact 90-deg rotation of 240x320;
+               at 16:9+ it gives wide Hor+ view while capping hFOV below the
+               NRenderer fixed-point clipper's corner-cull threshold. Record the
+               exact vertical zoom ratio (tan_h_orig / tan_h) so KEEP CAM DIST
+               can pull the camera back proportionally to preserve portrait framing. */
+            float tan_h_orig = tanf(orig_fov * 0.5f);
+            float tan_h = tan_h_orig * sqrtf(0.75f / asp);
             if (nga_death_scene_frame > 0u && nga_frame_count <= nga_death_scene_frame + 2u) {
-                /* DeathScene uses a fixed static camera (no getCameraPos pull-back):
-                   keep original vertical FOV (Hor+) so Bounce falls completely off-screen. */
-                nga_cam_dist_scale = 1.0f;
-                uint32_t u_asp;
-                memcpy(&u_asp, &asp, 4);
-                guest_write32(ctx->r[13] + 0u, u_asp);
-            } else {
-                /* Equal-area / constant-diagonal FOV scaling from 3:4 portrait:
-                   at 4:3 landscape this is an exact 90-deg rotation of 240x320;
-                   at 16:9+ it gives wide Hor+ view while capping hFOV below the
-                   NRenderer fixed-point clipper's corner-cull threshold. Record the
-                   exact vertical zoom ratio (tan_h_orig / tan_h) so KEEP CAM DIST
-                   can pull the camera back proportionally to preserve portrait framing. */
-                float tan_h_orig = tanf(orig_fov * 0.5f);
-                float tan_h = tan_h_orig * sqrtf(0.75f / asp);
-                if (tan_h > 1.28f) tan_h = 1.28f;
-                if (tan_h < 0.1f) tan_h = 0.1f;
-                float sc = tan_h_orig / tan_h;
-                if (sc < 1.0f) sc = 1.0f;
-                if (sc > 2.5f) sc = 2.5f;
-                nga_cam_dist_scale = sc;
-                float new_fov = 2.0f * atanf(tan_h);
-                uint32_t u_fov, u_asp;
-                memcpy(&u_fov, &new_fov, 4);
-                memcpy(&u_asp, &asp, 4);
-                ctx->r[1] = u_fov;
-                guest_write32(ctx->r[13] + 0u, u_asp);
+                /* Slightly tighten vertical FOV in DeathScene so Bounce falls
+                   completely below the bottom edge with no peeking sliver. */
+                tan_h *= 0.88f;
             }
+            if (tan_h > 1.28f) tan_h = 1.28f;
+            if (tan_h < 0.1f) tan_h = 0.1f;
+            float sc = tan_h_orig / tan_h;
+            if (sc < 1.0f) sc = 1.0f;
+            if (sc > 2.5f) sc = 2.5f;
+            nga_cam_dist_scale = sc;
+            float new_fov = 2.0f * atanf(tan_h);
+            uint32_t u_fov, u_asp;
+            memcpy(&u_fov, &new_fov, 4);
+            memcpy(&u_asp, &asp, 4);
+            ctx->r[1] = u_fov;
+            guest_write32(ctx->r[13] + 0u, u_asp);
         } else {
             nga_cam_dist_scale = 1.0f;
         }
