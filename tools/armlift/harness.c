@@ -4453,9 +4453,9 @@ static Code host_lookup(Context *ctx, uint32_t address) {
                                             if (lid == 24u) continue;
                                             if (lid == 23u) {
                                                 /* Redirect Options -> Keys ("Düymələr") to native
-                                                   Port Settings CONTROLS tab (keyboard + gamepad). */
+                                                   Port Settings while staying on Options (page 10). */
                                                 guest_write32(it + 0x10u, 47u);
-                                                guest_write32(it + 0x14u, 0xFFFFFFFFu);
+                                                guest_write32(it + 0x14u, 10u);
                                             }
                                         }
                                         if (widx != j) guest_write32(arr + widx * 4u, it);
