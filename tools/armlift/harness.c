@@ -3870,6 +3870,16 @@ static void nga_present(Context *ctx) {
     }
 
     SDL_GL_SwapWindow(nga_window);
+    {
+        static int last_ww = 0, last_wh = 0;
+        int cww = 0, cwh = 0;
+        SDL_GetWindowSizeInPixels(nga_window, &cww, &cwh);
+        if (cww >= 64 && cwh >= 64 && (cww != last_ww || cwh != last_wh)) {
+            last_ww = cww;
+            last_wh = cwh;
+            nga_pending_resize = 1;
+        }
+    }
     if (nga_pending_resize) {
         nga_pending_resize = 0;
         nga_sync_window_size();
