@@ -3252,6 +3252,26 @@ void nga_frame_boundary(Context *ctx) {
        window events so close/input stay responsive between ticks. */
     nga_ensure_window();
 
+    /* Infinite Health/Lives: keep settings->lives (+0x98) from ever decreasing
+       (works regardless of direct vs indirect calls to GameFlowManager::handleEvent). */
+    {
+        static int32_t saved_lives = -1;
+        if (!nga_cheat_inf_health) {
+            saved_lives = -1;
+        } else {
+            uint32_t settings = nga_get_settings_ptr();
+            if (settings) {
+                int32_t cur = (int32_t)guest_read32(settings + 0x98u);
+                if (saved_lives < 1) {
+                    saved_lives = (cur > 0) ? cur : 5;
+                } else if (cur > saved_lives && cur <= 99) {
+                    saved_lives = cur;
+                } else if (cur < saved_lives) {
+                    guest_write32(settings + 0x98u, (uint32_t)saved_lives);
+                }
+            }
+        }
+    }
 }
 
 static void nga_write_render_dims(uint32_t rc) {
