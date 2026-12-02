@@ -3195,6 +3195,81 @@ static void nga_prefer_discrete_gpu(void) {
     }
 }
 
+static int nga_port_settings_path(char *out, size_t out_cap) {
+    const char *dis = getenv("NGA_SAVE_DISABLE");
+    if (dis && dis[0] && dis[0] != '0') return 0;
+    char dir[3072];
+    const char *env_dir = getenv("NGA_SAVE_DIR");
+    const char *xdg = getenv("XDG_DATA_HOME");
+    const char *home = getenv("HOME");
+    if (env_dir && env_dir[0]) {
+        snprintf(dir, sizeof(dir), "%s", env_dir);
+    } else if (xdg && xdg[0]) {
+        snprintf(dir, sizeof(dir), "%s/bounce-boing-voyage/saves", xdg);
+    } else if (home && home[0]) {
+        snprintf(dir, sizeof(dir), "%s/.local/share/bounce-boing-voyage/saves", home);
+    } else {
+        snprintf(dir, sizeof(dir), "saves");
+    }
+    if (nga_mkdirs(dir) != 0) return 0;
+    snprintf(out, out_cap, "%s/port_settings.cfg", dir);
+    return 1;
+}
+
+static void nga_port_settings_load(void) {
+    static int loaded = 0;
+    if (loaded) return;
+    loaded = 1;
+    char path[4096];
+    if (!nga_port_settings_path(path, sizeof(path))) return;
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        char key[64];
+        int val = 0;
+        if (sscanf(line, "%63[^=]=%d", key, &val) != 2) continue;
+        if (!strcmp(key, "gles_enabled")) gles_enabled = val ? 1 : 0;
+        else if (!strcmp(key, "gles_res_preset") && val >= 0 && val <= 3) gles_res_preset = val;
+        else if (!strcmp(key, "gles_persp_fix")) gles_persp_fix = val ? 1 : 0;
+        else if (!strcmp(key, "gles_tex_linear")) { gles_tex_linear = val ? 1 : 0; nga_filter_linear = gles_tex_linear; }
+        else if (!strcmp(key, "win_scale") && val >= 2 && val <= 4) nga_win_scale = val;
+        else if (!strcmp(key, "fullscreen")) nga_fullscreen = val ? 1 : 0;
+        else if (!strcmp(key, "keep_cam_dist")) nga_keep_cam_dist = val ? 1 : 0;
+        else if (!strcmp(key, "fps_mode") && val >= 0 && val <= 4) nga_fps_mode = val;
+        else if (!strcmp(key, "audio_muted")) nga_audio_muted = val ? 1 : 0;
+    }
+    fclose(fp);
+    nga_logf("port_settings: loaded \"%s\"", path);
+}
+
+static void nga_port_settings_save(void) {
+    char path[4096], tmp[4120];
+    if (!nga_port_settings_path(path, sizeof(path))) return;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *fp = fopen(tmp, "w");
+    if (!fp) return;
+    fprintf(fp,
+            "gles_enabled=%d\n"
+            "gles_res_preset=%d\n"
+            "gles_persp_fix=%d\n"
+            "gles_tex_linear=%d\n"
+            "win_scale=%d\n"
+            "fullscreen=%d\n"
+            "keep_cam_dist=%d\n"
+            "fps_mode=%d\n"
+            "audio_muted=%d\n",
+            gles_enabled, gles_res_preset, gles_persp_fix, gles_tex_linear,
+            nga_win_scale, nga_fullscreen, nga_keep_cam_dist, nga_fps_mode, nga_audio_muted);
+    int ok = (fflush(fp) == 0);
+    if (fclose(fp) != 0) ok = 0;
+    if (ok && rename(tmp, path) == 0) {
+        nga_logf("port_settings: saved \"%s\"", path);
+    } else {
+        unlink(tmp);
+    }
+}
+
 static void nga_ensure_window(void) {
     const char *env = getenv("NGA_WINDOW");
     const char *hg = getenv("NGA_HEADLESS_GLES");
@@ -3202,6 +3277,7 @@ static void nga_ensure_window(void) {
     int want_hidden = (hg && hg[0] && hg[0] != '0');
     if (!want_win && !want_hidden) return;
     if (!nga_window && !nga_window_failed) {
+        nga_port_settings_load();
         nga_prefer_discrete_gpu();
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { fprintf(stderr, "sdl: init failed (%s), continuing headless\n", SDL_GetError()); nga_window_failed = 1; return; }
         {
@@ -3229,6 +3305,10 @@ static void nga_ensure_window(void) {
         SDL_WindowFlags flags = SDL_WINDOW_OPENGL | (want_hidden ? SDL_WINDOW_HIDDEN : SDL_WINDOW_RESIZABLE);
         nga_window = SDL_CreateWindow("Bounce Boing Voyage (OpenGL ES)", init_w, init_h, flags);
         if (!nga_window) { fprintf(stderr, "sdl: window failed (%s), continuing headless\n", SDL_GetError()); nga_window_failed = 1; return; }
+        if (nga_fullscreen && !want_hidden) {
+            SDL_SetWindowFullscreen(nga_window, true);
+            SDL_SyncWindow(nga_window);
+        }
         nga_sync_window_size();
         if (!gles_init_gl(nga_window, nga_fb_w, nga_fb_h)) { fprintf(stderr, "gles: init failed, continuing headless\n"); nga_window_failed = 1; return; }
         nga_logf("gles: vendor=\"%s\" renderer=\"%s\" fbo=%ux%u",
@@ -3530,6 +3610,7 @@ static void nga_menu_adjust(Context *ctx, int dir) {
         break;
     case 9: nga_menu_open = 0; break;
     }
+    if (nga_menu_cursor < 9) nga_port_settings_save();
     nga_logf("menu adjust: cursor=%d gles=%d res=%d persp=%d filter=%d scale=%d full=%d camdist=%d fps=%d muted=%d",
              nga_menu_cursor, gles_enabled, gles_res_preset, gles_persp_fix, gles_tex_linear,
              nga_win_scale, nga_fullscreen, nga_keep_cam_dist, nga_fps_mode, nga_audio_muted);
