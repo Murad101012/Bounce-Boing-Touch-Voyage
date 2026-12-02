@@ -676,6 +676,7 @@ static float nga_gyro_g0[3] = {0.0f, 0.0f, 1.0f};
 static float nga_gyro_gf[3] = {0.0f, 0.0f, 1.0f};
 static int nga_gyro_calibrated = 0;
 static float nga_rstick_ax = 0.0f; /* right virtual stick [-1..1] for DUAL ANALOG */
+static int nga_touch_hud_hidden = 0; /* auto-hidden on gamepad input until screen touched */
 #endif
 static uint32_t nga_n3d_ctx = 0, nga_n3d_arg1 = 0, nga_n3d_arg2 = 0;
 static uint32_t nga_render_ctx = 0;
@@ -4310,7 +4311,7 @@ static void nga_update_gyro_movement(void) {
 
 static void nga_draw_touch_hud(void) {
     if (!nga_in_gameplay() || nga_menu_open || !nga_window || !gles_ready) return;
-    if (nga_touch_mode == 0) return; /* TOUCH DRAG stays completely clean */
+    if (nga_touch_mode == 0 || nga_touch_hud_hidden) return; /* clean in TOUCH DRAG or when gamepad active */
 
     int rw = 480, rh = 640;
     SDL_GetWindowSizeInPixels(nga_window, &rw, &rh);
@@ -4542,6 +4543,9 @@ static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
     int gameplay = nga_in_gameplay();
 
     if (ev->type == SDL_EVENT_FINGER_DOWN) {
+#ifdef __ANDROID__
+        nga_touch_hud_hidden = 0;
+#endif
         float fx = ev->tfinger.x, fy = ev->tfinger.y;
         int slot = -1;
         for (int i = 0; i < 8; i++) {
@@ -4825,6 +4829,9 @@ static void nga_poll_events(Context *ctx) {
             }
         } else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || ev.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
             int down = (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
+#ifdef __ANDROID__
+            if (down) nga_touch_hud_hidden = 1;
+#endif
             uint8_t btn = ev.gbutton.button;
             int gp_custom = 0;
             if (nga_in_gameplay()) {
@@ -4876,6 +4883,9 @@ static void nga_poll_events(Context *ctx) {
         } else if (ev.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
             static uint32_t gp_lstick_mask = 0u, gp_rstick_mask = 0u;
             const int dz = 12000;
+#ifdef __ANDROID__
+            if (abs(ev.gaxis.value) > dz) nga_touch_hud_hidden = 1;
+#endif
             if (ev.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
                 gp_lstick_mask &= ~(0x00080000u | 0x00100000u);
                 if (ev.gaxis.value < -dz) gp_lstick_mask |= 0x00080000u;
