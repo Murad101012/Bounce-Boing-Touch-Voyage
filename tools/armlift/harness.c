@@ -628,6 +628,7 @@ static const char *nga_gp_btn_name(int btn) {
 }
 static int nga_in_all_levels_hook = 0;
 static int nga_in_death_scene_hook = 0;
+static int nga_in_jump_hook = 0;
 static int nga_in_inf_health_hook = 0;
 static int nga_in_apply_force_hook = 0;
 static int nga_in_speed_cap_hook = 0;
@@ -3179,6 +3180,27 @@ static void nga_death_scene_trampoline(Context *ctx) {
     hle_ret_lr(ctx);
 }
 
+/* Multiply PlayerBall jump impulse directly inside PlayerBall::jump (0x0004B4B0),
+   since ActiveGameObject::applyForce (0x000CE418) is called directly rather than via host_lookup. */
+static void nga_jump_trampoline(Context *ctx) {
+    uint32_t orig_fn = ctx->r[15] & ~1u;
+    uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3];
+    int valid = (nga_cheat_jump_mult > 10 && a0 >= HEAP_BASE && a0 < HEAP_BASE + HEAP_SIZE);
+    float fy0 = valid ? nga_read_f32(a0 + 0xFCu) : 0.0f;
+    nga_in_jump_hook = 1;
+    uint32_t ret = hle_call_guest4_ret(ctx, orig_fn, a0, a1, a2, a3);
+    nga_in_jump_hook = 0;
+    if (valid) {
+        float fy1 = nga_read_f32(a0 + 0xFCu);
+        float dfy = fy1 - fy0;
+        if (dfy > 10.0f) {
+            nga_write_f32(a0 + 0xFCu, fy0 + dfy * ((float)nga_cheat_jump_mult * 0.1f));
+        }
+    }
+    ctx->r[0] = ret;
+    hle_ret_lr(ctx);
+}
+
 /* Temporarily scale PlayerBall maxSpeed (+0x1E8) and moveSpeedCap (+0x15C) during
    PlayerBall::vfunc_2 (0x00048E20) and Game::vfunc_3 (0x000286C0), restoring immediately. */
 static void nga_speed_cap_trampoline(Context *ctx) {
@@ -3192,15 +3214,18 @@ static void nga_speed_cap_trampoline(Context *ctx) {
     }
     uint32_t orig_15c = 0u, orig_1e8 = 0u;
     int scaled = 0;
-    if (nga_cheat_speed_mult > 10 && ball >= HEAP_BASE && ball < HEAP_BASE + HEAP_SIZE) {
-        float mult = (float)nga_cheat_speed_mult * 0.1f;
+    if ((nga_cheat_speed_mult > 10 || nga_cheat_jump_mult > 10) &&
+        ball >= HEAP_BASE && ball < HEAP_BASE + HEAP_SIZE) {
+        float smult = (float)nga_cheat_speed_mult * 0.1f;
+        float jmult = (float)nga_cheat_jump_mult * 0.1f;
+        float max_mult = (jmult > smult) ? jmult : smult;
         orig_15c = guest_read32(ball + 0x15Cu);
         orig_1e8 = guest_read32(ball + 0x1E8u);
         float v15c, v1e8;
         memcpy(&v15c, &orig_15c, 4);
         memcpy(&v1e8, &orig_1e8, 4);
-        v15c *= mult;
-        v1e8 *= mult;
+        v15c *= smult;
+        v1e8 *= max_mult;
         uint32_t n15c, n1e8;
         memcpy(&n15c, &v15c, 4);
         memcpy(&n1e8, &v1e8, 4);
@@ -4730,7 +4755,11 @@ static Code host_lookup(Context *ctx, uint32_t address) {
             memcpy(&ctx->r[2], &mag, 4);
         }
     }
-    if ((aligned == 0x00048E20u || aligned == 0x000286C0u) && nga_cheat_speed_mult > 10 &&
+    if (aligned == 0x0004B4B0u && nga_cheat_jump_mult > 10 && !nga_in_jump_hook) {
+        return nga_jump_trampoline;
+    }
+    if ((aligned == 0x00048E20u || aligned == 0x000286C0u) &&
+        (nga_cheat_speed_mult > 10 || nga_cheat_jump_mult > 10) &&
         !nga_in_speed_cap_hook) {
         return nga_speed_cap_trampoline;
     }
