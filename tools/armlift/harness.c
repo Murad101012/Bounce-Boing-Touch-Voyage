@@ -3075,6 +3075,8 @@ static uint32_t nga_get_settings_ptr(void) {
    restoring the real progress immediately on return so settings.sav is never overwritten. */
 static void nga_all_levels_trampoline(Context *ctx) {
     static int last_worldmap_state = -1;
+    static uint32_t last_worldmap_obj = 0u;
+    static uint64_t last_worldmap_frame = 0u;
     uint32_t orig_fn = ctx->r[15] & ~1u;
     uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3];
     uint32_t settings = nga_get_settings_ptr();
@@ -3091,11 +3093,17 @@ static void nga_all_levels_trampoline(Context *ctx) {
 
     nga_in_all_levels_hook = 1;
     uint32_t ret = hle_call_guest4_ret(ctx, orig_fn, a0, a1, a2, a3);
-    /* If toggled while already on WorldMap, refresh node visuals immediately. */
-    if (orig_fn == 0x000555BCu && last_worldmap_state != nga_cheat_all_levels &&
-        a0 >= HEAP_BASE && a0 < HEAP_BASE + HEAP_SIZE) {
-        last_worldmap_state = nga_cheat_all_levels;
-        hle_call_guest4_ret(ctx, 0x000560C0u, a0, 0u, 0u, 1u);
+    /* Refresh node visuals immediately whenever toggled OR when entering/returning to
+       WorldMap (even if the allocator reused the same WorldMap* address). */
+    if (orig_fn == 0x000555BCu && a0 >= HEAP_BASE && a0 < HEAP_BASE + HEAP_SIZE) {
+        if (last_worldmap_state != nga_cheat_all_levels ||
+            last_worldmap_obj != a0 ||
+            nga_frame_count > last_worldmap_frame + 2u) {
+            last_worldmap_state = nga_cheat_all_levels;
+            last_worldmap_obj = a0;
+            hle_call_guest4_ret(ctx, 0x000560C0u, a0, 0u, 0u, 1u);
+        }
+        last_worldmap_frame = nga_frame_count;
     }
     nga_in_all_levels_hook = 0;
 
