@@ -577,12 +577,54 @@ static int nga_filter_linear = 0; /* 0=Nearest (Crisp), 1=Linear (Smooth) */
 static int nga_fps_mode = 0; /* 0=30 FPS (Orig), 1=60 FPS, 2=120 FPS, 3=VSync, 4=Uncapped */
 static int nga_win_scale = 2; /* 2=480x640, 3=720x960, 4=960x1280 */
 static int nga_menu_open = 0;
-static int nga_menu_tab = 0; /* 0=GRAPHICS, 1=CHEATS */
+static int nga_menu_tab = 0; /* 0=GRAPHICS, 1=CHEATS, 2=CONTROLS */
 static int nga_menu_cursor = 0;
+static int nga_menu_rebind_idx = -1; /* 0..5 while waiting for key/button press */
 static int nga_cheat_all_levels = 0; /* 0=OFF, 1=ON (non-destructive) */
 static int nga_cheat_inf_health = 0; /* 0=OFF, 1=ON (lives never decrease) */
 static int nga_cheat_speed_mult = 10; /* 10..50 -> 1.0x..5.0x */
 static int nga_cheat_jump_mult = 10;  /* 10..50 -> 1.0x..5.0x */
+/* Custom keyboard (SDL_Scancode) and gamepad (SDL_GamepadButton) bindings:
+   0=UP, 1=DOWN, 2=LEFT, 3=RIGHT, 4=JUMP, 5=CHANGE FORM */
+static int nga_kb_bind[6] = {
+    SDL_SCANCODE_W, SDL_SCANCODE_S, SDL_SCANCODE_A, SDL_SCANCODE_D,
+    SDL_SCANCODE_SPACE, SDL_SCANCODE_C
+};
+static int nga_gp_bind[6] = {
+    SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+    SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
+    SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_WEST
+};
+static const uint32_t nga_bind_ngi_bits[6] = {
+    0x00020000u, 0x00040000u, 0x00080000u, 0x00100000u,
+    0x01000000u, 0x02000000u
+};
+static void nga_reset_default_binds(void) {
+    nga_kb_bind[0] = SDL_SCANCODE_W;     nga_gp_bind[0] = SDL_GAMEPAD_BUTTON_DPAD_UP;
+    nga_kb_bind[1] = SDL_SCANCODE_S;     nga_gp_bind[1] = SDL_GAMEPAD_BUTTON_DPAD_DOWN;
+    nga_kb_bind[2] = SDL_SCANCODE_A;     nga_gp_bind[2] = SDL_GAMEPAD_BUTTON_DPAD_LEFT;
+    nga_kb_bind[3] = SDL_SCANCODE_D;     nga_gp_bind[3] = SDL_GAMEPAD_BUTTON_DPAD_RIGHT;
+    nga_kb_bind[4] = SDL_SCANCODE_SPACE; nga_gp_bind[4] = SDL_GAMEPAD_BUTTON_SOUTH;
+    nga_kb_bind[5] = SDL_SCANCODE_C;     nga_gp_bind[5] = SDL_GAMEPAD_BUTTON_WEST;
+}
+static const char *nga_gp_btn_name(int btn) {
+    switch (btn) {
+    case SDL_GAMEPAD_BUTTON_SOUTH: return "A";
+    case SDL_GAMEPAD_BUTTON_EAST: return "B";
+    case SDL_GAMEPAD_BUTTON_WEST: return "X";
+    case SDL_GAMEPAD_BUTTON_NORTH: return "Y";
+    case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return "LB";
+    case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return "RB";
+    case SDL_GAMEPAD_BUTTON_LEFT_STICK: return "L3";
+    case SDL_GAMEPAD_BUTTON_RIGHT_STICK: return "R3";
+    case SDL_GAMEPAD_BUTTON_START: return "START";
+    case SDL_GAMEPAD_BUTTON_DPAD_UP: return "UP";
+    case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return "DOWN";
+    case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return "LEFT";
+    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return "RIGHT";
+    default: return "BTN";
+    }
+}
 static int nga_in_all_levels_hook = 0;
 static int nga_in_inf_health_hook = 0;
 static int nga_in_apply_force_hook = 0;
@@ -3398,6 +3440,11 @@ static void nga_port_settings_load(void) {
         else if (!strcmp(key, "cheat_inf_health")) nga_cheat_inf_health = val ? 1 : 0;
         else if (!strcmp(key, "cheat_speed_mult") && val >= 10 && val <= 50) nga_cheat_speed_mult = val;
         else if (!strcmp(key, "cheat_jump_mult") && val >= 10 && val <= 50) nga_cheat_jump_mult = val;
+        else if (!strncmp(key, "kb_bind_", 8) && key[8] >= '0' && key[8] <= '5' && val > 0 && val < SDL_SCANCODE_COUNT) {
+            nga_kb_bind[key[8] - '0'] = val;
+        } else if (!strncmp(key, "gp_bind_", 8) && key[8] >= '0' && key[8] <= '5' && val >= 0 && val < SDL_GAMEPAD_BUTTON_COUNT) {
+            nga_gp_bind[key[8] - '0'] = val;
+        }
     }
     fclose(fp);
     nga_logf("port_settings: loaded \"%s\"", path);
@@ -3426,6 +3473,9 @@ static void nga_port_settings_save(void) {
             gles_enabled, gles_res_preset, gles_persp_fix, gles_tex_linear,
             nga_win_scale, nga_fullscreen, nga_keep_cam_dist, nga_fps_mode, nga_audio_muted,
             nga_cheat_all_levels, nga_cheat_inf_health, nga_cheat_speed_mult, nga_cheat_jump_mult);
+    for (int i = 0; i < 6; i++) {
+        fprintf(fp, "kb_bind_%d=%d\ngp_bind_%d=%d\n", i, nga_kb_bind[i], i, nga_gp_bind[i]);
+    }
     int ok = (fflush(fp) == 0);
     if (fclose(fp) != 0) ok = 0;
     if (ok && rename(tmp, path) == 0) {
@@ -3682,11 +3732,14 @@ static void nga_draw_text(float x, float y, float scale, const char *s, Uint8 r,
 }
 
 static int nga_menu_row_count(void) {
-    return nga_menu_tab == 0 ? 11 : 6;
+    if (nga_menu_tab == 0) return 11;
+    if (nga_menu_tab == 1) return 6;
+    return 9; /* CONTROLS: tab + 6 actions + reset + resume */
 }
 
 static void nga_menu_switch_tab(int new_tab) {
-    new_tab = (new_tab + 2) % 2;
+    new_tab = (new_tab + 3) % 3;
+    nga_menu_rebind_idx = -1;
     if (new_tab != nga_menu_tab) {
         nga_menu_tab = new_tab;
         int n = nga_menu_row_count();
@@ -3713,34 +3766,22 @@ static void nga_draw_overlay(void) {
     nga_draw_text(px + 10 * s, py + 9 * s, s * 1.12f, "PORT SETTINGS", 255, 220, 90);
     gles_ui_rect(px + 8 * s, py + 21 * s, pw - 16 * s, s, 70, 95, 135, 255);
 
-    /* Tab bar (cursor == 0) */
+    /* Tab bar (cursor == 0): 3 tabs GRAPHICS | CHEATS | CONTROLS */
     float ty = py + 26 * s;
-    float tw = (pw - 22 * s) * 0.5f;
-    float tx0 = px + 8 * s;
-    float tx1 = tx0 + tw + 6 * s;
+    float tw = (pw - 24 * s) / 3.0f;
+    static const char *tab_names[3] = { "GRAPHICS", "CHEATS", "CONTROLS" };
     if (nga_menu_cursor == 0) {
         gles_ui_rect(px + 6 * s, ty - 2 * s, pw - 12 * s, 18 * s, 55, 105, 185, 150);
     }
-    /* Tab 0: GRAPHICS */
-    gles_ui_rect(tx0, ty, tw, 14 * s,
-        nga_menu_tab == 0 ? 55 : 30,
-        nga_menu_tab == 0 ? 110 : 38,
-        nga_menu_tab == 0 ? 195 : 54,
-        nga_menu_tab == 0 ? 245 : 220);
-    nga_draw_text(tx0 + 18 * s, ty + 3.5f * s, s * 0.92f, "GRAPHICS",
-        nga_menu_tab == 0 ? 255 : 155,
-        nga_menu_tab == 0 ? 235 : 170,
-        nga_menu_tab == 0 ? 110 : 190);
-    /* Tab 1: CHEATS */
-    gles_ui_rect(tx1, ty, tw, 14 * s,
-        nga_menu_tab == 1 ? 55 : 30,
-        nga_menu_tab == 1 ? 110 : 38,
-        nga_menu_tab == 1 ? 195 : 54,
-        nga_menu_tab == 1 ? 245 : 220);
-    nga_draw_text(tx1 + 26 * s, ty + 3.5f * s, s * 0.92f, "CHEATS",
-        nga_menu_tab == 1 ? 255 : 155,
-        nga_menu_tab == 1 ? 235 : 170,
-        nga_menu_tab == 1 ? 110 : 190);
+    for (int t = 0; t < 3; t++) {
+        float tx = px + 8 * s + t * (tw + 4 * s);
+        int act = (nga_menu_tab == t);
+        gles_ui_rect(tx, ty, tw, 14 * s,
+            act ? 55 : 30, act ? 110 : 38, act ? 195 : 54, act ? 245 : 220);
+        float text_w = (float)strlen(tab_names[t]) * 6.0f * (s * 0.80f);
+        nga_draw_text(tx + (tw - text_w) * 0.5f, ty + 4.0f * s, s * 0.80f, tab_names[t],
+            act ? 255 : 155, act ? 235 : 170, act ? 110 : 190);
+    }
     gles_ui_rect(px + 8 * s, ty + 17 * s, pw - 16 * s, s, 70, 95, 135, 255);
 
     char lines[10][48];
@@ -3759,24 +3800,41 @@ static void nga_draw_overlay(void) {
         snprintf(lines[8], sizeof(lines[8]), "AUDIO: %s", nga_audio_muted ? "MUTED" : "ON");
         snprintf(lines[9], sizeof(lines[9]), "RESUME GAME");
         n_items = 10;
-    } else {
+    } else if (nga_menu_tab == 1) {
         snprintf(lines[0], sizeof(lines[0]), "ALL LEVELS: %s", nga_cheat_all_levels ? "ON" : "OFF");
         snprintf(lines[1], sizeof(lines[1]), "INF HEALTH: %s", nga_cheat_inf_health ? "ON" : "OFF");
         snprintf(lines[2], sizeof(lines[2]), "SPEED MULT: %d.%dX", nga_cheat_speed_mult / 10, nga_cheat_speed_mult % 10);
         snprintf(lines[3], sizeof(lines[3]), "JUMP MULT: %d.%dX", nga_cheat_jump_mult / 10, nga_cheat_jump_mult % 10);
         snprintf(lines[4], sizeof(lines[4]), "RESUME GAME");
         n_items = 5;
+    } else {
+        static const char *act_names[6] = { "UP", "DOWN", "LEFT", "RIGHT", "JUMP", "FORM" };
+        for (int i = 0; i < 6; i++) {
+            if (nga_menu_rebind_idx == i) {
+                snprintf(lines[i], sizeof(lines[i]), "%s: PRESS KEY OR BTN...", act_names[i]);
+            } else {
+                const char *kn = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[i]);
+                if (!kn || !kn[0]) kn = "?";
+                snprintf(lines[i], sizeof(lines[i]), "%-5s: %-8.8s / GP:%s",
+                         act_names[i], kn, nga_gp_btn_name(nga_gp_bind[i]));
+            }
+        }
+        snprintf(lines[6], sizeof(lines[6]), "RESET DEFAULTS");
+        snprintf(lines[7], sizeof(lines[7]), "RESUME GAME");
+        n_items = 8;
     }
 
-    float row_step = (nga_menu_tab == 0) ? 19.5f : 22.0f;
+    float row_step = (nga_menu_tab == 0) ? 19.5f : ((nga_menu_tab == 2) ? 21.0f : 22.0f);
     for (int i = 0; i < n_items; i++) {
         int row_idx = i + 1;
         float iy = py + (50.0f + i * row_step) * s;
         if (row_idx == nga_menu_cursor) {
-            gles_ui_rect(px + 8 * s, iy - 3 * s, pw - 16 * s, 14 * s, 45, 90, 160, 220);
+            int reb = (nga_menu_tab == 2 && nga_menu_rebind_idx == i);
+            gles_ui_rect(px + 8 * s, iy - 3 * s, pw - 16 * s, 14 * s,
+                reb ? 160 : 45, reb ? 110 : 90, reb ? 30 : 160, 220);
             nga_draw_text(px + 12 * s, iy, s, ">", 255, 230, 100);
         }
-        nga_draw_text(px + 22 * s, iy, s, lines[i],
+        nga_draw_text(px + 22 * s, iy, s * (nga_menu_tab == 2 ? 0.90f : 1.0f), lines[i],
             row_idx == nga_menu_cursor ? 255 : 210,
             row_idx == nga_menu_cursor ? 255 : 220,
             row_idx == nga_menu_cursor ? 255 : 230);
@@ -3784,6 +3842,11 @@ static void nga_draw_overlay(void) {
 
     if (nga_menu_tab == 1) {
         nga_draw_text(px + 10 * s, py + ph - 38 * s, s * 0.68f, "ALL LEVELS DOES NOT OVERWRITE SAVE", 145, 225, 165);
+    } else if (nga_menu_tab == 2) {
+        nga_draw_text(px + 10 * s, py + ph - 38 * s, s * 0.68f,
+            nga_menu_rebind_idx >= 0 ? "PRESS ANY KEY OR GAMEPAD BTN (ESC:CANCEL)"
+                                     : "ENTER/A: REBIND KEY OR GAMEPAD BUTTON",
+            255, 230, 120);
     }
     char dev_line[64];
     snprintf(dev_line, sizeof(dev_line), "DEV: %s", gles_enabled ? gles_renderer_short : "SOFTWARE CPU");
@@ -3847,7 +3910,7 @@ static void nga_menu_adjust(Context *ctx, int dir) {
             break;
         case 9: nga_menu_open = 0; break;
         }
-    } else {
+    } else if (nga_menu_tab == 1) {
         switch (item) {
         case 0:
             nga_cheat_all_levels = !nga_cheat_all_levels;
@@ -3872,6 +3935,15 @@ static void nga_menu_adjust(Context *ctx, int dir) {
         case 4:
             nga_menu_open = 0;
             break;
+        }
+    } else {
+        if (item >= 0 && item < 6) {
+            nga_menu_rebind_idx = item;
+        } else if (item == 6) {
+            nga_reset_default_binds();
+            saved = 1;
+        } else if (item == 7) {
+            nga_menu_open = 0;
         }
     }
     if (saved) nga_port_settings_save();
@@ -3974,22 +4046,34 @@ static void nga_poll_events(Context *ctx) {
         }
         if (nga_menu_open) continue;
         if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
-            uint32_t k = nga_scancode_to_ngi(ev.key.scancode);
-            if (ev.key.scancode == SDL_SCANCODE_ESCAPE) {
+            SDL_Scancode sc = ev.key.scancode;
+            uint32_t k = 0u;
+            int custom_matched = 0;
+            if (nga_in_gameplay()) {
+                for (int bi = 0; bi < 6; bi++) {
+                    if (sc == (SDL_Scancode)nga_kb_bind[bi]) { k = nga_bind_ngi_bits[bi]; custom_matched = 1; break; }
+                }
+            }
+            if (!custom_matched) k = nga_scancode_to_ngi(sc);
+            if (sc == SDL_SCANCODE_ESCAPE) {
                 /* Escape pauses during live gameplay (LSK), and goes Back/Resume in menus (RSK). */
                 k = nga_in_gameplay() ? 0x00001000u : 0x00002000u;
-            } else if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER) {
+            } else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
                 /* Enter confirms menus/popups/worldmap, but does NOT pause during live gameplay. */
                 if (nga_in_gameplay()) k = 0u;
                 else k = nga_enter_should_press_lsk() ? 0x00001000u : 0x00010000u;
             }
             if (k) nga_send_key(ctx, k, 1);
         } else if (ev.type == SDL_EVENT_KEY_UP) {
-            uint32_t k = nga_scancode_to_ngi(ev.key.scancode);
-            if (ev.key.scancode == SDL_SCANCODE_ESCAPE) {
+            SDL_Scancode sc = ev.key.scancode;
+            for (int bi = 0; bi < 6; bi++) {
+                if (sc == (SDL_Scancode)nga_kb_bind[bi]) nga_send_key(ctx, nga_bind_ngi_bits[bi], 0);
+            }
+            uint32_t k = nga_scancode_to_ngi(sc);
+            if (sc == SDL_SCANCODE_ESCAPE) {
                 nga_send_key(ctx, 0x00001000u, 0);
                 nga_send_key(ctx, 0x00002000u, 0);
-            } else if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER) {
+            } else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
                 nga_send_key(ctx, 0x00010000u, 0);
                 nga_send_key(ctx, 0x00001000u, 0);
             } else if (k) {
@@ -3998,7 +4082,23 @@ static void nga_poll_events(Context *ctx) {
         } else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || ev.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
             int down = (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
             uint8_t btn = ev.gbutton.button;
-            if (btn == SDL_GAMEPAD_BUTTON_DPAD_UP) nga_send_key(ctx, 0x00020000u, down);
+            int gp_custom = 0;
+            if (nga_in_gameplay()) {
+                for (int bi = 0; bi < 6; bi++) {
+                    if ((int)btn == nga_gp_bind[bi]) {
+                        nga_send_key(ctx, nga_bind_ngi_bits[bi], down);
+                        gp_custom = 1;
+                        break;
+                    }
+                }
+            } else if (!down) {
+                for (int bi = 0; bi < 6; bi++) {
+                    if ((int)btn == nga_gp_bind[bi]) nga_send_key(ctx, nga_bind_ngi_bits[bi], 0);
+                }
+            }
+            if (gp_custom) {
+                /* handled by custom gameplay binding */
+            } else if (btn == SDL_GAMEPAD_BUTTON_DPAD_UP) nga_send_key(ctx, 0x00020000u, down);
             else if (btn == SDL_GAMEPAD_BUTTON_DPAD_DOWN) nga_send_key(ctx, 0x00040000u, down);
             else if (btn == SDL_GAMEPAD_BUTTON_DPAD_LEFT) nga_send_key(ctx, 0x00080000u, down);
             else if (btn == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) nga_send_key(ctx, 0x00100000u, down);
@@ -4096,6 +4196,14 @@ static void nga_present(Context *ctx) {
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
                     SDL_Scancode sc = ev.key.scancode;
+                    if (nga_menu_rebind_idx >= 0) {
+                        if (sc != SDL_SCANCODE_ESCAPE && sc != SDL_SCANCODE_TAB) {
+                            nga_kb_bind[nga_menu_rebind_idx] = (int)sc;
+                            nga_port_settings_save();
+                        }
+                        nga_menu_rebind_idx = -1;
+                        continue;
+                    }
                     int nrows = nga_menu_row_count();
                     if (sc == SDL_SCANCODE_TAB || sc == SDL_SCANCODE_ESCAPE) {
                         nga_menu_open = 0;
@@ -4114,6 +4222,14 @@ static void nga_present(Context *ctx) {
                     }
                 } else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
                     uint8_t btn = ev.gbutton.button;
+                    if (nga_menu_rebind_idx >= 0) {
+                        if (btn != SDL_GAMEPAD_BUTTON_BACK) {
+                            nga_gp_bind[nga_menu_rebind_idx] = (int)btn;
+                            nga_port_settings_save();
+                        }
+                        nga_menu_rebind_idx = -1;
+                        continue;
+                    }
                     int nrows = nga_menu_row_count();
                     if (btn == SDL_GAMEPAD_BUTTON_BACK || btn == SDL_GAMEPAD_BUTTON_EAST) {
                         nga_menu_open = 0;
@@ -4332,9 +4448,15 @@ static Code host_lookup(Context *ctx, uint32_t address) {
                                     uint32_t widx = 0;
                                     for (uint32_t j = 0; j < cnt; j++) {
                                         uint32_t it = guest_read32(arr + j * 4u);
-                                        if (it >= HEAP_BASE && it < HEAP_BASE + HEAP_SIZE - 0x80u &&
-                                            guest_read32(it + 0x7Cu) == 24u) {
-                                            continue;
+                                        if (it >= HEAP_BASE && it < HEAP_BASE + HEAP_SIZE - 0x80u) {
+                                            uint32_t lid = guest_read32(it + 0x7Cu);
+                                            if (lid == 24u) continue;
+                                            if (lid == 23u) {
+                                                /* Redirect Options -> Keys ("Düymələr") to native
+                                                   Port Settings CONTROLS tab (keyboard + gamepad). */
+                                                guest_write32(it + 0x10u, 47u);
+                                                guest_write32(it + 0x14u, 0xFFFFFFFFu);
+                                            }
                                         }
                                         if (widx != j) guest_write32(arr + widx * 4u, it);
                                         widx++;
