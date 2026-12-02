@@ -667,6 +667,13 @@ static float nga_ui_px, nga_ui_py, nga_ui_pw, nga_ui_ph;
 static float nga_ui_tab_y, nga_ui_tab_h, nga_ui_tab_x[3], nga_ui_tab_w;
 static float nga_ui_row_y[10], nga_ui_row_h;
 static int nga_ui_row_count;
+static int nga_touch_mode = 0; /* 0=TOUCH DRAG, 1=DUAL ANALOG, 2=GYRO TILT */
+#ifdef __ANDROID__
+static SDL_Sensor *nga_accel_sensor = NULL;
+static float nga_gyro_cal_x = 0.0f, nga_gyro_cal_y = 0.0f;
+static int nga_gyro_calibrated = 0;
+static float nga_rstick_ax = 0.0f; /* right virtual stick [-1..1] for DUAL ANALOG */
+#endif
 static uint32_t nga_n3d_ctx = 0, nga_n3d_arg1 = 0, nga_n3d_arg2 = 0;
 static uint32_t nga_render_ctx = 0;
 static int gles_ready;
@@ -3543,6 +3550,7 @@ static void nga_port_settings_load(void) {
         else if (!strcmp(key, "cheat_inf_health")) nga_cheat_inf_health = val ? 1 : 0;
         else if (!strcmp(key, "cheat_speed_mult") && val >= 10 && val <= 50) nga_cheat_speed_mult = val;
         else if (!strcmp(key, "cheat_jump_mult") && val >= 10 && val <= 50) nga_cheat_jump_mult = val;
+        else if (!strcmp(key, "touch_mode") && val >= 0 && val <= 2) nga_touch_mode = val;
         else if (!strncmp(key, "kb_bind_", 8) && key[8] >= '0' && key[8] <= '5' && val > 0 && val < SDL_SCANCODE_COUNT) {
             nga_kb_bind[key[8] - '0'] = val;
         } else if (!strncmp(key, "gp_bind_", 8) && key[8] >= '0' && key[8] <= '5' && val >= 0 && val < SDL_GAMEPAD_BUTTON_COUNT) {
@@ -3573,11 +3581,13 @@ static void nga_port_settings_save(void) {
             "cheat_all_levels=%d\n"
             "cheat_inf_health=%d\n"
             "cheat_speed_mult=%d\n"
-            "cheat_jump_mult=%d\n",
+            "cheat_jump_mult=%d\n"
+            "touch_mode=%d\n",
             nga_gfx_mode,
             gles_enabled, gles_res_preset, gles_persp_fix, gles_tex_linear,
             nga_win_scale, nga_fullscreen, nga_keep_cam_dist, nga_fps_mode, nga_audio_muted,
-            nga_cheat_all_levels, nga_cheat_inf_health, nga_cheat_speed_mult, nga_cheat_jump_mult);
+            nga_cheat_all_levels, nga_cheat_inf_health, nga_cheat_speed_mult, nga_cheat_jump_mult,
+            nga_touch_mode);
     for (int i = 0; i < 6; i++) {
         fprintf(fp, "kb_bind_%d=%d\ngp_bind_%d=%d\n", i, nga_kb_bind[i], i, nga_gp_bind[i]);
     }
@@ -3601,7 +3611,23 @@ static void nga_ensure_window(void) {
 #ifndef __ANDROID__
         nga_prefer_discrete_gpu();
 #endif
+#ifdef __ANDROID__
+        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_SENSOR)) { fprintf(stderr, "sdl: init failed (%s), continuing headless\n", SDL_GetError()); nga_window_failed = 1; return; }
+        {
+            int scnt = 0;
+            SDL_SensorID *sids = SDL_GetSensors(&scnt);
+            if (sids) {
+                for (int i = 0; i < scnt && !nga_accel_sensor; i++) {
+                    if (SDL_GetSensorTypeForID(sids[i]) == SDL_SENSOR_ACCEL) {
+                        nga_accel_sensor = SDL_OpenSensor(sids[i]);
+                    }
+                }
+                SDL_free(sids);
+            }
+        }
+#else
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { fprintf(stderr, "sdl: init failed (%s), continuing headless\n", SDL_GetError()); nga_window_failed = 1; return; }
+#endif
         {
             int gcnt = 0;
             SDL_JoystickID *gids = SDL_GetGamepads(&gcnt);
@@ -3846,7 +3872,11 @@ static void nga_draw_text(float x, float y, float scale, const char *s, Uint8 r,
 static int nga_menu_row_count(void) {
     if (nga_menu_tab == 0) return 11;
     if (nga_menu_tab == 1) return 6;
-    return 9; /* CONTROLS: tab + 6 actions + reset + resume */
+#ifdef __ANDROID__
+    return 4; /* CONTROLS on Android: tab + TOUCH MODE + RECENTER GYRO + RESUME */
+#else
+    return 9; /* CONTROLS on Desktop: tab + 6 actions + reset + resume */
+#endif
 }
 
 static void nga_menu_switch_tab(int new_tab) {
@@ -3931,6 +3961,13 @@ static void nga_draw_overlay(void) {
         snprintf(lines[4], sizeof(lines[4]), "RESUME GAME");
         n_items = 5;
     } else {
+#ifdef __ANDROID__
+        static const char *tm_names[3] = { "TOUCH DRAG", "DUAL ANALOG", "GYRO TILT" };
+        snprintf(lines[0], sizeof(lines[0]), "TOUCH MODE: %s", tm_names[nga_touch_mode]);
+        snprintf(lines[1], sizeof(lines[1]), "RECENTER GYRO");
+        snprintf(lines[2], sizeof(lines[2]), "RESUME GAME");
+        n_items = 3;
+#else
         static const char *act_names[6] = { "UP", "DOWN", "LEFT", "RIGHT", "JUMP", "FORM" };
         for (int i = 0; i < 6; i++) {
             if (nga_menu_rebind_idx == i) {
@@ -3945,6 +3982,7 @@ static void nga_draw_overlay(void) {
         snprintf(lines[6], sizeof(lines[6]), "RESET DEFAULTS");
         snprintf(lines[7], sizeof(lines[7]), "RESUME GAME");
         n_items = 8;
+#endif
     }
 
     float row_step = (nga_menu_tab == 0) ? 19.5f : ((nga_menu_tab == 2) ? 21.0f : 22.0f);
@@ -4084,6 +4122,18 @@ static void nga_menu_adjust(Context *ctx, int dir) {
             break;
         }
     } else {
+#ifdef __ANDROID__
+        if (item == 0) {
+            nga_touch_mode = (nga_touch_mode + dir + 3) % 3;
+            nga_gyro_calibrated = 0;
+            saved = 1;
+        } else if (item == 1) {
+            nga_gyro_calibrated = 0;
+            nga_menu_open = 0;
+        } else if (item == 2) {
+            nga_menu_open = 0;
+        }
+#else
         if (item >= 0 && item < 6) {
             nga_menu_rebind_idx = item;
         } else if (item == 6) {
@@ -4092,6 +4142,7 @@ static void nga_menu_adjust(Context *ctx, int dir) {
         } else if (item == 7) {
             nga_menu_open = 0;
         }
+#endif
     }
     if (saved) nga_port_settings_save();
     nga_logf("menu adjust: tab=%d cursor=%d all_lvl=%d inf_hp=%d spd=%d jmp=%d",
@@ -4145,10 +4196,12 @@ static void nga_touch_apply_masks(Context *ctx) {
     if (nga_touch_moving) {
         /* Hold Forward so Game::vfunc_3 computes the exact camera-forward force
            magnitude, which nga_speed_cap_trampoline then redirects along the true
-           2D analog drag vector (ax right, ay forward) without rotating the camera! */
+           2D analog drag/stick/gyro vector without rotating the camera! */
         want |= 0x00020000u;
-    } else {
-        /* Left/right 10% edge rotation only works when player is not moving. */
+    }
+    /* In TOUCH DRAG mode (0), edge rotation is suppressed while moving.
+       In DUAL ANALOG (1) and GYRO TILT (2), rotation works simultaneously with movement. */
+    if (nga_touch_mode != 0 || !nga_touch_moving) {
         want |= nga_touch_rot_mask;
     }
     uint32_t diff = want ^ sent_mask;
@@ -4172,16 +4225,128 @@ static void nga_touch_apply_masks(Context *ctx) {
     }
 }
 
+#ifdef __ANDROID__
+static void nga_update_gyro_movement(void) {
+    if (nga_touch_mode != 2) return;
+    if (!nga_in_gameplay() || nga_menu_open) {
+        nga_gyro_calibrated = 0;
+        nga_touch_moving = 0;
+        nga_touch_ax = 0.0f; nga_touch_ay = 0.0f; nga_touch_mag = 0.0f;
+        return;
+    }
+    if (!nga_accel_sensor) return;
+    float d[3] = {0.0f, 0.0f, 0.0f};
+    if (!SDL_GetSensorData(nga_accel_sensor, d, 3)) return;
+
+    /* In Android landscape: d[1] is left/right tilt, d[0] is forward/back tilt.
+       Flip sign if device is in reverse landscape. */
+    float sign = 1.0f;
+    SDL_DisplayID did = SDL_GetDisplayForWindow(nga_window);
+    if (did && SDL_GetCurrentDisplayOrientation(did) == SDL_ORIENTATION_LANDSCAPE_FLIPPED) {
+        sign = -1.0f;
+    }
+    float raw_lr = d[1] * sign;
+    float raw_fb = d[0] * sign;
+    if (!nga_gyro_calibrated) {
+        nga_gyro_cal_x = raw_lr;
+        nga_gyro_cal_y = raw_fb;
+        nga_gyro_calibrated = 1;
+    }
+    float ax = (raw_lr - nga_gyro_cal_x) / 3.6f;
+    float ay = -(raw_fb - nga_gyro_cal_y) / 3.6f;
+    float mag = sqrtf(ax * ax + ay * ay);
+    if (mag > 0.14f) {
+        if (mag > 1.0f) { ax /= mag; ay /= mag; mag = 1.0f; }
+        nga_touch_ax = ax;
+        nga_touch_ay = ay;
+        nga_touch_mag = mag;
+        nga_touch_moving = 1;
+    } else {
+        nga_touch_ax = 0.0f;
+        nga_touch_ay = 0.0f;
+        nga_touch_mag = 0.0f;
+        nga_touch_moving = 0;
+    }
+}
+
+static void nga_draw_touch_hud(void) {
+    if (!nga_in_gameplay() || nga_menu_open || !nga_window || !gles_ready) return;
+    if (nga_touch_mode == 0) return; /* TOUCH DRAG stays completely clean */
+
+    int rw = 480, rh = 640;
+    SDL_GetWindowSizeInPixels(nga_window, &rw, &rh);
+    gles_ui_begin(rw, rh);
+    float fw = (float)rw, fh = (float)rh;
+    float s = fh / 240.0f;
+    if (s < 1.0f) s = 1.0f;
+
+    /* Top-left Pause pill */
+    gles_ui_rect(fw * 0.02f, fh * 0.03f, fw * 0.08f, fh * 0.10f, 20, 30, 48, 120);
+    nga_draw_text(fw * 0.042f, fh * 0.06f, s * 0.9f, "II", 230, 240, 255);
+
+    if (nga_touch_mode == 1) {
+        /* Left Virtual Analog Stick (Movement) */
+        float lcx = fw * 0.15f, lcy = fh * 0.72f, lr = fh * 0.17f;
+        gles_ui_rect(lcx - lr, lcy - lr, lr * 2.0f, lr * 2.0f, 30, 50, 80, 95);
+        gles_ui_rect(lcx - lr + 2, lcy - lr + 2, lr * 2.0f - 4, lr * 2.0f - 4, 18, 28, 45, 75);
+        float kr = lr * 0.36f;
+        float lkx = lcx + nga_touch_ax * (lr * 0.72f);
+        float lky = lcy - nga_touch_ay * (lr * 0.72f);
+        gles_ui_rect(lkx - kr, lky - kr, kr * 2.0f, kr * 2.0f, 110, 185, 255, 175);
+
+        /* Right Virtual Analog Stick (Camera Rotate L/R) */
+        float rcx = fw * 0.85f, rcy = fh * 0.72f, rr = fh * 0.15f;
+        gles_ui_rect(rcx - rr, rcy - rr * 0.65f, rr * 2.0f, rr * 1.3f, 30, 50, 80, 95);
+        float rkr = rr * 0.36f;
+        float rkx = rcx + nga_rstick_ax * (rr * 0.70f);
+        gles_ui_rect(rkx - rkr, rcy - rkr, rkr * 2.0f, rkr * 2.0f, 255, 210, 95, 175);
+        nga_draw_text(rcx - rr * 0.85f, rcy - 3.5f * s, s * 0.85f, "<", 220, 230, 245);
+        nga_draw_text(rcx + rr * 0.62f, rcy - 3.5f * s, s * 0.85f, ">", 220, 230, 245);
+
+        /* JUMP button */
+        gles_ui_rect(fw * 0.61f, fh * 0.68f, fw * 0.14f, fh * 0.20f, 45, 140, 85, 135);
+        nga_draw_text(fw * 0.642f, fh * 0.755f, s * 0.90f, "JUMP", 240, 255, 240);
+
+        /* FORM button */
+        gles_ui_rect(fw * 0.80f, fh * 0.34f, fw * 0.14f, fh * 0.14f, 130, 85, 45, 135);
+        nga_draw_text(fw * 0.832f, fh * 0.39f, s * 0.85f, "FORM", 255, 240, 210);
+    } else if (nga_touch_mode == 2) {
+        /* Subtle 10% left/right edge rotate strips */
+        gles_ui_rect(0, fh * 0.25f, fw * 0.08f, fh * 0.50f, 30, 50, 80, 70);
+        gles_ui_rect(fw * 0.92f, fh * 0.25f, fw * 0.08f, fh * 0.50f, 30, 50, 80, 70);
+        nga_draw_text(fw * 0.025f, fh * 0.48f, s * 1.1f, "<", 220, 235, 255);
+        nga_draw_text(fw * 0.945f, fh * 0.48f, s * 1.1f, ">", 220, 235, 255);
+
+        /* JUMP button */
+        gles_ui_rect(fw * 0.74f, fh * 0.70f, fw * 0.14f, fh * 0.20f, 45, 140, 85, 135);
+        nga_draw_text(fw * 0.772f, fh * 0.775f, s * 0.90f, "JUMP", 240, 255, 240);
+
+        /* FORM button */
+        gles_ui_rect(fw * 0.74f, fh * 0.46f, fw * 0.14f, fh * 0.15f, 130, 85, 45, 135);
+        nga_draw_text(fw * 0.772f, fh * 0.515f, s * 0.85f, "FORM", 255, 240, 210);
+
+        /* ZERO (Recenter Gyro) button top-right */
+        gles_ui_rect(fw * 0.86f, fh * 0.03f, fw * 0.12f, fh * 0.10f, 45, 80, 130, 125);
+        nga_draw_text(fw * 0.882f, fh * 0.06f, s * 0.78f, "ZERO", 210, 235, 255);
+    }
+    gles_ui_flush();
+}
+#endif
+
 static void nga_touch_recompute_gameplay(void) {
     nga_touch_rot_mask = 0u;
-    nga_touch_moving = 0;
-    nga_touch_ax = 0.0f;
-    nga_touch_ay = 0.0f;
-    nga_touch_mag = 0.0f;
+#ifdef __ANDROID__
+    nga_rstick_ax = 0.0f;
+#endif
+    if (nga_touch_mode != 2) {
+        nga_touch_moving = 0;
+        nga_touch_ax = 0.0f;
+        nga_touch_ay = 0.0f;
+        nga_touch_mag = 0.0f;
+    }
     int ww = 480, wh = 640;
     if (nga_window) SDL_GetWindowSizeInPixels(nga_window, &ww, &wh);
     float asp = (wh > 0) ? ((float)ww / (float)wh) : 1.0f;
-    const float R = 0.25f; /* dragging 1/4..1/2 screen height reaches full speed */
 
     for (int i = 0; i < 8; i++) {
         if (!nga_fingers[i].active) continue;
@@ -4189,7 +4354,8 @@ static void nga_touch_recompute_gameplay(void) {
             nga_touch_rot_mask |= 0x00080000u;
         } else if (nga_fingers[i].zone == 2) {
             nga_touch_rot_mask |= 0x00100000u;
-        } else if (nga_fingers[i].zone == 0) {
+        } else if (nga_fingers[i].zone == 0 && nga_touch_mode == 0) {
+            const float R = 0.25f;
             float dx = (nga_fingers[i].x - nga_fingers[i].x0) * asp;
             float dy = (nga_fingers[i].y - nga_fingers[i].y0);
             float ax = dx / R;
@@ -4202,9 +4368,36 @@ static void nga_touch_recompute_gameplay(void) {
                 nga_touch_mag = mag;
                 nga_touch_moving = 1;
             }
+        } else if (nga_fingers[i].zone == 4 && nga_touch_mode == 1) {
+            /* Left virtual analog stick centered at (0.15, 0.72), radius 0.17*h */
+            const float R = 0.17f;
+            float dx = (nga_fingers[i].x - 0.15f) * asp;
+            float dy = (nga_fingers[i].y - 0.72f);
+            float ax = dx / R;
+            float ay = -dy / R;
+            float mag = sqrtf(ax * ax + ay * ay);
+            if (mag > 0.10f) {
+                if (mag > 1.0f) { ax /= mag; ay /= mag; mag = 1.0f; }
+                nga_touch_ax = ax;
+                nga_touch_ay = ay;
+                nga_touch_mag = mag;
+                nga_touch_moving = 1;
+            }
+        } else if (nga_fingers[i].zone == 5 && nga_touch_mode == 1) {
+            /* Right virtual analog stick centered at (0.85, 0.72) -> Rotate L/R */
+            const float R = 0.15f;
+            float dx = (nga_fingers[i].x - 0.85f) * asp;
+            float ax = dx / R;
+            if (ax < -1.0f) ax = -1.0f;
+            if (ax > 1.0f) ax = 1.0f;
+#ifdef __ANDROID__
+            nga_rstick_ax = ax;
+#endif
+            if (ax < -0.22f) nga_touch_rot_mask |= 0x00080000u;
+            else if (ax > 0.22f) nga_touch_rot_mask |= 0x00100000u;
         }
     }
-    if (nga_touch_moving) {
+    if (nga_touch_mode == 0 && nga_touch_moving) {
         nga_touch_rot_mask = 0u;
     }
 }
@@ -4238,7 +4431,52 @@ static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
                 f->swiped = 1;
                 nga_touch_pulse_key(ctx, 0x00002000u, 80);
             }
+        } else if (nga_touch_mode == 1) {
+            /* DUAL ANALOG mode */
+            if (fy < 0.16f && fx < 0.12f) {
+                f->zone = 3;
+                nga_touch_pulse_key(ctx, 0x00001000u, 80); /* Pause */
+            } else if (fx >= 0.60f && fx <= 0.77f && fy >= 0.65f && fy <= 0.92f) {
+                f->zone = 6; /* JUMP button */
+                nga_send_key(ctx, 0x01000000u, 1);
+            } else if (fx >= 0.78f && fx <= 0.96f && fy >= 0.30f && fy <= 0.50f) {
+                f->zone = 3;
+                nga_touch_pulse_key(ctx, 0x02000000u, 90); /* FORM button */
+            } else if (fx < 0.45f && fy > 0.35f) {
+                f->zone = 4; /* Left Virtual Analog Stick (Move) */
+            } else if (fx > 0.75f && fy > 0.50f) {
+                f->zone = 5; /* Right Virtual Analog Stick (Rotate L/R) */
+            } else {
+                f->zone = 3;
+            }
+            nga_touch_recompute_gameplay();
+        } else if (nga_touch_mode == 2) {
+            /* GYRO TILT mode: tilt moves, touch jumps & rotates */
+            if (fy < 0.16f && fx < 0.12f) {
+                f->zone = 3;
+                nga_touch_pulse_key(ctx, 0x00001000u, 80); /* Pause */
+            } else if (fy < 0.16f && fx > 0.85f) {
+                f->zone = 3;
+#ifdef __ANDROID__
+                nga_gyro_calibrated = 0; /* ZERO / Recenter Gyro */
+#endif
+            } else if (fx >= 0.72f && fx <= 0.90f && fy >= 0.68f && fy <= 0.94f) {
+                f->zone = 6; /* JUMP button */
+                nga_send_key(ctx, 0x01000000u, 1);
+            } else if (fx >= 0.72f && fx <= 0.90f && fy >= 0.44f && fy <= 0.64f) {
+                f->zone = 3;
+                nga_touch_pulse_key(ctx, 0x02000000u, 90); /* FORM button */
+            } else if (fx < 0.10f) {
+                f->zone = 1; /* Left 10% edge -> Rotate Left */
+            } else if (fx > 0.90f) {
+                f->zone = 2; /* Right 10% edge -> Rotate Right */
+            } else {
+                f->zone = 6; /* Tapping anywhere in middle also jumps in Gyro mode */
+                nga_send_key(ctx, 0x01000000u, 1);
+            }
+            nga_touch_recompute_gameplay();
         } else {
+            /* TOUCH DRAG mode (0) */
             if (fy < 0.14f && fx < 0.10f) {
                 f->zone = 3;
                 nga_touch_pulse_key(ctx, 0x00001000u, 80); /* Pause */
@@ -4250,7 +4488,7 @@ static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
             } else if (fx > 0.90f) {
                 f->zone = 2; /* Very right 10% edge -> Rotate Right */
             } else {
-                f->zone = 0; /* Main area -> Forward/Back drag + double-tap jump */
+                f->zone = 0; /* Main area -> Forward/Back/Side drag + double-tap jump */
             }
             nga_touch_recompute_gameplay();
         }
@@ -4280,6 +4518,9 @@ static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
             if (nga_fingers[i].active && nga_fingers[i].id == ev->tfinger.fingerID) {
                 NgaTouchFinger f = nga_fingers[i];
                 nga_fingers[i].active = 0;
+                if (f.zone == 6) {
+                    nga_send_key(ctx, 0x01000000u, 0);
+                }
                 float dist = sqrtf((f.x - f.x0) * (f.x - f.x0) + (f.y - f.y0) * (f.y - f.y0));
                 uint64_t dur_ms = (now - f.t0_ns) / 1000000ull;
                 if (f.zone == 0 && gameplay && dur_ms < 260 && dist < 0.045f) {
@@ -4545,12 +4786,18 @@ static void nga_present(Context *ctx) {
     }
     nga_ensure_window();
     nga_poll_events(ctx);
+#ifdef __ANDROID__
+    nga_update_gyro_movement();
+#endif
     nga_touch_apply_masks(ctx);
     if (nga_window_failed || !nga_window || !gles_ready) return;
     nga_last_present = SDL_GetTicks();
 
     gles_death_scene_active = (nga_death_scene_frame > 0u && nga_frame_count <= nga_death_scene_frame + 2u);
     gles_composite_to_screen(ctx, nga_window, hle_framebuffer, nga_fb_w, nga_fb_h, 1);
+#ifdef __ANDROID__
+    nga_draw_touch_hud();
+#endif
 
     /* Optional automated GLES frame dump for verification (NGA_GLES_DUMP_FROM/SEQ). */
     const char *df = getenv("NGA_GLES_DUMP_FROM");
