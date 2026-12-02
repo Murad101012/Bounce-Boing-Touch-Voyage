@@ -165,6 +165,155 @@ AZ_STRINGS = [
 ]
 assert len(AZ_STRINGS) == 143
 
+UZ_LANG_ID = 101
+
+UZ_STRINGS = [
+    "O'zbekcha",                                                        # 0 LANGUAGE_NAME
+    "uz",                                                               # 1 LANGUAGE_CODE
+    "Tanlash",                                                          # 2 LANGUAGE_SELECT
+    "Tilni tanlang",                                                    # 3 LANGUAGE_CHOOSE
+    "Tanlash",                                                          # 4 SK_SELECT
+    "Chiqish",                                                          # 5 SK_EXIT
+    "Orqaga",                                                           # 6 SK_BACK
+    "OK",                                                               # 7 SK_OK
+    "Ha",                                                               # 8 SK_YES
+    "Yo'q",                                                             # 9 SK_NO
+    "Davom etish",                                                      # 10 SK_RESUME
+    "Davom etish",                                                      # 11 SK_CONTINUE
+    "Bekor qilish",                                                     # 12 SK_CANCEL
+    "Bounce",                                                           # 13 MI_TITLE
+    "O'ynash",                                                          # 14 MI_MAIN_PLAY
+    "Rekordlar",                                                        # 15 MI_MAIN_HIGHSCORES
+    "Sozlamalar",                                                       # 16 MI_MAIN_OPTIONS
+    "Port sozlamalari",                                                 # 17 MI_MAIN_NGAGE (repurposed for Port Settings)
+    "Chiqish",                                                          # 18 MI_MAIN_EXIT
+    "Sozlamalar",                                                       # 19 MT_OPTIONS
+    "O'yin ma'lumotlari",                                               # 20 MI_OPTIONS_GAMEDATA
+    "Ovoz",                                                             # 21 MI_OPTIONS_AUDIO
+    "Til",                                                              # 22 MI_OPTIONS_LANGUAGE
+    "Tugmalar",                                                         # 23 MI_OPTIONS_KEYS
+    "Ekran",                                                            # 24 MI_OPTIONS_DISPLAY
+    "O'yin haqida",                                                     # 25 MI_OPTIONS_ABOUT
+    "O'yin haqida",                                                     # 26 MT_OPTIONS_ABOUT
+    "© 2008 Nokia.",                                                    # 27 MI_OPTIONS_COPYRIGHT
+    "Nokia, N\xadGage, N\xadGage\xa0Arena logotipi va Bounce Nokia Corporation kompaniyasining savdo belgilari yoki ro'yxatdan o'tgan savdo belgilaridir.", # 28
+    "Nokia - Nokia Corporation kompaniyasining ro'yxatdan o'tgan savdo belgisidir.", # 29
+    "Barcha huquqlar himoyalangan.",                                    # 30 MI_OPTIONS_RIGHTS
+    "Nokia tomonidan nashr etilgan",                                    # 31 MI_OPTIONS_PUBLISHER
+    "-Prodyuser-\nSami Nurmio\n\n-Brend va Marketing Menejeri-\nAri Tulla\n\n-QA Menejeri-\nDean Bent\n\n-Biznesni Rivojlantirish Menejeri-\nJouni Hytönen\n\n-Ta'minot Menejeri-\nOuti Wuorenheimo\n\n-Ishlab Chiqish Yordami-\nJan Bonnevier\nJesus Ruiz\nIgor Selivanov\n\n-Alohida minnatdorchilik-\nMr. Sherwin Pao\nNinja", # 32
+    "-O'yin Prodyuseri-\nNiklas Hed\n\n-Bosh Dizayner-\nLauri Konttori\n\n-Texnik Direktor-\nJani Kajala\n\n-Bosh Dasturchilar-\nTuomo Lehtinen\nMiika Virtanen\n\n-Platforma Dasturchilari-\nMiika Virtanen\nTuomo Lehtinen\nPetri Ketonen\n\n-Badiiy Direktor-\nIlmari Hakkola\n\n-Grafik Dizaynerlar-\nTuomas Erikoinen\nTero Koivu\nJoonas Mäkilä\n\n-Qo'l Rasmlari-\nLauri Konttori\nTuomas Erikoinen\nJukka Rajaniemi\n\n-Piksel Grafika-\nTuomas Erikoinen\nJuha Impivaara\n\n-Alohida minnatdorchilik-\nJoonas Palmgren\nKim Dikert\nKimmo Karlsson", # 33
+    "-Ovoz va Musiqa Dizayni-\nStakula\n\n-Ovozlashtirish-\nLauri Konttori", # 34
+    "-QA Menejeri-\nRaine Mäki\n\n-QA Jamoasi-\nAleksei Semenov\nEvans Mbugua\nJussi Rossi\nKiarii Ngua\nOlli Pelkonen\nStefano Petricci\n\n", # 35
+    "-Tashqi QA-\nBabel Media",                                         # 36
+    "O'yin ma'lumotlari",                                               # 37 MT_GAMEDATA
+    "O'yin jarayonini o'chirish",                                       # 38 MI_GAMEDATA_ERASEGAME
+    "Rekordlarni o'chirish",                                            # 39 MI_GAMEDATA_ERASEHIGHSCORES
+    "O'yin jarayonini o'chirishga ishonchingiz komilmi?",               # 40 TEXT_GAMEDATA_ERASEPROMPT
+    "Ovoz",                                                             # 41 MT_AUDIO
+    "Umumiy",                                                           # 42 MI_AUDIO_MASTERVOLUME
+    "Musiqa",                                                           # 43 MI_AUDIO_MUSICVOLUME
+    "Effektlar",                                                        # 44 MI_AUDIO_SOUNDVOLUME
+    "Til",                                                              # 45 MT_OPTIONS_LANGUAGE
+    "Tugmalar",                                                         # 46 MT_KEYS
+    "tugma",                                                            # 47 MI_KEYS_KEY
+    "Sakrash",                                                          # 48 MI_KEYS_JUMP
+    "Oldinga",                                                          # 49 MI_KEYS_FORWARD
+    "Orqaga",                                                           # 50 MI_KEYS_BACKWARDS
+    "Chapga",                                                           # 51 MI_KEYS_LEFT
+    "O'ngga",                                                           # 52 MI_KEYS_RIGHT
+    "Shaklni o'zgartirish",                                             # 53 MI_KEYS_CHANGEFORM
+    "Standart tugmalar",                                                # 54 MI_KEYS_DEFAULTKEYS
+    "Saqlash va chiqish",                                               # 55 MI_KEYS_SAVEANDEXIT
+    "Saqlashga ishonchingiz komilmi?",                                  # 56 TEXT_KEY_OPTIONS_SAVE_CONFIRMATION
+    "Ekran",                                                            # 57 MT_DISPLAY
+    "Standart holat",                                                   # 58 MI_DISPLAY_ORIENTATION_DEFAULT
+    "Chapga burish",                                                    # 59 MI_DISPLAY_ORIENTATION_LEFT
+    "O'ngga burish",                                                    # 60 MI_DISPLAY_ORIENTATION_RIGHT
+    "Teskari burish",                                                   # 61 MI_DISPLAY_ORIENTATION_FLIP
+    "Boshqaruv tugmasi",                                                # 62 MI_KEYS_CONTROLLER_KEY
+    "▲",                                                                # 63
+    "▼",                                                                # 64
+    "◄",                                                                # 65
+    "►",                                                                # 66
+    "●",                                                                # 67
+    "0",                                                                # 68
+    "1",                                                                # 69
+    "2",                                                                # 70
+    "3",                                                                # 71
+    "4",                                                                # 72
+    "5",                                                                # 73
+    "6",                                                                # 74
+    "7",                                                                # 75
+    "8",                                                                # 76
+    "9",                                                                # 77
+    "*",                                                                # 78
+    "#",                                                                # 79
+    "↕",                                                                # 80
+    "‼",                                                                # 81
+    "Tugmalar o'zgartirildi. Saqlashga ishonchingiz komilmi?",          # 82 TEXT_KEYS_SAVE_PROMPT
+    "Standart tugmalarni tiklashga ishonchingiz komilmi?",              # 83 TEXT_KEYS_RESET_PROMPT
+    "Ulanmoqda. Iltimos, kuting...",                                    # 84 TEXT_ONLINE_WAIT
+    "Muvaffaqiyatsiz",                                                  # 85 TEXT_ONLINE_FAILED
+    "Qayta urinib ko'rasizmi?",                                         # 86 TEXT_ONLINE_TRYAGAINPROMPT
+    "Aloqa uzildi",                                                     # 87 TEXT_ONLINE_ERROR_CONNECTIONLOST
+    "Pauza",                                                            # 88 MT_PAUSE_TITLE
+    "Davom etish",                                                      # 89 MI_PAUSE_RESUME
+    "Qayta boshlash",                                                   # 90 MI_PAUSE_RESTART
+    "Dunyo xaritasi",                                                   # 91 MI_PAUSE_WORLDMAP
+    "O'yinni tugatish",                                                 # 92 MI_PAUSE_ENDGAME
+    "Whoomy Zoomy",                                                     # 93 TEXT_HIGHSCORES_SCORELEVELNAME_1
+    "Boing Bowley",                                                     # 94 TEXT_HIGHSCORES_SCORELEVELNAME_2
+    "Boom Bangy",                                                       # 95 TEXT_HIGHSCORES_SCORELEVELNAME_3
+    "Umumiy ball",                                                      # 96 TEXT_HIGHSCORES_TOTALSCORE
+    "Rekordlar",                                                        # 97 MT_HIGHSCORES_LOCALHIGHSCORES
+    "Onlayn rekordlar",                                                 # 98 MT_HIGHSCORES_GLOBALHIGHSCORES
+    "Bosqichni tanlang",                                                # 99 MT_HIGHSCORES_SELECT_LEVEL
+    "Ball",                                                             # 100 TEXT_INGAME_TOTALPOINTS
+    "b",                                                                # 101 TEXT_HIGHSCORES_UNITPOINTS
+    "Jon",                                                              # 102 TEXT_INGAME_LIVES
+    "Yangi rekord",                                                     # 103 TEXT_INGAME_NEWHIGHSCORE
+    "Bosqich yakunlandi!",                                              # 104 TEXT_INGAME_LEVELCOMPLETE
+    "O'yin tugadi!",                                                    # 105 TEXT_INGAME_GAMEOVER
+    "Shaxsiy rekord",                                                   # 106 TEXT_INGAME_OWNHIGHSCORE
+    "Mukammal",                                                         # 107 TEXT_INGAME_PERFECT
+    "Ballni N\xadGage\xa0Arena-ga yuborasizmi?",                        # 108 TEXT_INGAME_SUBMITHIGHSCORE
+    "N\xadGage\xa0Arena-ga kirasizmi?",                                 # 109 TEXT_ARENA_LOGIN
+    "N\xadGage\xa0Arena-dan chiqasizmi?",                               # 110 TEXT_ARENA_LOGOUT
+    "Muvaffaqiyatli yuborildi",                                         # 111 TEXT_ARENA_SEND_SUCCESS
+    "Yuborib bo'lmadi. Qayta urinib ko'rasizmi?",                       # 112 TEXT_ARENA_ERROR_SENDFAILED
+    "Iltimos, kuting. Ball yuborilmoqda.",                              # 113 TEXT_LOADING_SENDING
+    "Iltimos, kuting. Ballar yuklanmoqda.",                             # 114 TEXT_LOADING_RECEIVING
+    "Onlayn rekordlarni ko'rish uchun N\xadGage\xa0Arena-ga ulanishingiz kerak.", # 115
+    "Onlayn rekord yuborish uchun N\xadGage\xa0Arena-ga ulanishingiz kerak.",     # 116
+    "Harakatlanish uchun ${KEYS_MOVE} dan foydalaning.",                # 117 TEXT_TUTORIAL_MOVE_CONTROLS
+    "Sakrash uchun ${KEY_JUMP} dan foydalaning.",                       # 118 TEXT_TUTORIAL_JUMP_CONTROLS
+    "Shaklni o'zgartirish uchun ${KEY_FORMCHANGE} dan foydalaning.",    # 119 TEXT_TUTORIAL_FORM
+    "To'pni nishonga olish uchun ${KEYS_CANNON} dan foydalaning. Sakrash tugmasi bilan oting.", # 120
+    "Tabriklaymiz! Birinchi bonusni yig'ib N\xadGage mukofotini ochdingiz. Mukofotlarni N\xadGage ilovasida ko'rishingiz mumkin.", # 121
+    "Yangi bonus bosqichini ochdingiz. Uni o'ynang va ballaringizni ulashing.", # 122
+    "Dunyo xaritasida yurish uchun ${KEYS_WORLDMAP} dan foydalaning.",  # 123 TEXT_TUTORIAL_WORLDMAP_CONTROLS
+    "Yuklanmoqda...",                                                   # 124 TEXT_LOADING_LOADING
+    "Sinov versiyasi tugadi. Ko'proq kontent uchun to'liq versiyani oling.", # 125
+    "Tabriklaymiz! Yovuz Gipnotoid mag'lub bo'ldi va Pongpingy dunyosi yana xavfsiz.", # 126 TEXT_END
+    "www.bouncegame.com/award",                                         # 127
+    "www.bouncegame.com",                                               # 128
+    " ",                                                                # 129
+    "/",                                                                # 130
+    "Sinov",                                                            # 131 TEXT_TRIAL
+    "O'yin xotirasi to'ldi!\n\nBoshqa ilovalarni yopib xotirani bo'shating va o'yinni qayta ishga tushiring.", # 132
+    "Ma'lumotlar buzilgan. O'chirilsinmi?",                             # 133 TEXT_ERROR_DATACORRUPTED
+    "Qurilma xotirasi to'la - ma'lumotlar saqlanmadi.",                 # 134 TEXT_ERROR_OUTOFSAVESPACE
+    "Saqlashda ma'lumotlar buzildi. Qayta saqlanmoqda…",                # 135
+    "Yuklash muvaffaqiyatsiz tugadi. O'yinni qayta ishga tushirib urinib ko'ring.", # 136
+    "Chiqishga ishonchingiz komilmi?",                                  # 137 TEXT_EXIT_CONFIRMATION
+    "Saqlangan ma'lumotlar buzilgan. Standart sozlamalar tiklandi.",    # 138
+    "Bu tugma birikmasiga ${KEYS_INVALID} ruxsat berilmaydi.",          # 139
+    "Hammasini his qilish uchun to'liq versiyani oling! ",              # 140
+    "turli xil to'p shakllari!",                                        # 141
+    "g'ayrioddiy dunyolar!",                                            # 142
+]
+assert len(UZ_STRINGS) == 143
+
 
 def ensure_backups():
     os.makedirs(ORIG_DIR, exist_ok=True)
@@ -491,16 +640,17 @@ def patch_localization():
             blk += struct.pack(">H", len(s_bytes)) + s_bytes
         rebuilt_blocks.append(bytes(blk))
 
-    # Encode Azerbaijani string block
-    az_block = bytearray()
-    for s in AZ_STRINGS:
-        b = s.encode("utf-8")
-        az_block += struct.pack(">H", len(b)) + b
-    rebuilt_blocks.append(bytes(az_block))
+    # Encode Azerbaijani & Uzbek string blocks
+    for strs in (AZ_STRINGS, UZ_STRINGS):
+        blk = bytearray()
+        for s in strs:
+            b = s.encode("utf-8")
+            blk += struct.pack(">H", len(b)) + b
+        rebuilt_blocks.append(bytes(blk))
 
-    # Rebuild localization.bin with Azerbaijani appended
-    new_lang_ids = lang_ids + [AZ_LANG_ID]
-    new_lang_names = lang_names + ["Azərbaycanca"]
+    # Rebuild localization.bin with Azerbaijani and Uzbek appended
+    new_lang_ids = lang_ids + [AZ_LANG_ID, UZ_LANG_ID]
+    new_lang_names = lang_names + ["Azərbaycanca", "O'zbekcha"]
     new_offsets = []
     new_str_data = bytearray()
     for blk in rebuilt_blocks:
@@ -531,7 +681,7 @@ def patch_localization():
     ng = struct.unpack_from(">H", fb, 0)[0]
     avail = {struct.unpack_from(">H", fb, 8 + i * 12)[0] for i in range(ng)}
     missing = set()
-    for s in AZ_STRINGS:
+    for s in AZ_STRINGS + UZ_STRINGS:
         for ch in s:
             if ch in ("\n", "\r") or ord(ch) in avail:
                 continue
