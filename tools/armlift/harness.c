@@ -3293,27 +3293,6 @@ void nga_frame_boundary(Context *ctx) {
     /* Present moved to app-tick entry (complete frame). Here only pump
        window events so close/input stay responsive between ticks. */
     nga_ensure_window();
-
-    /* Infinite Health/Lives: keep settings->lives (+0x98) from ever decreasing
-       (works regardless of direct vs indirect calls to GameFlowManager::handleEvent). */
-    {
-        static int32_t saved_lives = -1;
-        if (!nga_cheat_inf_health) {
-            saved_lives = -1;
-        } else {
-            uint32_t settings = nga_get_settings_ptr();
-            if (settings) {
-                int32_t cur = (int32_t)guest_read32(settings + 0x98u);
-                if (saved_lives < 1) {
-                    saved_lives = (cur > 0) ? cur : 5;
-                } else if (cur > saved_lives && cur <= 99) {
-                    saved_lives = cur;
-                } else if (cur < saved_lives) {
-                    guest_write32(settings + 0x98u, (uint32_t)saved_lives);
-                }
-            }
-        }
-    }
 }
 
 static void nga_write_render_dims(uint32_t rc) {
@@ -3802,7 +3781,7 @@ static void nga_draw_overlay(void) {
         n_items = 10;
     } else if (nga_menu_tab == 1) {
         snprintf(lines[0], sizeof(lines[0]), "ALL LEVELS: %s", nga_cheat_all_levels ? "ON" : "OFF");
-        snprintf(lines[1], sizeof(lines[1]), "INF HEALTH: %s", nga_cheat_inf_health ? "ON" : "OFF");
+        snprintf(lines[1], sizeof(lines[1]), "LOCK HEALTH: %s", nga_cheat_inf_health ? "ON" : "OFF");
         snprintf(lines[2], sizeof(lines[2]), "SPEED MULT: %d.%dX", nga_cheat_speed_mult / 10, nga_cheat_speed_mult % 10);
         snprintf(lines[3], sizeof(lines[3]), "JUMP MULT: %d.%dX", nga_cheat_jump_mult / 10, nga_cheat_jump_mult % 10);
         snprintf(lines[4], sizeof(lines[4]), "RESUME GAME");
@@ -4159,6 +4138,24 @@ static void nga_poll_events(Context *ctx) {
 
 static void nga_present(Context *ctx) {
     if (!hle_framebuffer) return;
+    /* Lock Health/Lives to whatever the current number is when enabled (runs every
+       frame in both 3D GLES and 2D modes). */
+    {
+        static int32_t locked_lives = -1;
+        if (!nga_cheat_inf_health) {
+            locked_lives = -1;
+        } else {
+            uint32_t settings = nga_get_settings_ptr();
+            if (settings) {
+                int32_t cur = (int32_t)guest_read32(settings + 0x98u);
+                if (locked_lives < 1) {
+                    if (cur > 0 && cur <= 99) locked_lives = cur;
+                } else if (cur != locked_lives) {
+                    guest_write32(settings + 0x98u, (uint32_t)locked_lives);
+                }
+            }
+        }
+    }
     nga_ensure_window();
     nga_poll_events(ctx);
     if (nga_window_failed || !nga_window || !gles_ready) return;
