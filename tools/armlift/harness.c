@@ -3214,6 +3214,10 @@ static void nga_speed_cap_trampoline(Context *ctx) {
     }
     uint32_t orig_15c = 0u, orig_1e8 = 0u;
     int scaled = 0;
+    int track_jump = (orig_fn == 0x000286C0u && nga_cheat_jump_mult > 10 &&
+                      ball >= HEAP_BASE && ball < HEAP_BASE + HEAP_SIZE);
+    float vy0 = track_jump ? nga_read_f32(ball + 0x3Cu) : 0.0f;
+    float fy0 = track_jump ? nga_read_f32(ball + 0xFCu) : 0.0f;
     if ((nga_cheat_speed_mult > 10 || nga_cheat_jump_mult > 10) &&
         ball >= HEAP_BASE && ball < HEAP_BASE + HEAP_SIZE) {
         float smult = (float)nga_cheat_speed_mult * 0.1f;
@@ -3236,6 +3240,17 @@ static void nga_speed_cap_trampoline(Context *ctx) {
     nga_in_speed_cap_hook = 1;
     uint32_t ret = hle_call_guest4_ret(ctx, orig_fn, a0, a1, a2, a3);
     nga_in_speed_cap_hook = 0;
+    if (track_jump) {
+        float jmult = (float)nga_cheat_jump_mult * 0.1f;
+        float fy1 = nga_read_f32(ball + 0xFCu);
+        float vy1 = nga_read_f32(ball + 0x3Cu);
+        if (fy1 - fy0 > 100.0f) {
+            nga_write_f32(ball + 0xFCu, fy0 + (fy1 - fy0) * jmult);
+        }
+        if (vy1 - vy0 > 50.0f) {
+            nga_write_f32(ball + 0x3Cu, vy0 + (vy1 - vy0) * jmult);
+        }
+    }
     if (scaled) {
         guest_write32(ball + 0x15Cu, orig_15c);
         guest_write32(ball + 0x1E8u, orig_1e8);
@@ -4754,9 +4769,6 @@ static Code host_lookup(Context *ctx, uint32_t address) {
             mag *= (float)nga_cheat_speed_mult * 0.1f;
             memcpy(&ctx->r[2], &mag, 4);
         }
-    }
-    if (aligned == 0x0004B4B0u && nga_cheat_jump_mult > 10 && !nga_in_jump_hook) {
-        return nga_jump_trampoline;
     }
     if ((aligned == 0x00048E20u || aligned == 0x000286C0u) &&
         (nga_cheat_speed_mult > 10 || nga_cheat_jump_mult > 10) &&
