@@ -4251,6 +4251,7 @@ static void nga_present(Context *ctx) {
     if (nga_window_failed || !nga_window || !gles_ready) return;
     nga_last_present = SDL_GetTicks();
 
+    gles_death_scene_active = (nga_death_scene_frame > 0u && nga_frame_count <= nga_death_scene_frame + 2u);
     gles_composite_to_screen(ctx, nga_window, hle_framebuffer, nga_fb_w, nga_fb_h, 1);
 
     /* Optional automated GLES frame dump for verification (NGA_GLES_DUMP_FROM/SEQ). */
@@ -4723,11 +4724,6 @@ static Code host_lookup(Context *ctx, uint32_t address) {
                can pull the camera back proportionally to preserve portrait framing. */
             float tan_h_orig = tanf(orig_fov * 0.5f);
             float tan_h = tan_h_orig * sqrtf(0.75f / asp);
-            if (nga_death_scene_frame > 0u && nga_frame_count <= nga_death_scene_frame + 2u) {
-                /* Slightly tighten vertical FOV in DeathScene so Bounce falls
-                   completely below the bottom edge with no peeking sliver. */
-                tan_h *= 0.88f;
-            }
             if (tan_h > 1.28f) tan_h = 1.28f;
             if (tan_h < 0.1f) tan_h = 0.1f;
             float sc = tan_h_orig / tan_h;

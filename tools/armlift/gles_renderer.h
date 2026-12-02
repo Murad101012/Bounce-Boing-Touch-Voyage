@@ -72,6 +72,8 @@ static uint32_t gles_2d_tex_tick;
 
 /* Per-frame state */
 static int gles_frame_tris;
+static float gles_frame_max_y = -2.0f;
+static int gles_death_scene_active;
 static int gles_had_3d_scene;
 static int gles_pending_clear;
 static uint32_t gles_clear_argb = 0xFF000000u;
@@ -604,6 +606,7 @@ static void gles_draw_quad_2d(GLuint tex, int flip_y, int blend) {
 static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw, uint32_t lh) {
     if (!gles_ready) return;
     if (gles_frame_tris > 0 && !gles_pending_clear) return;
+    gles_frame_max_y = -2.0f;
 
     gles_flush_batch();
     glBindFramebuffer(GL_FRAMEBUFFER, gles_fbo);
@@ -876,6 +879,7 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
             GlesVert *gv = &gles_verts[gles_vert_count++];
             gv->x = sx_f * inv_w - 1.0f;
             gv->y = 1.0f - sy_f * inv_h;
+            if (gv->y > gles_frame_max_y) gles_frame_max_y = gv->y;
             gv->z = z_ndc;
             gv->w = w_clip;
             gv->u = fu;
@@ -1209,10 +1213,12 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
     }
 
     if (gles_enabled && (gles_frame_tris > 0 || is_popup_over_3d)) {
-        glBindTexture(GL_TEXTURE_2D, gles_fbo_color);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
-        gles_draw_quad_2d_tint(gles_fbo_color, 1, 0, is_popup_over_3d ? 0.50f : 1.0f);
+        if (!(gles_death_scene_active && gles_frame_max_y < -0.72f)) {
+            glBindTexture(GL_TEXTURE_2D, gles_fbo_color);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
+            gles_draw_quad_2d_tint(gles_fbo_color, 1, 0, is_popup_over_3d ? 0.50f : 1.0f);
+        }
         if (gles_2d_sprite_count > 0) {
             gles_draw_2d_sprites();
         } else if (has_2d_overlay) {
