@@ -1127,6 +1127,25 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
+    /* Preserve exact logical aspect ratio (lw:lh) inside (ww:wh) so extreme
+       aspect ratios (>3:1 wide or >4:1 tall, where lw/lh clamp at NGA_MAX_FB_*)
+       and mid-drag resize frames never stretch the image. */
+    int vx = 0, vy = 0, vw = ww, vh = wh;
+    if (lw > 0 && lh > 0 && ww > 0 && wh > 0) {
+        double win_asp = (double)ww / (double)wh;
+        double fb_asp  = (double)lw / (double)lh;
+        if (win_asp > fb_asp * 1.005) {
+            vw = (int)((double)wh * fb_asp + 0.5);
+            if (vw > ww) vw = ww;
+            vx = (ww - vw) / 2;
+        } else if (fb_asp > win_asp * 1.005) {
+            vh = (int)((double)ww / fb_asp + 0.5);
+            if (vh > wh) vh = wh;
+            vy = (wh - vh) / 2;
+        }
+    }
+    glViewport(vx, vy, vw, vh);
+
     static uint32_t rgba_2d[720 * 960];
     static int has_2d_overlay = 0;
     static int is_popup_over_3d = 0;
