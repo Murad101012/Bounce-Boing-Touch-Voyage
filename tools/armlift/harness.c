@@ -4117,25 +4117,15 @@ static void nga_touch_pulse_key(Context *ctx, uint32_t bit, uint64_t dur_ms) {
 
 static void nga_touch_apply_masks(Context *ctx) {
     static uint32_t sent_mask = 0u;
-    static uint32_t pwm_tick = 0u;
-    pwm_tick++;
 
-    uint32_t want = nga_touch_rot_mask;
+    uint32_t want = 0u;
     if (nga_touch_moving) {
-        float ax = nga_touch_ax, ay = nga_touch_ay;
-        float aax = fabsf(ax), aay = fabsf(ay);
-        /* Proportional diagonal steering: if one axis is weaker than the other,
-           pulse the weaker axis proportionally so small diagonal tilts steer gently! */
-        if (aay > 0.12f) {
-            if (aay >= aax || ((pwm_tick % 6u) < (uint32_t)(aay / (aax + 1e-4f) * 6.0f + 0.5f))) {
-                want |= (ay > 0.0f) ? 0x00020000u : 0x00040000u;
-            }
-        }
-        if (aax > 0.14f) {
-            if (aax >= aay || ((pwm_tick % 6u) < (uint32_t)(aax / (aay + 1e-4f) * 6.0f + 0.5f))) {
-                want |= (ax > 0.0f) ? 0x00100000u : 0x00080000u;
-            }
-        }
+        /* Movement drag ONLY drives forward/backward (never rotates camera). */
+        if (nga_touch_ay > 0.08f) want |= 0x00020000u;
+        else if (nga_touch_ay < -0.08f) want |= 0x00040000u;
+    } else {
+        /* Left/right edge rotation only works when player is not moving. */
+        want |= nga_touch_rot_mask;
     }
     uint32_t diff = want ^ sent_mask;
     if (diff) {
@@ -4164,10 +4154,7 @@ static void nga_touch_recompute_gameplay(void) {
     nga_touch_ax = 0.0f;
     nga_touch_ay = 0.0f;
     nga_touch_mag = 0.0f;
-    int ww = 480, wh = 640;
-    if (nga_window) SDL_GetWindowSizeInPixels(nga_window, &ww, &wh);
-    float asp = (wh > 0) ? ((float)ww / (float)wh) : 1.0f;
-    const float R = 0.14f; /* full-speed drag radius in vertical screen fraction */
+    const float R = 0.25f; /* dragging 1/4..1/2 screen height reaches full speed */
 
     for (int i = 0; i < 8; i++) {
         if (!nga_fingers[i].active) continue;
@@ -4176,19 +4163,19 @@ static void nga_touch_recompute_gameplay(void) {
         } else if (nga_fingers[i].zone == 2) {
             nga_touch_rot_mask |= 0x00100000u;
         } else if (nga_fingers[i].zone == 0) {
-            float dx = (nga_fingers[i].x - nga_fingers[i].x0) * asp;
             float dy = (nga_fingers[i].y - nga_fingers[i].y0);
-            float ax = dx / R;
             float ay = -dy / R;
-            float mag = sqrtf(ax * ax + ay * ay);
-            if (mag > 0.12f) {
-                if (mag > 1.0f) { ax /= mag; ay /= mag; mag = 1.0f; }
-                nga_touch_ax = ax;
+            float mag = fabsf(ay);
+            if (mag > 0.08f) {
+                if (mag > 1.0f) { ay = (ay > 0.0f) ? 1.0f : -1.0f; mag = 1.0f; }
                 nga_touch_ay = ay;
                 nga_touch_mag = mag;
                 nga_touch_moving = 1;
             }
         }
+    }
+    if (nga_touch_moving) {
+        nga_touch_rot_mask = 0u;
     }
 }
 
@@ -4222,18 +4209,18 @@ static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
                 nga_touch_pulse_key(ctx, 0x00002000u, 80);
             }
         } else {
-            if (fy < 0.14f && fx < 0.13f) {
+            if (fy < 0.14f && fx < 0.10f) {
                 f->zone = 3;
                 nga_touch_pulse_key(ctx, 0x00001000u, 80); /* Pause */
-            } else if (fy < 0.14f && fx > 0.87f) {
+            } else if (fy < 0.14f && fx > 0.90f) {
                 f->zone = 3;
                 nga_touch_pulse_key(ctx, 0x02000000u, 90); /* Change Form */
-            } else if (fx < 0.13f) {
-                f->zone = 1; /* Very left edge -> Rotate Left */
-            } else if (fx > 0.87f) {
-                f->zone = 2; /* Very right edge -> Rotate Right */
+            } else if (fx < 0.10f) {
+                f->zone = 1; /* Very left 10% edge -> Rotate Left */
+            } else if (fx > 0.90f) {
+                f->zone = 2; /* Very right 10% edge -> Rotate Right */
             } else {
-                f->zone = 0; /* Main area -> Floating analog move drag + double-tap jump */
+                f->zone = 0; /* Main area -> Forward/Back drag + double-tap jump */
             }
             nga_touch_recompute_gameplay();
         }
