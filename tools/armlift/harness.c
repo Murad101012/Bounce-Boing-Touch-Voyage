@@ -670,7 +670,8 @@ static int nga_ui_row_count;
 static int nga_touch_mode = 0; /* 0=TOUCH DRAG, 1=DUAL ANALOG, 2=GYRO TILT */
 #ifdef __ANDROID__
 static SDL_Sensor *nga_accel_sensor = NULL;
-static float nga_gyro_cal_x = 0.0f, nga_gyro_cal_y = 0.0f;
+static float nga_gyro_g0[3] = {0.0f, 0.0f, 1.0f};
+static float nga_gyro_gf[3] = {0.0f, 0.0f, 1.0f};
 static int nga_gyro_calibrated = 0;
 static float nga_rstick_ax = 0.0f; /* right virtual stick [-1..1] for DUAL ANALOG */
 #endif
@@ -4235,38 +4236,67 @@ static void nga_update_gyro_movement(void) {
         return;
     }
     if (!nga_accel_sensor) return;
+    SDL_UpdateSensors();
     float d[3] = {0.0f, 0.0f, 0.0f};
     if (!SDL_GetSensorData(nga_accel_sensor, d, 3)) return;
+    float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (len < 1.0f) return;
+    float gx = d[0] / len, gy = d[1] / len, gz = d[2] / len;
 
-    /* Compute true tilt angles in degrees via atan2 so sensitivity is uniform
-       at ANY holding angle (flat, 45 deg, or upright). Just ~12 deg of tilt
-       reaches full speed while keeping the screen comfortably facing you. */
+    if (!nga_gyro_calibrated) {
+        nga_gyro_gf[0] = nga_gyro_g0[0] = gx;
+        nga_gyro_gf[1] = nga_gyro_g0[1] = gy;
+        nga_gyro_gf[2] = nga_gyro_g0[2] = gz;
+        nga_gyro_calibrated = 1;
+    } else {
+        /* Smooth exponential low-pass filter kills tap shock & hand jitter. */
+        const float alpha = 0.28f;
+        nga_gyro_gf[0] += (gx - nga_gyro_gf[0]) * alpha;
+        nga_gyro_gf[1] += (gy - nga_gyro_gf[1]) * alpha;
+        nga_gyro_gf[2] += (gz - nga_gyro_gf[2]) * alpha;
+        float fl = sqrtf(nga_gyro_gf[0] * nga_gyro_gf[0] +
+                         nga_gyro_gf[1] * nga_gyro_gf[1] +
+                         nga_gyro_gf[2] * nga_gyro_gf[2]);
+        if (fl > 0.001f) { nga_gyro_gf[0] /= fl; nga_gyro_gf[1] /= fl; nga_gyro_gf[2] /= fl; }
+    }
+
+    /* Orthonormal tangent basis around neutral unit gravity vector g0:
+       works identically at any holding angle (flat, 45 deg, upright, or lying down)
+       with zero gimbal lock.
+       In landscape (ROTATION_90): +Y increases when tilting right side down,
+       and e_fwd = cross(e_right, g0) increases when tilting top edge forward. */
     float sign = 1.0f;
     SDL_DisplayID did = SDL_GetDisplayForWindow(nga_window);
     if (did && SDL_GetCurrentDisplayOrientation(did) == SDL_ORIENTATION_LANDSCAPE_FLIPPED) {
         sign = -1.0f;
     }
-    float roll_deg  = atan2f(d[1] * sign, sqrtf(d[0] * d[0] + d[2] * d[2])) * 57.29578f;
-    float pitch_deg = atan2f(d[0] * sign, d[2]) * 57.29578f;
-    if (!nga_gyro_calibrated) {
-        nga_gyro_cal_x = roll_deg;
-        nga_gyro_cal_y = pitch_deg;
-        nga_gyro_calibrated = 1;
-    }
-    float dr = roll_deg - nga_gyro_cal_x;
-    float dp = pitch_deg - nga_gyro_cal_y;
-    if (dp > 180.0f) dp -= 360.0f;
-    if (dp < -180.0f) dp += 360.0f;
+    float g0x = nga_gyro_g0[0], g0y = nga_gyro_g0[1], g0z = nga_gyro_g0[2];
+    /* Project u_right = (0, sign, 0) orthogonal to g0 */
+    float dot_rg = sign * g0y;
+    float rx = -dot_rg * g0x;
+    float ry = sign - dot_rg * g0y;
+    float rz = -dot_rg * g0z;
+    float rlen = sqrtf(rx * rx + ry * ry + rz * rz);
+    if (rlen < 0.05f) return;
+    rx /= rlen; ry /= rlen; rz /= rlen;
 
-    const float full_deg = 12.0f; /* 12 degrees of gentle tilt = 100% full speed */
-    float ax = dr / full_deg;
-    float ay = -dp / full_deg;
-    float mag = sqrtf(ax * ax + ay * ay);
-    if (mag > 0.14f) {
-        if (mag > 1.0f) { ax /= mag; ay /= mag; mag = 1.0f; }
-        nga_touch_ax = ax;
-        nga_touch_ay = ay;
-        nga_touch_mag = mag;
+    /* e_fwd = cross(e_right, g0) */
+    float fx = ry * g0z - rz * g0y;
+    float fy = rz * g0x - rx * g0z;
+    float fz = rx * g0y - ry * g0x;
+
+    float sin_lr = nga_gyro_gf[0] * rx + nga_gyro_gf[1] * ry + nga_gyro_gf[2] * rz;
+    float sin_fb = nga_gyro_gf[0] * fx + nga_gyro_gf[1] * fy + nga_gyro_gf[2] * fz;
+
+    const float dz = 0.032f;   /* ~1.8 deg deadzone */
+    const float full = 0.195f; /* ~11.2 deg = 100% full speed */
+    float raw_mag = sqrtf(sin_lr * sin_lr + sin_fb * sin_fb);
+    if (raw_mag > dz) {
+        float t = (raw_mag - dz) / (full - dz);
+        if (t > 1.0f) t = 1.0f;
+        nga_touch_ax = (sin_lr / raw_mag) * t;
+        nga_touch_ay = (sin_fb / raw_mag) * t;
+        nga_touch_mag = t;
         nga_touch_moving = 1;
     } else {
         nga_touch_ax = 0.0f;
@@ -4335,6 +4365,16 @@ static void nga_draw_touch_hud(void) {
         /* ZERO (Recenter Gyro) button top-right */
         gles_ui_rect(fw * 0.86f, fh * 0.03f, fw * 0.12f, fh * 0.10f, 45, 80, 130, 125);
         nga_draw_text(fw * 0.882f, fh * 0.06f, s * 0.78f, "ZERO", 210, 235, 255);
+
+        /* Live mini tilt indicator (bottom-left) showing exact calibrated tilt vector */
+        float gcx = fw * 0.16f, gcy = fh * 0.82f, gr = fh * 0.10f;
+        gles_ui_rect(gcx - gr, gcy - gr, gr * 2.0f, gr * 2.0f, 20, 35, 58, 95);
+        gles_ui_rect(gcx - 1.5f, gcy - gr, 3.0f, gr * 2.0f, 70, 100, 140, 80);
+        gles_ui_rect(gcx - gr, gcy - 1.5f, gr * 2.0f, 3.0f, 70, 100, 140, 80);
+        float dkr = gr * 0.28f;
+        float dkx = gcx + nga_touch_ax * (gr * 0.78f);
+        float dky = gcy - nga_touch_ay * (gr * 0.78f);
+        gles_ui_rect(dkx - dkr, dky - dkr, dkr * 2.0f, dkr * 2.0f, 120, 230, 160, 200);
     }
     gles_ui_flush();
 }
