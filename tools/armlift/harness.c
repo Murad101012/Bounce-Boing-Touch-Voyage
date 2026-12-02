@@ -2823,6 +2823,7 @@ static void import_stub(Context *ctx) {
 static SDL_Window *nga_window;
 static SDL_Gamepad *nga_gamepad;
 static uint32_t nga_gp_stick_mask;
+static int nga_pending_resize;
 static uint32_t nga_last_present;
 static int nga_window_failed;
 static void hle_ret_lr(Context *ctx);
@@ -3673,7 +3674,10 @@ static void nga_poll_events(Context *ctx) {
             exit(0);
         }
         if (ev.type == SDL_EVENT_WINDOW_RESIZED || ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
-            nga_sync_window_size();
+            /* Defer FBO recreation until after the already-rendered frame is composited
+               and swapped, otherwise gles_recreate_fbo() clears gles_fbo to black right
+               before gles_composite_to_screen(), causing black flickering while dragging. */
+            nga_pending_resize = 1;
             continue;
         }
         if (ev.type == SDL_EVENT_GAMEPAD_ADDED) {
@@ -3824,7 +3828,7 @@ static void nga_present(Context *ctx) {
             exit(0);
         }
                 if (ev.type == SDL_EVENT_WINDOW_RESIZED || ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
-                    nga_sync_window_size();
+                    nga_pending_resize = 1;
                     continue;
                 }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
@@ -3866,6 +3870,10 @@ static void nga_present(Context *ctx) {
     }
 
     SDL_GL_SwapWindow(nga_window);
+    if (nga_pending_resize) {
+        nga_pending_resize = 0;
+        nga_sync_window_size();
+    }
     if (nga_realtime_clock()) {
         static uint64_t fps_t0 = 0;
         static uint32_t fps_frames = 0;
