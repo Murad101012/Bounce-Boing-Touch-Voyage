@@ -4450,13 +4450,7 @@ static Code host_lookup(Context *ctx, uint32_t address) {
                                         uint32_t it = guest_read32(arr + j * 4u);
                                         if (it >= HEAP_BASE && it < HEAP_BASE + HEAP_SIZE - 0x80u) {
                                             uint32_t lid = guest_read32(it + 0x7Cu);
-                                            if (lid == 24u) continue;
-                                            if (lid == 23u) {
-                                                /* Redirect Options -> Keys ("Düymələr") to native
-                                                   Port Settings while staying on Options (page 10). */
-                                                guest_write32(it + 0x10u, 47u);
-                                                guest_write32(it + 0x14u, 10u);
-                                            }
+                                            if (lid == 24u || lid == 23u) continue;
                                         }
                                         if (widx != j) guest_write32(arr + widx * 4u, it);
                                         widx++;
