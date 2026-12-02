@@ -805,6 +805,13 @@ def repair_prim_vertex_spikes(buf: bytearray, raw: bytes, pos_data_off: int, idx
                     if nd < cur_d * 0.65:
                         new_coords[ax] = cand
                         changed = True
+            elif len(nbs) >= 3 and hi_nb == lo_nb and cur < lo_nb - 100:
+                # Strictly coplanar neighbors: even a moderate positive drop (e.g. 384/512)
+                # along the flat plane normal can be recovered when lo_nb itself can corrupt to raw2.
+                raw2 = raw[pos_data_off + vi * 6 + ax * 2: pos_data_off + vi * 6 + ax * 2 + 2]
+                if bytes_can_corrupt_to(struct.pack("<h", lo_nb), raw2):
+                    new_coords[ax] = lo_nb
+                    changed = True
         if changed:
             new_t = tuple(new_coords)
             off = pos_data_off + vi * 6
