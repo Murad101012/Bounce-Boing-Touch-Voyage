@@ -6,7 +6,9 @@
 #include "recomp.h"
 
 #include <errno.h>
+#ifndef __ANDROID__
 #include <execinfo.h>
+#endif
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -18,6 +20,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <SDL3/SDL.h>
+#ifdef __ANDROID__
+#include <SDL3/SDL_main.h>
+#endif
 #include <math.h>
 
 #define PAGE_SHIFT 12
@@ -226,10 +231,12 @@ static void nga_signal_handler(int sig, siginfo_t *info, void *ucontext) {
     fprintf(stderr, "\n!!! FATAL SIGNAL %d (%s) si_addr=%p !!!\n",
             sig, name ? name : "?", info ? info->si_addr : NULL);
     nga_dump_trace_state(stderr, "signal", active_context);
+#ifndef __ANDROID__
     void *bt[48];
     int nbt = backtrace(bt, 48);
     if (nga_log_fd >= 0) backtrace_symbols_fd(bt, nbt, nga_log_fd);
     backtrace_symbols_fd(bt, nbt, STDERR_FILENO);
+#endif
     nga_clean_exit = 1;
     _exit(128 + sig);
 }
@@ -633,6 +640,33 @@ static int nga_in_jump_hook = 0;
 static int nga_in_inf_health_hook = 0;
 static int nga_in_apply_force_hook = 0;
 static int nga_in_speed_cap_hook = 0;
+
+/* Touch controls state (Android + touchscreens) and Port Settings UI pointer hitboxes. */
+typedef struct {
+    int active;
+    SDL_FingerID id;
+    float x0, y0;
+    float x, y;
+    uint64_t t0_ns;
+    int zone; /* 0=move_drag, 1=rot_left, 2=rot_right, 3=menu */
+    int swiped;
+} NgaTouchFinger;
+static NgaTouchFinger nga_fingers[8];
+static float nga_touch_ax = 0.0f, nga_touch_ay = 0.0f;
+static float nga_touch_mag = 0.0f;
+static int nga_touch_moving = 0;
+static uint32_t nga_touch_dir_mask = 0u;
+static uint32_t nga_touch_rot_mask = 0u;
+static uint64_t nga_touch_jump_until_ns = 0u;
+static uint64_t nga_touch_pulse_until_ns = 0u;
+static uint32_t nga_touch_pulse_bit = 0u;
+static uint64_t nga_last_tap_ns = 0u;
+static float nga_last_tap_x = 0.0f, nga_last_tap_y = 0.0f;
+
+static float nga_ui_px, nga_ui_py, nga_ui_pw, nga_ui_ph;
+static float nga_ui_tab_y, nga_ui_tab_h, nga_ui_tab_x[3], nga_ui_tab_w;
+static float nga_ui_row_y[10], nga_ui_row_h;
+static int nga_ui_row_count;
 static uint32_t nga_n3d_ctx = 0, nga_n3d_arg1 = 0, nga_n3d_arg2 = 0;
 static uint32_t nga_render_ctx = 0;
 static int gles_ready;
@@ -3219,9 +3253,13 @@ static void nga_speed_cap_trampoline(Context *ctx) {
                       ball >= HEAP_BASE && ball < HEAP_BASE + HEAP_SIZE);
     float vy0 = track_jump ? nga_read_f32(ball + 0x3Cu) : 0.0f;
     float fy0 = track_jump ? nga_read_f32(ball + 0xFCu) : 0.0f;
-    if ((nga_cheat_speed_mult > 10 || nga_cheat_jump_mult > 10) &&
+    if ((nga_cheat_speed_mult > 10 || nga_cheat_jump_mult > 10 || (nga_touch_moving && nga_touch_mag < 0.98f)) &&
         ball >= HEAP_BASE && ball < HEAP_BASE + HEAP_SIZE) {
         float smult = (float)nga_cheat_speed_mult * 0.1f;
+        if (nga_touch_moving && nga_touch_mag > 0.0f && nga_touch_mag < 1.0f) {
+            float analog_s = 0.22f + 0.78f * nga_touch_mag;
+            smult *= analog_s;
+        }
         float jmult = (float)nga_cheat_jump_mult * 0.1f;
         float max_mult = (jmult > smult) ? jmult : smult;
         orig_15c = guest_read32(ball + 0x15Cu);
@@ -3537,7 +3575,9 @@ static void nga_ensure_window(void) {
     if (!want_win && !want_hidden) return;
     if (!nga_window && !nga_window_failed) {
         nga_port_settings_load();
+#ifndef __ANDROID__
         nga_prefer_discrete_gpu();
+#endif
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { fprintf(stderr, "sdl: init failed (%s), continuing headless\n", SDL_GetError()); nga_window_failed = 1; return; }
         {
             int gcnt = 0;
@@ -3561,7 +3601,12 @@ static void nga_ensure_window(void) {
         const char *ew = getenv("NGA_WIN_W"), *eh = getenv("NGA_WIN_H");
         if (ew && atoi(ew) >= 160) init_w = atoi(ew);
         if (eh && atoi(eh) >= 160) init_h = atoi(eh);
+#ifdef __ANDROID__
+        nga_fullscreen = 1;
+        SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN;
+#else
         SDL_WindowFlags flags = SDL_WINDOW_OPENGL | (want_hidden ? SDL_WINDOW_HIDDEN : SDL_WINDOW_RESIZABLE);
+#endif
         nga_window = SDL_CreateWindow("Bounce Boing Voyage (OpenGL ES)", init_w, init_h, flags);
         if (!nga_window) { fprintf(stderr, "sdl: window failed (%s), continuing headless\n", SDL_GetError()); nga_window_failed = 1; return; }
         if (nga_fullscreen && !want_hidden) {
@@ -3804,6 +3849,7 @@ static void nga_draw_overlay(void) {
     float py = ((float)rh - ph) * 0.5f;
 
     /* Panel background + border */
+    nga_ui_px = px; nga_ui_py = py; nga_ui_pw = pw; nga_ui_ph = ph;
     gles_ui_rect(px - s, py - s, pw + 2 * s, ph + 2 * s, 95, 165, 255, 255);
     gles_ui_rect(px, py, pw, ph, 20, 26, 38, 240);
 
@@ -3813,12 +3859,14 @@ static void nga_draw_overlay(void) {
     /* Tab bar (cursor == 0): 3 tabs GRAPHICS | CHEATS | CONTROLS */
     float ty = py + 26 * s;
     float tw = (pw - 24 * s) / 3.0f;
+    nga_ui_tab_y = ty - 2 * s; nga_ui_tab_h = 18 * s; nga_ui_tab_w = tw;
     static const char *tab_names[3] = { "GRAPHICS", "CHEATS", "CONTROLS" };
     if (nga_menu_cursor == 0) {
         gles_ui_rect(px + 6 * s, ty - 2 * s, pw - 12 * s, 18 * s, 55, 105, 185, 150);
     }
     for (int t = 0; t < 3; t++) {
         float tx = px + 8 * s + t * (tw + 4 * s);
+        nga_ui_tab_x[t] = tx;
         int act = (nga_menu_tab == t);
         gles_ui_rect(tx, ty, tw, 14 * s,
             act ? 55 : 30, act ? 110 : 38, act ? 195 : 54, act ? 245 : 220);
@@ -3877,9 +3925,12 @@ static void nga_draw_overlay(void) {
     }
 
     float row_step = (nga_menu_tab == 0) ? 19.5f : ((nga_menu_tab == 2) ? 21.0f : 22.0f);
+    nga_ui_row_count = n_items;
+    nga_ui_row_h = 16.0f * s;
     for (int i = 0; i < n_items; i++) {
         int row_idx = i + 1;
         float iy = py + (50.0f + i * row_step) * s;
+        nga_ui_row_y[i] = iy - 4.0f * s;
         if (row_idx == nga_menu_cursor) {
             int reb = (nga_menu_tab == 2 && nga_menu_rebind_idx == i);
             gles_ui_rect(px + 8 * s, iy - 3 * s, pw - 16 * s, 14 * s,
@@ -3906,7 +3957,11 @@ static void nga_draw_overlay(void) {
     char dev_line[64];
     snprintf(dev_line, sizeof(dev_line), "DEV: %s", gles_enabled ? gles_renderer_short : "SOFTWARE CPU (ORIG)");
     nga_draw_text(px + 10 * s, py + ph - 25 * s, s * 0.68f, dev_line, 130, 210, 255);
+#ifdef __ANDROID__
+    nga_draw_text(px + 10 * s, py + ph - 12 * s, s * 0.68f, "TAP TAB/ROW TO CHANGE  BACK:CLOSE", 150, 175, 205);
+#else
     nga_draw_text(px + 10 * s, py + ph - 12 * s, s * 0.68f, "ARROWS:CHANGE  Q/E:TAB  TAB:CLOSE", 150, 175, 205);
+#endif
     gles_ui_flush();
 }
 
@@ -4021,6 +4076,226 @@ static void nga_menu_adjust(Context *ctx, int dir) {
              nga_cheat_speed_mult, nga_cheat_jump_mult);
 }
 
+static void nga_menu_handle_pointer(Context *ctx, float mx, float my) {
+    if (nga_menu_rebind_idx >= 0) {
+        nga_menu_rebind_idx = -1;
+        return;
+    }
+    if (mx < nga_ui_px || mx > nga_ui_px + nga_ui_pw ||
+        my < nga_ui_py || my > nga_ui_py + nga_ui_ph) {
+        nga_menu_open = 0;
+        return;
+    }
+    if (my >= nga_ui_tab_y && my <= nga_ui_tab_y + nga_ui_tab_h) {
+        for (int t = 0; t < 3; t++) {
+            if (mx >= nga_ui_tab_x[t] && mx <= nga_ui_tab_x[t] + nga_ui_tab_w) {
+                nga_menu_switch_tab(t);
+                nga_menu_cursor = 0;
+                return;
+            }
+        }
+        return;
+    }
+    for (int i = 0; i < nga_ui_row_count; i++) {
+        if (my >= nga_ui_row_y[i] && my <= nga_ui_row_y[i] + nga_ui_row_h) {
+            nga_menu_cursor = i + 1;
+            int dir = (mx < nga_ui_px + nga_ui_pw * 0.45f) ? -1 : 1;
+            nga_menu_adjust(ctx, dir);
+            return;
+        }
+    }
+}
+
+static void nga_touch_pulse_key(Context *ctx, uint32_t bit, uint64_t dur_ms) {
+    if (nga_touch_pulse_bit && nga_touch_pulse_bit != bit) {
+        nga_send_key(ctx, nga_touch_pulse_bit, 0);
+    }
+    nga_touch_pulse_bit = bit;
+    nga_touch_pulse_until_ns = nga_monotonic_ns() + dur_ms * 1000000ull;
+    nga_send_key(ctx, bit, 1);
+}
+
+static void nga_touch_apply_masks(Context *ctx) {
+    static uint32_t sent_mask = 0u;
+    static uint32_t pwm_tick = 0u;
+    pwm_tick++;
+
+    uint32_t want = nga_touch_rot_mask;
+    if (nga_touch_moving) {
+        float ax = nga_touch_ax, ay = nga_touch_ay;
+        float aax = fabsf(ax), aay = fabsf(ay);
+        /* Proportional diagonal steering: if one axis is weaker than the other,
+           pulse the weaker axis proportionally so small diagonal tilts steer gently! */
+        if (aay > 0.12f) {
+            if (aay >= aax || ((pwm_tick % 6u) < (uint32_t)(aay / (aax + 1e-4f) * 6.0f + 0.5f))) {
+                want |= (ay > 0.0f) ? 0x00020000u : 0x00040000u;
+            }
+        }
+        if (aax > 0.14f) {
+            if (aax >= aay || ((pwm_tick % 6u) < (uint32_t)(aax / (aay + 1e-4f) * 6.0f + 0.5f))) {
+                want |= (ax > 0.0f) ? 0x00100000u : 0x00080000u;
+            }
+        }
+    }
+    uint32_t diff = want ^ sent_mask;
+    if (diff) {
+        for (uint32_t bit = 0x00020000u; bit <= 0x00100000u; bit <<= 1) {
+            if (diff & bit) nga_send_key(ctx, bit, (want & bit) != 0);
+        }
+        sent_mask = want;
+    }
+    uint64_t now = nga_monotonic_ns();
+    if (nga_touch_jump_until_ns && now >= nga_touch_jump_until_ns) {
+        nga_touch_jump_until_ns = 0u;
+        nga_send_key(ctx, 0x01000000u, 0);
+    }
+    if (nga_touch_pulse_until_ns && now >= nga_touch_pulse_until_ns) {
+        nga_touch_pulse_until_ns = 0u;
+        if (nga_touch_pulse_bit) {
+            nga_send_key(ctx, nga_touch_pulse_bit, 0);
+            nga_touch_pulse_bit = 0u;
+        }
+    }
+}
+
+static void nga_touch_recompute_gameplay(void) {
+    nga_touch_rot_mask = 0u;
+    nga_touch_moving = 0;
+    nga_touch_ax = 0.0f;
+    nga_touch_ay = 0.0f;
+    nga_touch_mag = 0.0f;
+    int ww = 480, wh = 640;
+    if (nga_window) SDL_GetWindowSizeInPixels(nga_window, &ww, &wh);
+    float asp = (wh > 0) ? ((float)ww / (float)wh) : 1.0f;
+    const float R = 0.14f; /* full-speed drag radius in vertical screen fraction */
+
+    for (int i = 0; i < 8; i++) {
+        if (!nga_fingers[i].active) continue;
+        if (nga_fingers[i].zone == 1) {
+            nga_touch_rot_mask |= 0x00080000u;
+        } else if (nga_fingers[i].zone == 2) {
+            nga_touch_rot_mask |= 0x00100000u;
+        } else if (nga_fingers[i].zone == 0) {
+            float dx = (nga_fingers[i].x - nga_fingers[i].x0) * asp;
+            float dy = (nga_fingers[i].y - nga_fingers[i].y0);
+            float ax = dx / R;
+            float ay = -dy / R;
+            float mag = sqrtf(ax * ax + ay * ay);
+            if (mag > 0.12f) {
+                if (mag > 1.0f) { ax /= mag; ay /= mag; mag = 1.0f; }
+                nga_touch_ax = ax;
+                nga_touch_ay = ay;
+                nga_touch_mag = mag;
+                nga_touch_moving = 1;
+            }
+        }
+    }
+}
+
+static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
+    uint64_t now = nga_monotonic_ns();
+    int gameplay = nga_in_gameplay();
+
+    if (ev->type == SDL_EVENT_FINGER_DOWN) {
+        float fx = ev->tfinger.x, fy = ev->tfinger.y;
+        int slot = -1;
+        for (int i = 0; i < 8; i++) {
+            if (!nga_fingers[i].active) { slot = i; break; }
+        }
+        if (slot < 0) return;
+        NgaTouchFinger *f = &nga_fingers[slot];
+        f->active = 1;
+        f->id = ev->tfinger.fingerID;
+        f->x0 = f->x = fx;
+        f->y0 = f->y = fy;
+        f->t0_ns = now;
+        f->swiped = 0;
+
+        if (!gameplay) {
+            f->zone = 3;
+            /* Instant softkey response on bottom-left / bottom-right corners */
+            if (fy > 0.82f && fx < 0.30f) {
+                f->swiped = 1;
+                nga_touch_pulse_key(ctx, 0x00001000u, 80);
+            } else if (fy > 0.82f && fx > 0.70f) {
+                f->swiped = 1;
+                nga_touch_pulse_key(ctx, 0x00002000u, 80);
+            }
+        } else {
+            if (fy < 0.14f && fx < 0.13f) {
+                f->zone = 3;
+                nga_touch_pulse_key(ctx, 0x00001000u, 80); /* Pause */
+            } else if (fy < 0.14f && fx > 0.87f) {
+                f->zone = 3;
+                nga_touch_pulse_key(ctx, 0x02000000u, 90); /* Change Form */
+            } else if (fx < 0.13f) {
+                f->zone = 1; /* Very left edge -> Rotate Left */
+            } else if (fx > 0.87f) {
+                f->zone = 2; /* Very right edge -> Rotate Right */
+            } else {
+                f->zone = 0; /* Main area -> Floating analog move drag + double-tap jump */
+            }
+            nga_touch_recompute_gameplay();
+        }
+    } else if (ev->type == SDL_EVENT_FINGER_MOTION) {
+        for (int i = 0; i < 8; i++) {
+            if (nga_fingers[i].active && nga_fingers[i].id == ev->tfinger.fingerID) {
+                nga_fingers[i].x = ev->tfinger.x;
+                nga_fingers[i].y = ev->tfinger.y;
+                if (nga_fingers[i].zone == 3 && !gameplay && !nga_fingers[i].swiped) {
+                    float dx = nga_fingers[i].x - nga_fingers[i].x0;
+                    float dy = nga_fingers[i].y - nga_fingers[i].y0;
+                    if (fabsf(dy) > 0.055f && fabsf(dy) >= fabsf(dx)) {
+                        nga_fingers[i].swiped = 1;
+                        nga_touch_pulse_key(ctx, (dy < 0.0f) ? 0x00020000u : 0x00040000u, 70);
+                    } else if (fabsf(dx) > 0.055f && fabsf(dx) > fabsf(dy)) {
+                        nga_fingers[i].swiped = 1;
+                        nga_touch_pulse_key(ctx, (dx < 0.0f) ? 0x00080000u : 0x00100000u, 70);
+                    }
+                } else if (gameplay) {
+                    nga_touch_recompute_gameplay();
+                }
+                break;
+            }
+        }
+    } else if (ev->type == SDL_EVENT_FINGER_UP || ev->type == SDL_EVENT_FINGER_CANCELED) {
+        for (int i = 0; i < 8; i++) {
+            if (nga_fingers[i].active && nga_fingers[i].id == ev->tfinger.fingerID) {
+                NgaTouchFinger f = nga_fingers[i];
+                nga_fingers[i].active = 0;
+                float dist = sqrtf((f.x - f.x0) * (f.x - f.x0) + (f.y - f.y0) * (f.y - f.y0));
+                uint64_t dur_ms = (now - f.t0_ns) / 1000000ull;
+                if (f.zone == 0 && gameplay && dur_ms < 260 && dist < 0.045f) {
+                    /* Quick tap in play area: check for double-tap -> Jump! */
+                    float tap_dist = sqrtf((f.x - nga_last_tap_x) * (f.x - nga_last_tap_x) +
+                                           (f.y - nga_last_tap_y) * (f.y - nga_last_tap_y));
+                    if (nga_last_tap_ns && (now - nga_last_tap_ns) < 340000000ull && tap_dist < 0.20f) {
+                        nga_last_tap_ns = 0u;
+                        nga_touch_jump_until_ns = now + 120000000ull;
+                        nga_send_key(ctx, 0x01000000u, 1);
+                    } else {
+                        nga_last_tap_ns = now;
+                        nga_last_tap_x = f.x;
+                        nga_last_tap_y = f.y;
+                    }
+                } else if (f.zone == 3 && !gameplay && !f.swiped && dur_ms < 350 && dist < 0.05f) {
+                    /* Menu tap navigation */
+                    if (f.y < 0.30f) {
+                        nga_touch_pulse_key(ctx, 0x00020000u, 70); /* Up */
+                    } else if (f.y > 0.70f && f.y <= 0.82f) {
+                        nga_touch_pulse_key(ctx, 0x00040000u, 70); /* Down */
+                    } else {
+                        uint32_t k = nga_enter_should_press_lsk() ? 0x00001000u : 0x00010000u;
+                        nga_touch_pulse_key(ctx, k, 80); /* Confirm / Select */
+                    }
+                }
+                nga_touch_recompute_gameplay();
+                break;
+            }
+        }
+    }
+}
+
 static void nga_audio_pump(Context *ctx) {
     if (!nga_audio_cb_obj || !nga_audio_pcm_addr || !hle_audio_buffer) return;
     if (nga_audio_pending_open) {
@@ -4114,6 +4389,11 @@ static void nga_poll_events(Context *ctx) {
             continue;
         }
         if (nga_menu_open) continue;
+        if (ev.type == SDL_EVENT_FINGER_DOWN || ev.type == SDL_EVENT_FINGER_MOTION ||
+            ev.type == SDL_EVENT_FINGER_UP || ev.type == SDL_EVENT_FINGER_CANCELED) {
+            nga_handle_touch_event(ctx, &ev);
+            continue;
+        }
         if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
             SDL_Scancode sc = ev.key.scancode;
             uint32_t k = 0u;
@@ -4124,8 +4404,8 @@ static void nga_poll_events(Context *ctx) {
                 }
             }
             if (!custom_matched) k = nga_scancode_to_ngi(sc);
-            if (sc == SDL_SCANCODE_ESCAPE) {
-                /* Escape pauses during live gameplay (LSK), and goes Back/Resume in menus (RSK). */
+            if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_AC_BACK) {
+                /* Escape / Android Back pauses during live gameplay (LSK), and goes Back/Resume in menus (RSK). */
                 k = nga_in_gameplay() ? 0x00001000u : 0x00002000u;
             } else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
                 /* Enter confirms menus/popups/worldmap, but does NOT pause during live gameplay. */
@@ -4139,7 +4419,7 @@ static void nga_poll_events(Context *ctx) {
                 if (sc == (SDL_Scancode)nga_kb_bind[bi]) nga_send_key(ctx, nga_bind_ngi_bits[bi], 0);
             }
             uint32_t k = nga_scancode_to_ngi(sc);
-            if (sc == SDL_SCANCODE_ESCAPE) {
+            if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_AC_BACK) {
                 nga_send_key(ctx, 0x00001000u, 0);
                 nga_send_key(ctx, 0x00002000u, 0);
             } else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
@@ -4248,6 +4528,7 @@ static void nga_present(Context *ctx) {
     }
     nga_ensure_window();
     nga_poll_events(ctx);
+    nga_touch_apply_masks(ctx);
     if (nga_window_failed || !nga_window || !gles_ready) return;
     nga_last_present = SDL_GetTicks();
 
@@ -4287,10 +4568,26 @@ static void nga_present(Context *ctx) {
                     nga_pending_resize = 1;
                     continue;
                 }
+                if (ev.type == SDL_EVENT_FINGER_DOWN) {
+                    int rw = 480, rh = 640;
+                    SDL_GetWindowSizeInPixels(nga_window, &rw, &rh);
+                    nga_menu_handle_pointer(ctx, ev.tfinger.x * (float)rw, ev.tfinger.y * (float)rh);
+                    continue;
+                }
+                if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT &&
+                    ev.button.which != SDL_TOUCH_MOUSEID) {
+                    int ww = 480, wh = 640, rw = 480, rh = 640;
+                    SDL_GetWindowSize(nga_window, &ww, &wh);
+                    SDL_GetWindowSizeInPixels(nga_window, &rw, &rh);
+                    float sx = (ww > 0) ? ((float)rw / (float)ww) : 1.0f;
+                    float sy = (wh > 0) ? ((float)rh / (float)wh) : 1.0f;
+                    nga_menu_handle_pointer(ctx, ev.button.x * sx, ev.button.y * sy);
+                    continue;
+                }
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
                     SDL_Scancode sc = ev.key.scancode;
                     if (nga_menu_rebind_idx >= 0) {
-                        if (sc != SDL_SCANCODE_ESCAPE && sc != SDL_SCANCODE_TAB) {
+                        if (sc != SDL_SCANCODE_ESCAPE && sc != SDL_SCANCODE_AC_BACK && sc != SDL_SCANCODE_TAB) {
                             nga_kb_bind[nga_menu_rebind_idx] = (int)sc;
                             nga_port_settings_save();
                         }
@@ -4298,7 +4595,7 @@ static void nga_present(Context *ctx) {
                         continue;
                     }
                     int nrows = nga_menu_row_count();
-                    if (sc == SDL_SCANCODE_TAB || sc == SDL_SCANCODE_ESCAPE) {
+                    if (sc == SDL_SCANCODE_TAB || sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_AC_BACK) {
                         nga_menu_open = 0;
                     } else if (sc == SDL_SCANCODE_Q) {
                         nga_menu_switch_tab(nga_menu_tab - 1);
@@ -4776,7 +5073,7 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         }
     }
     if ((aligned == 0x00048E20u || aligned == 0x000286C0u) &&
-        (nga_cheat_speed_mult > 10 || nga_cheat_jump_mult > 10) &&
+        (nga_cheat_speed_mult > 10 || nga_cheat_jump_mult > 10 || (nga_touch_moving && nga_touch_mag < 0.98f)) &&
         !nga_in_speed_cap_hook) {
         return nga_speed_cap_trampoline;
     }
@@ -5216,6 +5513,18 @@ static void load_nrenderer(Harness *harness) {
 }
 
 int main(int argc, char **argv) {
+#ifdef __ANDROID__
+    const char *int_path = SDL_GetAndroidInternalStoragePath();
+    if (int_path && int_path[0]) {
+        chdir(int_path);
+        char save_dir[1024];
+        snprintf(save_dir, sizeof(save_dir), "%s/saves", int_path);
+        setenv("NGA_SAVE_DIR", save_dir, 0);
+    }
+    setenv("NGA_FIXED_TIME", "1", 0);
+    setenv("NGA_WINDOW", "1", 0);
+    setenv("NGA_BUDGET_ROUNDS", "6", 0);
+#endif
     nga_init_logging(argc, argv);
     const char *dir = "build/recomp/game";
     uint32_t start = 0x5A240;
@@ -5224,6 +5533,14 @@ int main(int argc, char **argv) {
     Harness harness = {0};
     harness.trace_imports = 1;
     harness.stop_on_import = 1;
+#ifdef __ANDROID__
+    if (argc <= 1) {
+        harness.hle = 1;
+        harness.stop_on_import = 0;
+        harness.trace_imports = 0;
+        budget = 2147483647u;
+    }
+#endif
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--dir") && i + 1 < argc) dir = argv[++i];
         else if (!strcmp(argv[i], "--start") && i + 1 < argc) start = number(argv[++i]);

@@ -14,3 +14,13 @@ roms/
 tmp/
 tools/armlift/target/
 
+
+# Android build artifacts
+android/.gradle/
+android/app/build/
+android/app/src/main/assets/game_data/
+android/local.properties
+android/gradle/
+android/gradlew
+android/gradlew.bat
+android/app/.cxx/
