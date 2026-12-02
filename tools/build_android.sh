@@ -23,6 +23,7 @@ echo "==> Staging runtime assets into $ASSETS_DST..."
 rm -rf "$ASSETS_DST"
 mkdir -p "$ASSETS_DST/build/recomp/game" "$ASSETS_DST/build/recomp/nrenderer"
 cp -a "$ROOT/build/sis-game" "$ASSETS_DST/build/"
+rm -f "$ASSETS_DST/build/sis-game"/*.exe "$ASSETS_DST/build/sis-game"/*.dll
 cp -a "$ROOT/build/nrenderer-rebased.dll" "$ASSETS_DST/build/"
 for f in image.txt text.bin data.bin imports.tsv; do
     cp -a "$ROOT/build/recomp/game/$f" "$ASSETS_DST/build/recomp/game/"
@@ -37,8 +38,9 @@ if [ ! -x "./gradlew" ]; then
     gradle wrapper --gradle-version 8.11.1
 fi
 
-# 4. Build Debug APK
+# 4. Build Debug APK (remove stale APK to avoid incremental zip bloat)
 echo "==> Building Android APK (arm64-v8a, minSdk 24, targetSdk 34)..."
+rm -f "$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
 ./gradlew assembleDebug
 
 APK_SRC="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
