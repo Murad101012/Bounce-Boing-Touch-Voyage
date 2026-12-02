@@ -566,8 +566,9 @@ uint32_t hle_plugin_object(void) {
     return hle_plugin_wrapper;
 }
 
-#define NGA_MAX_FB_W 720u
+#define NGA_MAX_FB_W 1440u
 #define NGA_MAX_FB_H 960u
+#define NGA_MAX_FB_PIX (720u * 960u)
 static const uint32_t nga_res_widths[3]  = { 240u, 480u, 720u };
 static const uint32_t nga_res_heights[3] = { 320u, 640u, 960u };
 static int nga_res_mode = 0; /* 0=Original 240x320, 1=2x 480x640, 2=3x 720x960 */
@@ -820,7 +821,7 @@ static void call_backbuffer_get_format(Context *ctx) { ctx->r[0] = 0x10010; }
    for the maximum supported resolution so live resolution switches are safe. */
 static uint32_t hle_framebuffer;
 static void call_backbuffer_get_pixels(Context *ctx) {
-    if (!hle_framebuffer) hle_framebuffer = hle_alloc((Harness *)ctx->user, NGA_MAX_FB_W * NGA_MAX_FB_H * 2u);
+    if (!hle_framebuffer) hle_framebuffer = hle_alloc((Harness *)ctx->user, NGA_MAX_FB_PIX * 2u);
     ctx->r[0] = hle_framebuffer;
     { static int n = 0; if (getenv("HLE_FB_TRACE") && n++ < 3) fprintf(stderr, "fb addr=0x%08X\n", hle_framebuffer); }
 }
@@ -1554,8 +1555,8 @@ static void hle_callback(Context *ctx) {
 
 static uint32_t hle_alloc(Harness *harness, uint32_t size) {
     if (!size) return 0;
-    if (size == 0x25800u) size = NGA_MAX_FB_W * NGA_MAX_FB_H * 2u;
-    else if (size == 0x4B000u) size = NGA_MAX_FB_W * NGA_MAX_FB_H * 4u;
+    if (size == 0x25800u) size = NGA_MAX_FB_PIX * 2u;
+    else if (size == 0x4B000u) size = NGA_MAX_FB_PIX * 4u;
     /* Symbian RHeap-compatible cell header: the loader's buffer manager
        reads [ptr-4] as the allocation size (resource name strings have no
        game-written header, so without this it reads adjacent heap text as
@@ -1936,8 +1937,8 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
                 nga_n3d_arg1 = hle_backbuffer;
                 nga_n3d_arg2 = 0x100000u;
             }
-            if (ctx->r[0] < NGA_MAX_FB_W * NGA_MAX_FB_H * 4u) {
-                ctx->r[0] = hle_alloc((Harness *)ctx->user, NGA_MAX_FB_W * NGA_MAX_FB_H * 4u);
+            if (ctx->r[0] < NGA_MAX_FB_PIX * 4u) {
+                ctx->r[0] = hle_alloc((Harness *)ctx->user, NGA_MAX_FB_PIX * 4u);
                 return;
             }
         }
