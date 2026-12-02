@@ -667,6 +667,8 @@ static float nga_ui_px, nga_ui_py, nga_ui_pw, nga_ui_ph;
 static float nga_ui_tab_y, nga_ui_tab_h, nga_ui_tab_x[3], nga_ui_tab_w;
 static float nga_ui_row_y[10], nga_ui_row_h;
 static int nga_ui_row_count;
+static uint32_t nga_active_menu = 0u;
+static uint64_t nga_active_menu_frame = 0u;
 static int nga_touch_mode = 0; /* 0=TOUCH DRAG, 1=DUAL ANALOG, 2=GYRO TILT */
 #ifdef __ANDROID__
 static SDL_Sensor *nga_accel_sensor = NULL;
@@ -4439,6 +4441,102 @@ static void nga_touch_recompute_gameplay(void) {
     }
 }
 
+/* Direct tap-to-select for Bounce3D's in-game Menus (Main Menu, Options, Pause, etc.):
+   Hit-tests touch (fx, fy) in [0..1] against currentPage->softkeys[] and items[] using
+   exact MenuItem::getRect geometry, selects the tapped item, and immediately activates it. */
+static int nga_menu_try_direct_tap(Context *ctx, float fx, float fy) {
+    if (!nga_active_menu || nga_active_menu < HEAP_BASE || nga_active_menu >= HEAP_BASE + HEAP_SIZE) return 0;
+    if (nga_frame_count > nga_active_menu_frame + 3u) return 0;
+    uint32_t state = guest_read32(nga_active_menu + 0x8Cu);
+    if (state != 1u) return 0; /* only when menu page is active */
+    uint32_t page = guest_read32(nga_active_menu + 0x80u);
+    if (page < HEAP_BASE || page >= HEAP_BASE + HEAP_SIZE - 0x90u) return 0;
+
+    int32_t px = (int32_t)(fx * (float)nga_fb_w + 0.5f);
+    int32_t py = (int32_t)(fy * (float)nga_fb_h + 0.5f);
+
+    /* 1) Check softkeys[0..1] first (no scroll offset) */
+    uint32_t sk_arr = guest_read32(page + 0x50u);
+    int32_t sk_cnt = (int32_t)guest_read32(page + 0x54u);
+    if (sk_arr >= HEAP_BASE && sk_arr < HEAP_BASE + HEAP_SIZE && sk_cnt > 0 && sk_cnt <= 4) {
+        for (int32_t k = 0; k < sk_cnt; k++) {
+            uint32_t it = guest_read32(sk_arr + (uint32_t)k * 4u);
+            if (it < HEAP_BASE || it >= HEAP_BASE + HEAP_SIZE - 0x80u) continue;
+            if (guest_read32(it + 0x4Cu) & 8u) continue; /* hidden */
+            int32_t va = (int32_t)guest_read32(it + 0x08u);
+            int32_t ha = (int32_t)guest_read32(it + 0x0Cu);
+            int32_t x  = (int32_t)guest_read32(it + 0x20u) + (int32_t)guest_read32(it + 0x28u);
+            int32_t y  = (int32_t)guest_read32(it + 0x24u) + (int32_t)guest_read32(it + 0x2Cu);
+            int32_t w  = (int32_t)guest_read32(it + 0x30u);
+            int32_t h  = (int32_t)guest_read32(it + 0x34u);
+            int32_t l = x, r = x + w, t = y, b = y + h;
+            if (va == 1) { t -= h >> 1; b -= h >> 1; } else if (va == 2) { t -= h; b -= h; }
+            if (ha == 1) { l -= w >> 1; r -= w >> 1; } else if (ha == 2) { l -= w; r -= w; }
+            if (px >= l - 12 && px <= r + 12 && py >= t - 10 && py <= b + 10) {
+                nga_touch_pulse_key(ctx, (k == 0) ? 0x00001000u : 0x00002000u, 80);
+                return 1;
+            }
+        }
+    }
+
+    /* 2) Check selectable menu items[0..itemCount-1] */
+    uint32_t arr = guest_read32(page + 0x44u);
+    int32_t cnt = (int32_t)guest_read32(page + 0x48u);
+    if (arr < HEAP_BASE || arr >= HEAP_BASE + HEAP_SIZE || cnt <= 0 || cnt > 64) return 0;
+    float scx = nga_read_f32(page + 0x64u);
+    float scy = nga_read_f32(page + 0x68u);
+    int32_t sdx = (int32_t)floorf(scx + 0.5f);
+    int32_t sdy = (int32_t)floorf(scy + 0.5f);
+
+    int32_t hit = -1;
+    int32_t hit_l = 0, hit_r = 0;
+    for (int32_t i = 0; i < cnt; i++) {
+        uint32_t it = guest_read32(arr + (uint32_t)i * 4u);
+        if (it < HEAP_BASE || it >= HEAP_BASE + HEAP_SIZE - 0x80u) continue;
+        if (guest_read32(it + 0x4Cu) & 9u) continue; /* non-selectable or hidden */
+        int32_t va = (int32_t)guest_read32(it + 0x08u);
+        int32_t ha = (int32_t)guest_read32(it + 0x0Cu);
+        int32_t x  = (int32_t)guest_read32(it + 0x20u) + (int32_t)guest_read32(it + 0x28u) + sdx;
+        int32_t y  = (int32_t)guest_read32(it + 0x24u) + (int32_t)guest_read32(it + 0x2Cu) + sdy;
+        int32_t w  = (int32_t)guest_read32(it + 0x30u);
+        int32_t h  = (int32_t)guest_read32(it + 0x34u);
+        if (w <= 0 || h <= 0) continue;
+        int32_t l = x, r = x + w, t = y, b = y + h;
+        if (va == 1) { t -= h >> 1; b -= h >> 1; } else if (va == 2) { t -= h; b -= h; }
+        if (ha == 1) { l -= w >> 1; r -= w >> 1; } else if (ha == 2) { l -= w; r -= w; }
+        if (px >= l - 16 && px <= r + 16 && py >= t - 5 && py <= b + 5) {
+            hit = i;
+            hit_l = l;
+            hit_r = r;
+            break;
+        }
+    }
+    if (hit < 0) return 0;
+
+    /* Directly update MenuPage->selectedIndex (+0x60) and item->isSelected (+0x54) */
+    int32_t old = (int32_t)guest_read32(page + 0x60u);
+    if (old >= 0 && old < cnt && old != hit) {
+        uint32_t old_it = guest_read32(arr + (uint32_t)old * 4u);
+        if (old_it >= HEAP_BASE && old_it < HEAP_BASE + HEAP_SIZE - 0x60u) {
+            host_write8(ctx, old_it + 0x54u, 0u);
+        }
+    }
+    uint32_t hit_it = guest_read32(arr + (uint32_t)hit * 4u);
+    guest_write32(page + 0x60u, (uint32_t)hit);
+    host_write8(ctx, hit_it + 0x54u, 1u);
+
+    /* Activate the tapped item immediately (or adjust Left/Right for volume sliders). */
+    uint32_t cmd = guest_read32(hit_it + 0x10u);
+    uint32_t target_pg = guest_read32(hit_it + 0x14u);
+    if (cmd == 0u && target_pg == 0xFFFFFFFFu) {
+        int32_t mid = (hit_l + hit_r) / 2;
+        nga_touch_pulse_key(ctx, (px < mid) ? 0x00080000u : 0x00100000u, 70);
+    } else {
+        nga_touch_pulse_key(ctx, 0x00010000u, 80);
+    }
+    return 1;
+}
+
 static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
     uint64_t now = nga_monotonic_ns();
     int gameplay = nga_in_gameplay();
@@ -4460,8 +4558,10 @@ static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
 
         if (!gameplay) {
             f->zone = 3;
-            /* Instant softkey response on bottom-left / bottom-right corners */
-            if (fy > 0.82f && fx < 0.30f) {
+            /* Direct tap on any Menu text item or softkey! */
+            if (nga_menu_try_direct_tap(ctx, fx, fy)) {
+                f->swiped = 1;
+            } else if (fy > 0.82f && fx < 0.30f) {
                 f->swiped = 1;
                 nga_touch_pulse_key(ctx, 0x00001000u, 80);
             } else if (fy > 0.82f && fx > 0.70f) {
@@ -5106,6 +5206,8 @@ static Code host_lookup(Context *ctx, uint32_t address) {
     }
     if (aligned == 0x3B8A4u) { hle_load_scene = ctx->r[0]; hle_pump_total = 0; }
     if (aligned == 0x0003E168u) {
+        nga_active_menu = ctx->r[0];
+        nga_active_menu_frame = nga_frame_count;
         /* Skip the offline "Submit score to N-Gage Arena?" prompt (Menu page 19)
            after completing a bonus/score level: redirect page 18's SK_OK softkey
            from cmd=40/targetPage=19 directly to cmd=3/targetPage=-1 (return to
