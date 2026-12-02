@@ -3249,8 +3249,11 @@ static void nga_speed_cap_trampoline(Context *ctx) {
     }
     uint32_t orig_15c = 0u, orig_1e8 = 0u;
     int scaled = 0;
-    int track_jump = (orig_fn == 0x000286C0u && nga_cheat_jump_mult > 10 &&
-                      ball >= HEAP_BASE && ball < HEAP_BASE + HEAP_SIZE);
+    int is_game_tick = (orig_fn == 0x000286C0u && ball >= HEAP_BASE && ball < HEAP_BASE + HEAP_SIZE);
+    int track_jump = (is_game_tick && nga_cheat_jump_mult > 10);
+    int track_touch_move = (is_game_tick && nga_touch_moving);
+    float fx0 = track_touch_move ? nga_read_f32(ball + 0xF8u) : 0.0f;
+    float fz0 = track_touch_move ? nga_read_f32(ball + 0x100u) : 0.0f;
     float vy0 = track_jump ? nga_read_f32(ball + 0x3Cu) : 0.0f;
     float fy0 = track_jump ? nga_read_f32(ball + 0xFCu) : 0.0f;
     if ((nga_cheat_speed_mult > 10 || nga_cheat_jump_mult > 10 || (nga_touch_moving && nga_touch_mag < 0.98f)) &&
@@ -3279,6 +3282,26 @@ static void nga_speed_cap_trampoline(Context *ctx) {
     nga_in_speed_cap_hook = 1;
     uint32_t ret = hle_call_guest4_ret(ctx, orig_fn, a0, a1, a2, a3);
     nga_in_speed_cap_hook = 0;
+    if (track_touch_move) {
+        /* Redirect the camera-forward force computed by Game::vfunc_3 along the true
+           2D analog touch drag vector (nga_touch_ax right, nga_touch_ay forward)
+           without rotating the camera! */
+        float fx1 = nga_read_f32(ball + 0xF8u);
+        float fz1 = nga_read_f32(ball + 0x100u);
+        float dfx = fx1 - fx0, dfz = fz1 - fz0;
+        float fmag = sqrtf(dfx * dfx + dfz * dfz);
+        if (fmag > 1.0f) {
+            float fwd_x = dfx / fmag, fwd_z = dfz / fmag;
+            float rx = -gles_cam_R_flt[0], rz = -gles_cam_R_flt[2];
+            float rlen = sqrtf(rx * rx + rz * rz);
+            if (rlen > 0.001f) { rx /= rlen; rz /= rlen; }
+            else { rx = fwd_z; rz = -fwd_x; }
+            float new_dfx = fmag * (nga_touch_ay * fwd_x + nga_touch_ax * rx);
+            float new_dfz = fmag * (nga_touch_ay * fwd_z + nga_touch_ax * rz);
+            nga_write_f32(ball + 0xF8u, fx0 + new_dfx);
+            nga_write_f32(ball + 0x100u, fz0 + new_dfz);
+        }
+    }
     if (track_jump) {
         float jmult = (float)nga_cheat_jump_mult * 0.1f;
         float fy1 = nga_read_f32(ball + 0xFCu);
@@ -4120,11 +4143,12 @@ static void nga_touch_apply_masks(Context *ctx) {
 
     uint32_t want = 0u;
     if (nga_touch_moving) {
-        /* Movement drag ONLY drives forward/backward (never rotates camera). */
-        if (nga_touch_ay > 0.08f) want |= 0x00020000u;
-        else if (nga_touch_ay < -0.08f) want |= 0x00040000u;
+        /* Hold Forward so Game::vfunc_3 computes the exact camera-forward force
+           magnitude, which nga_speed_cap_trampoline then redirects along the true
+           2D analog drag vector (ax right, ay forward) without rotating the camera! */
+        want |= 0x00020000u;
     } else {
-        /* Left/right edge rotation only works when player is not moving. */
+        /* Left/right 10% edge rotation only works when player is not moving. */
         want |= nga_touch_rot_mask;
     }
     uint32_t diff = want ^ sent_mask;
@@ -4154,6 +4178,9 @@ static void nga_touch_recompute_gameplay(void) {
     nga_touch_ax = 0.0f;
     nga_touch_ay = 0.0f;
     nga_touch_mag = 0.0f;
+    int ww = 480, wh = 640;
+    if (nga_window) SDL_GetWindowSizeInPixels(nga_window, &ww, &wh);
+    float asp = (wh > 0) ? ((float)ww / (float)wh) : 1.0f;
     const float R = 0.25f; /* dragging 1/4..1/2 screen height reaches full speed */
 
     for (int i = 0; i < 8; i++) {
@@ -4163,11 +4190,14 @@ static void nga_touch_recompute_gameplay(void) {
         } else if (nga_fingers[i].zone == 2) {
             nga_touch_rot_mask |= 0x00100000u;
         } else if (nga_fingers[i].zone == 0) {
+            float dx = (nga_fingers[i].x - nga_fingers[i].x0) * asp;
             float dy = (nga_fingers[i].y - nga_fingers[i].y0);
+            float ax = dx / R;
             float ay = -dy / R;
-            float mag = fabsf(ay);
+            float mag = sqrtf(ax * ax + ay * ay);
             if (mag > 0.08f) {
-                if (mag > 1.0f) { ay = (ay > 0.0f) ? 1.0f : -1.0f; mag = 1.0f; }
+                if (mag > 1.0f) { ax /= mag; ay /= mag; mag = 1.0f; }
+                nga_touch_ax = ax;
                 nga_touch_ay = ay;
                 nga_touch_mag = mag;
                 nga_touch_moving = 1;
@@ -5060,7 +5090,7 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         }
     }
     if ((aligned == 0x00048E20u || aligned == 0x000286C0u) &&
-        (nga_cheat_speed_mult > 10 || nga_cheat_jump_mult > 10 || (nga_touch_moving && nga_touch_mag < 0.98f)) &&
+        (nga_cheat_speed_mult > 10 || nga_cheat_jump_mult > 10 || nga_touch_moving) &&
         !nga_in_speed_cap_hook) {
         return nga_speed_cap_trampoline;
     }
