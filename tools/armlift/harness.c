@@ -479,8 +479,6 @@ static int nga_audio_muted;
 static int nga_fullscreen;
 static int nga_keep_cam_dist = 1; /* 1=AUTO (preserve apparent camera distance when wider than 3:4), 0=OFF */
 static float nga_cam_dist_scale = 1.0f;
-static float nga_gp_rx = 0.0f, nga_gp_ry = 0.0f;
-static float nga_cam_yaw_offset = 0.0f, nga_cam_pitch_offset = 0.0f;
 static int nga_in_cam_pos_hook = 0;
 static SDL_AudioStream *nga_sdl_audio;
 static int nga_sdl_audio_failed;
@@ -3045,9 +3043,7 @@ static void nga_cam_pos_trampoline(Context *ctx) {
     hle_call_guest3(ctx, orig_fn, out_pos, obj, 0u);
     nga_in_cam_pos_hook = 0;
 
-    int need_dist = (nga_keep_cam_dist && nga_cam_dist_scale > 1.001f);
-    int need_rot = (fabsf(nga_cam_yaw_offset) > 0.001f || fabsf(nga_cam_pitch_offset) > 0.001f);
-    if ((need_dist || need_rot) &&
+    if (nga_keep_cam_dist && nga_cam_dist_scale > 1.001f &&
         out_pos >= 0x10000000u && obj >= HEAP_BASE && obj < HEAP_BASE + HEAP_SIZE) {
         uint32_t vt = guest_read32(obj);
         uint32_t look_fn = (vt >= 0x8000u && vt < 0x100000u) ? guest_read32(vt + 0x30u) : 0u;
@@ -3067,35 +3063,10 @@ static void nga_cam_pos_trampoline(Context *ctx) {
             float dx = px - lx, dy = py - ly, dz = pz - lz;
             float d2 = dx * dx + dy * dy + dz * dz;
             if (d2 > 1.0f && d2 < 1e10f) {
-                float s = need_dist ? nga_cam_dist_scale : 1.0f;
-                dx *= s; dy *= s; dz *= s;
-                if (need_rot) {
-                    if (fabsf(nga_cam_pitch_offset) > 0.001f) {
-                        float horiz = sqrtf(dx * dx + dz * dz);
-                        if (horiz > 1.0f) {
-                            float cp = cosf(nga_cam_pitch_offset);
-                            float sp_ = sinf(nga_cam_pitch_offset);
-                            float new_h = horiz * cp - dy * sp_;
-                            float new_y = horiz * sp_ + dy * cp;
-                            if (new_h > 20.0f) {
-                                float scale_h = new_h / horiz;
-                                dx *= scale_h;
-                                dz *= scale_h;
-                                dy = new_y;
-                            }
-                        }
-                    }
-                    if (fabsf(nga_cam_yaw_offset) > 0.001f) {
-                        float cy = cosf(nga_cam_yaw_offset);
-                        float sy = sinf(nga_cam_yaw_offset);
-                        float rx = dx * cy - dz * sy;
-                        float rz = dx * sy + dz * cy;
-                        dx = rx; dz = rz;
-                    }
-                }
-                nga_write_f32(out_pos + 0u, lx + dx);
-                nga_write_f32(out_pos + 4u, ly + dy);
-                nga_write_f32(out_pos + 8u, lz + dz);
+                float s = nga_cam_dist_scale;
+                nga_write_f32(out_pos + 0u, lx + dx * s);
+                nga_write_f32(out_pos + 4u, ly + dy * s);
+                nga_write_f32(out_pos + 8u, lz + dz * s);
             }
         }
     }
@@ -4062,8 +4033,6 @@ static void nga_poll_events(Context *ctx) {
                     }
                     nga_gp_stick_mask = 0;
                 }
-                nga_gp_rx = 0.0f;
-                nga_gp_ry = 0.0f;
             }
             continue;
         }
@@ -4159,28 +4128,24 @@ static void nga_poll_events(Context *ctx) {
                     nga_send_key(ctx, 0x00001000u, 0);
                     nga_send_key(ctx, 0x00002000u, 0);
                 }
-            } else if (btn == SDL_GAMEPAD_BUTTON_RIGHT_STICK && down) {
-                nga_cam_yaw_offset = 0.0f;
-                nga_cam_pitch_offset = 0.0f;
             }
         } else if (ev.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+            static uint32_t gp_lstick_mask = 0u, gp_rstick_mask = 0u;
             const int dz = 12000;
-            uint32_t new_mask = nga_gp_stick_mask;
             if (ev.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
-                new_mask &= ~(0x00080000u | 0x00100000u);
-                if (ev.gaxis.value < -dz) new_mask |= 0x00080000u;
-                else if (ev.gaxis.value > dz) new_mask |= 0x00100000u;
+                gp_lstick_mask &= ~(0x00080000u | 0x00100000u);
+                if (ev.gaxis.value < -dz) gp_lstick_mask |= 0x00080000u;
+                else if (ev.gaxis.value > dz) gp_lstick_mask |= 0x00100000u;
             } else if (ev.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
-                new_mask &= ~(0x00020000u | 0x00040000u);
-                if (ev.gaxis.value < -dz) new_mask |= 0x00020000u;
-                else if (ev.gaxis.value > dz) new_mask |= 0x00040000u;
+                gp_lstick_mask &= ~(0x00020000u | 0x00040000u);
+                if (ev.gaxis.value < -dz) gp_lstick_mask |= 0x00020000u;
+                else if (ev.gaxis.value > dz) gp_lstick_mask |= 0x00040000u;
             } else if (ev.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTX) {
-                float v = (float)ev.gaxis.value / 32767.0f;
-                nga_gp_rx = (fabsf(v) > 0.18f) ? v : 0.0f;
-            } else if (ev.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTY) {
-                float v = (float)ev.gaxis.value / 32767.0f;
-                nga_gp_ry = (fabsf(v) > 0.18f) ? v : 0.0f;
+                gp_rstick_mask &= ~(0x00080000u | 0x00100000u);
+                if (ev.gaxis.value < -dz) gp_rstick_mask |= 0x00080000u;
+                else if (ev.gaxis.value > dz) gp_rstick_mask |= 0x00100000u;
             }
+            uint32_t new_mask = gp_lstick_mask | gp_rstick_mask;
             uint32_t diff = new_mask ^ nga_gp_stick_mask;
             if (diff) {
                 for (uint32_t bit = 0x00020000u; bit <= 0x00100000u; bit <<= 1) {
@@ -4196,22 +4161,6 @@ static void nga_present(Context *ctx) {
     if (!hle_framebuffer) return;
     nga_ensure_window();
     nga_poll_events(ctx);
-    if (nga_in_gameplay() && !nga_menu_open) {
-        float dt = (nga_last_dt > 0.0f && nga_last_dt < 0.1f) ? nga_last_dt : (1.0f / 60.0f);
-        if (fabsf(nga_gp_rx) > 0.0f) {
-            nga_cam_yaw_offset -= nga_gp_rx * 2.2f * dt;
-            if (nga_cam_yaw_offset > 3.14159265f) nga_cam_yaw_offset -= 6.2831853f;
-            if (nga_cam_yaw_offset < -3.14159265f) nga_cam_yaw_offset += 6.2831853f;
-        }
-        if (fabsf(nga_gp_ry) > 0.0f) {
-            nga_cam_pitch_offset += nga_gp_ry * 1.4f * dt;
-            if (nga_cam_pitch_offset < -0.35f) nga_cam_pitch_offset = -0.35f;
-            if (nga_cam_pitch_offset > 0.45f) nga_cam_pitch_offset = 0.45f;
-        }
-    } else if (!nga_in_gameplay()) {
-        nga_cam_yaw_offset = 0.0f;
-        nga_cam_pitch_offset = 0.0f;
-    }
     if (nga_window_failed || !nga_window || !gles_ready) return;
     nga_last_present = SDL_GetTicks();
 
@@ -4362,22 +4311,6 @@ static void nga_present(Context *ctx) {
 static void nga_pump(Context *ctx) {
     nga_ensure_window();
     nga_poll_events(ctx);
-    if (nga_in_gameplay() && !nga_menu_open) {
-        float dt = (nga_last_dt > 0.0f && nga_last_dt < 0.1f) ? nga_last_dt : (1.0f / 60.0f);
-        if (fabsf(nga_gp_rx) > 0.0f) {
-            nga_cam_yaw_offset -= nga_gp_rx * 2.2f * dt;
-            if (nga_cam_yaw_offset > 3.14159265f) nga_cam_yaw_offset -= 6.2831853f;
-            if (nga_cam_yaw_offset < -3.14159265f) nga_cam_yaw_offset += 6.2831853f;
-        }
-        if (fabsf(nga_gp_ry) > 0.0f) {
-            nga_cam_pitch_offset += nga_gp_ry * 1.4f * dt;
-            if (nga_cam_pitch_offset < -0.35f) nga_cam_pitch_offset = -0.35f;
-            if (nga_cam_pitch_offset > 0.45f) nga_cam_pitch_offset = 0.45f;
-        }
-    } else if (!nga_in_gameplay()) {
-        nga_cam_yaw_offset = 0.0f;
-        nga_cam_pitch_offset = 0.0f;
-    }
 }
 
 static int nga_any_lookup_trace(void) {
@@ -4720,9 +4653,7 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         }
     }
     if ((aligned == 0x000D293Cu || aligned == 0x00019C6Cu || aligned == 0x000D2800u) &&
-        ((nga_keep_cam_dist && nga_cam_dist_scale > 1.001f) ||
-         fabsf(nga_cam_yaw_offset) > 0.001f || fabsf(nga_cam_pitch_offset) > 0.001f) &&
-        !nga_in_cam_pos_hook) {
+        nga_keep_cam_dist && nga_cam_dist_scale > 1.001f && !nga_in_cam_pos_hook) {
         return nga_cam_pos_trampoline;
     }
     if ((aligned == 0x000560C0u || aligned == 0x000555BCu || aligned == 0x00046A40u) &&
