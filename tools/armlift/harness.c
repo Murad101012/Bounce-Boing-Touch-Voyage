@@ -875,7 +875,18 @@ static void call_release(Context *ctx) {
 static uint32_t hle_sys;
 static void call_idle_pump(Context *ctx) {
     uint32_t sys = ctx->r[10];
-    if (sys && host_read8(ctx, sys + 0x18) != 0) hle_sys = sys;
+    if (sys && host_read8(ctx, sys + 0x18) != 0) {
+        hle_sys = sys;
+        /* Populate N-Gage GameA (Jump = 0x01000000) and GameB (Form Change = 0x02000000)
+           across all 4 orientation slots so FUN_00036284 maps keys[5]=0x50 and keys[6]=0x51
+           instead of mapping both to 0x50 when uninitialized. */
+        if (guest_read32(sys + 0x2Cu) == 0u || guest_read32(sys + 0x3Cu) == 0u) {
+            for (uint32_t o = 0; o < 4u; o++) {
+                guest_write32(sys + 0x2Cu + o * 4u, 0x01000000u);
+                guest_write32(sys + 0x3Cu + o * 4u, 0x02000000u);
+            }
+        }
+    }
     if (sys && host_read8(ctx, sys + 0x18) != 0 && host_read8(ctx, sys + 0x19) == 0) {
         if (guest_read32(sys + 0x20)) {
             if (getenv("HLE_TRACE")) fprintf(stderr, "focus gained sys=0x%08X app=0x%08X\n", sys, guest_read32(sys + 0x20));
@@ -5574,6 +5585,27 @@ static void nga_draw_ctrl_picker(void) {
 
 static void nga_present(Context *ctx) {
     if (!hle_framebuffer) return;
+    /* Repair legacy settings.sav where both Jump (keys[5]) and Change Form (keys[6])
+       were saved as 0x50 (GameA) due to uninitialized hle_sys+0x2C/+0x3C. */
+    {
+        uint32_t settings = nga_get_settings_ptr();
+        if (settings) {
+            uint32_t kptr = guest_read32(settings + 0x6Cu);
+            if (kptr >= HEAP_BASE && kptr < HEAP_BASE + HEAP_SIZE - 16u) {
+                uint16_t k5 = host_read16(ctx, kptr + 10u);
+                uint16_t k6 = host_read16(ctx, kptr + 12u);
+                if (k5 != 0x50u || k6 != 0x51u) {
+                    static const uint32_t offs[4] = { 0x1Cu, 0x30u, 0x44u, 0x58u };
+                    for (int oi = 0; oi < 4; oi++) {
+                        host_write16(ctx, settings + offs[oi] + 10u, 0x50u);
+                        host_write16(ctx, settings + offs[oi] + 12u, 0x51u);
+                    }
+                    host_write16(ctx, kptr + 10u, 0x50u);
+                    host_write16(ctx, kptr + 12u, 0x51u);
+                }
+            }
+        }
+    }
     /* Lock Health/Lives to whatever the current number is when enabled (runs every
        frame in both 3D GLES and 2D modes). */
     {
