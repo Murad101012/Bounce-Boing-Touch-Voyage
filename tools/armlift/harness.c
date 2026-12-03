@@ -4804,7 +4804,7 @@ static void nga_touch_recompute_gameplay(void) {
             nga_touch_rot_mask |= 0x00080000u;
         } else if (nga_fingers[i].zone == 2) {
             nga_touch_rot_mask |= 0x00100000u;
-        } else if (nga_fingers[i].zone == 0 && nga_touch_mode == 0 && nga_fingers[i].swiped != 2) {
+        } else if (nga_fingers[i].zone == 0 && nga_touch_mode == 0 && nga_fingers[i].swiped == 0) {
             const float R = 0.25f;
             float dx = (nga_fingers[i].x - nga_fingers[i].x0) * asp;
             float dy = (nga_fingers[i].y - nga_fingers[i].y0);
@@ -5037,9 +5037,14 @@ static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
                 f->zone = 0; /* Main 80% area -> Move / double-tap jump / 2-finger form */
                 for (int i = 0; i < 8; i++) {
                     if (i != slot && nga_fingers[i].active && nga_fingers[i].zone == 0) {
-                        f->swiped = 2; /* 2nd finger in play area -> 2-finger form tap candidate */
-                        if ((now - nga_fingers[i].t0_ns) < 250000000ull) {
+                        if (!nga_touch_moving && (now - nga_fingers[i].t0_ns) < 220000000ull) {
+                            /* Both fingers touched down together -> 2-finger Change Form tap */
+                            f->swiped = 2;
                             nga_fingers[i].swiped = 2;
+                        } else {
+                            /* 1st finger is already dragging/moving -> 2nd finger in middle
+                               can double-tap to JUMP without hijacking movement! */
+                            f->swiped = 3;
                         }
                         break;
                     }
