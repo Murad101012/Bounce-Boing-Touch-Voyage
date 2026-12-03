@@ -4336,11 +4336,10 @@ static void nga_touch_apply_masks(Context *ctx) {
            2D analog drag/stick/gyro vector without rotating the camera! */
         want |= 0x00020000u;
     }
-    /* In TOUCH DRAG mode (0), edge rotation is suppressed while moving.
-       In DUAL ANALOG (1) and GYRO TILT (2), rotation works simultaneously with movement. */
-    if (nga_touch_mode != 0 || !nga_touch_moving) {
-        want |= nga_touch_rot_mask;
-    }
+    /* Rotation (zone 1/2/5) works simultaneously with movement in all touch modes:
+       in TOUCH DRAG (0), a single finger dragging only moves (zone 0), while a
+       second finger on the left/right side rotates the camera (zone 1/2). */
+    want |= nga_touch_rot_mask;
 #ifdef __ANDROID__
     /* In GYRO TILT mode (2), tilting left/right also proportionally pulses the native
        Left/Right turn keys via a smooth accumulator so small tilts steer & rotate
@@ -4795,13 +4794,30 @@ static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
             }
             nga_touch_recompute_gameplay();
         } else {
-            /* TOUCH DRAG mode (0) */
+            /* TOUCH DRAG mode (0):
+               1st finger in main area drags to move (never rotates);
+               2nd finger placed on the left or right side rotates the camera simultaneously. */
+            int has_move_finger = 0;
+            for (int i = 0; i < 8; i++) {
+                if (i != slot && nga_fingers[i].active && nga_fingers[i].zone == 0) {
+                    has_move_finger = 1;
+                    break;
+                }
+            }
             if (fy < 0.14f && fx < 0.10f) {
                 f->zone = 3;
                 nga_touch_pulse_key(ctx, 0x00001000u, 80); /* Pause */
             } else if (fy < 0.14f && fx > 0.90f) {
                 f->zone = 3;
                 nga_touch_pulse_key(ctx, 0x02000000u, 90); /* Change Form */
+            } else if (has_move_finger) {
+                if (fx < 0.40f) {
+                    f->zone = 1; /* 2nd finger on left side -> Rotate Left */
+                } else if (fx > 0.60f) {
+                    f->zone = 2; /* 2nd finger on right side -> Rotate Right */
+                } else {
+                    f->zone = 3;
+                }
             } else if (fx < 0.10f) {
                 f->zone = 1; /* Very left 10% edge -> Rotate Left */
             } else if (fx > 0.90f) {
