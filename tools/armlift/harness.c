@@ -713,6 +713,14 @@ static float nga_rstick_ax = 0.0f; /* right virtual stick [-1..1] for DUAL ANALO
 static float nga_gyro_turn_rate = 0.0f; /* proportional [-1..1] camera turn rate from gyro roll */
 static int nga_touch_hud_hidden = 0; /* auto-hidden on gamepad input until screen touched */
 #endif
+/* Tunable Gyro parameters (persisted in port_settings.cfg, exposed in Android CONTROLS) */
+static int nga_gyro_lr_deg   = 55;  /* tenths of deg for 100% L/R roll (default 5.5 deg) */
+static int nga_gyro_fb_deg   = 100; /* tenths of deg for 100% F/B pitch (default 10.0 deg) */
+static int nga_gyro_move_dz  = 18;  /* movement deadzone % (0..40) */
+static int nga_gyro_turn_min = 15;  /* camera turn speed % right past turn deadzone (0..100) */
+static int nga_gyro_turn_max = 78;  /* camera turn speed % at full L/R tilt (0..100) */
+static int nga_gyro_turn_dz  = 22;  /* L/R tilt % before camera turning starts (0..70) */
+static int nga_gyro_smooth   = 28;  /* LPF responsiveness % (10=heavy smooth, 100=raw) */
 static uint32_t nga_n3d_ctx = 0, nga_n3d_arg1 = 0, nga_n3d_arg2 = 0;
 static uint32_t nga_render_ctx = 0;
 static int gles_ready;
@@ -3590,6 +3598,13 @@ static void nga_port_settings_load(void) {
         else if (!strcmp(key, "cheat_speed_mult") && val >= 10 && val <= 50) nga_cheat_speed_mult = val;
         else if (!strcmp(key, "cheat_jump_mult") && val >= 10 && val <= 50) nga_cheat_jump_mult = val;
         else if (!strcmp(key, "touch_mode") && val >= 0 && val <= 2) nga_touch_mode = val;
+        else if (!strcmp(key, "gyro_lr_deg") && val >= 20 && val <= 250) nga_gyro_lr_deg = val;
+        else if (!strcmp(key, "gyro_fb_deg") && val >= 30 && val <= 250) nga_gyro_fb_deg = val;
+        else if (!strcmp(key, "gyro_move_dz") && val >= 0 && val <= 40) nga_gyro_move_dz = val;
+        else if (!strcmp(key, "gyro_turn_min") && val >= 0 && val <= 100) nga_gyro_turn_min = val;
+        else if (!strcmp(key, "gyro_turn_max") && val >= 0 && val <= 100) nga_gyro_turn_max = val;
+        else if (!strcmp(key, "gyro_turn_dz") && val >= 0 && val <= 70) nga_gyro_turn_dz = val;
+        else if (!strcmp(key, "gyro_smooth") && val >= 10 && val <= 100) nga_gyro_smooth = val;
         else if (!strncmp(key, "kb_bind_", 8) && key[8] >= '0' && key[8] <= '5' && val > 0 && val < SDL_SCANCODE_COUNT) {
             nga_kb_bind[key[8] - '0'] = val;
         } else if (!strncmp(key, "gp_bind_", 8) && key[8] >= '0' && key[8] <= '5' && val >= 0 && val < SDL_GAMEPAD_BUTTON_COUNT) {
@@ -3621,12 +3636,21 @@ static void nga_port_settings_save(void) {
             "cheat_inf_health=%d\n"
             "cheat_speed_mult=%d\n"
             "cheat_jump_mult=%d\n"
-            "touch_mode=%d\n",
+            "touch_mode=%d\n"
+            "gyro_lr_deg=%d\n"
+            "gyro_fb_deg=%d\n"
+            "gyro_move_dz=%d\n"
+            "gyro_turn_min=%d\n"
+            "gyro_turn_max=%d\n"
+            "gyro_turn_dz=%d\n"
+            "gyro_smooth=%d\n",
             nga_gfx_mode,
             gles_enabled, gles_res_preset, gles_persp_fix, gles_tex_linear,
             nga_win_scale, nga_fullscreen, nga_keep_cam_dist, nga_fps_mode, nga_audio_muted,
             nga_cheat_all_levels, nga_cheat_inf_health, nga_cheat_speed_mult, nga_cheat_jump_mult,
-            nga_touch_mode);
+            nga_touch_mode,
+            nga_gyro_lr_deg, nga_gyro_fb_deg, nga_gyro_move_dz,
+            nga_gyro_turn_min, nga_gyro_turn_max, nga_gyro_turn_dz, nga_gyro_smooth);
     for (int i = 0; i < 6; i++) {
         fprintf(fp, "kb_bind_%d=%d\ngp_bind_%d=%d\n", i, nga_kb_bind[i], i, nga_gp_bind[i]);
     }
@@ -3912,7 +3936,7 @@ static int nga_menu_row_count(void) {
     if (nga_menu_tab == 0) return 11;
     if (nga_menu_tab == 1) return 6;
 #ifdef __ANDROID__
-    return 4; /* CONTROLS on Android: tab + TOUCH MODE + RECENTER GYRO + RESUME */
+    return (nga_touch_mode == 2) ? 11 : 4; /* CONTROLS on Android: +7 gyro sliders when GYRO TILT active */
 #else
     return 9; /* CONTROLS on Desktop: tab + 6 actions + reset + resume */
 #endif
@@ -4003,9 +4027,22 @@ static void nga_draw_overlay(void) {
 #ifdef __ANDROID__
         static const char *tm_names[3] = { "TOUCH DRAG", "DUAL ANALOG", "GYRO TILT" };
         snprintf(lines[0], sizeof(lines[0]), "TOUCH MODE: %s", tm_names[nga_touch_mode]);
-        snprintf(lines[1], sizeof(lines[1]), "RECENTER GYRO");
-        snprintf(lines[2], sizeof(lines[2]), "RESUME GAME");
-        n_items = 3;
+        if (nga_touch_mode == 2) {
+            snprintf(lines[1], sizeof(lines[1]), "L/R FULL: < %d.%d DEG >", nga_gyro_lr_deg / 10, nga_gyro_lr_deg % 10);
+            snprintf(lines[2], sizeof(lines[2]), "F/B FULL: < %d.%d DEG >", nga_gyro_fb_deg / 10, nga_gyro_fb_deg % 10);
+            snprintf(lines[3], sizeof(lines[3]), "MOVE DZ:  < %d%% >", nga_gyro_move_dz);
+            snprintf(lines[4], sizeof(lines[4]), "CAM MIN:  < %d%% >", nga_gyro_turn_min);
+            snprintf(lines[5], sizeof(lines[5]), "CAM MAX:  < %d%% >", nga_gyro_turn_max);
+            snprintf(lines[6], sizeof(lines[6]), "CAM DZ:   < %d%% >", nga_gyro_turn_dz);
+            snprintf(lines[7], sizeof(lines[7]), "SMOOTH:   < %d%% >", nga_gyro_smooth);
+            snprintf(lines[8], sizeof(lines[8]), "RECENTER GYRO");
+            snprintf(lines[9], sizeof(lines[9]), "RESUME GAME");
+            n_items = 10;
+        } else {
+            snprintf(lines[1], sizeof(lines[1]), "RECENTER GYRO");
+            snprintf(lines[2], sizeof(lines[2]), "RESUME GAME");
+            n_items = 3;
+        }
 #else
         static const char *act_names[6] = { "UP", "DOWN", "LEFT", "RIGHT", "JUMP", "FORM" };
         for (int i = 0; i < 6; i++) {
@@ -4024,7 +4061,7 @@ static void nga_draw_overlay(void) {
 #endif
     }
 
-    float row_step = (nga_menu_tab == 0) ? 19.5f : ((nga_menu_tab == 2) ? 21.0f : 22.0f);
+    float row_step = (n_items >= 10) ? 19.5f : ((nga_menu_tab == 2) ? 21.0f : 22.0f);
     nga_ui_row_count = n_items;
     nga_ui_row_h = 16.0f * s;
     for (int i = 0; i < n_items; i++) {
@@ -4049,10 +4086,17 @@ static void nga_draw_overlay(void) {
     if (nga_menu_tab == 1) {
         nga_draw_text(px + 10 * s, py + ph - 38 * s, s * 0.68f, "ALL LEVELS DOES NOT OVERWRITE SAVE", 145, 225, 165);
     } else if (nga_menu_tab == 2) {
+#ifdef __ANDROID__
+        nga_draw_text(px + 10 * s, py + ph - 38 * s, s * 0.68f,
+            nga_touch_mode == 2 ? "TAP LEFT (-) OR RIGHT (+) TO TUNE GYRO"
+                                : "SELECT GYRO TILT FOR TUNING SLIDERS",
+            255, 230, 120);
+#else
         nga_draw_text(px + 10 * s, py + ph - 38 * s, s * 0.68f,
             nga_menu_rebind_idx >= 0 ? "PRESS ANY KEY OR GAMEPAD BTN (ESC:CANCEL)"
                                      : "ENTER/A: REBIND KEY OR GAMEPAD BUTTON",
             255, 230, 120);
+#endif
     }
     char dev_line[64];
     snprintf(dev_line, sizeof(dev_line), "DEV: %s", gles_enabled ? gles_renderer_short : "SOFTWARE CPU (ORIG)");
@@ -4166,6 +4210,60 @@ static void nga_menu_adjust(Context *ctx, int dir) {
             nga_touch_mode = (nga_touch_mode + dir + 3) % 3;
             nga_gyro_calibrated = 0;
             saved = 1;
+        } else if (nga_touch_mode == 2) {
+            switch (item) {
+            case 1: /* L/R FULL DEG (2.0..25.0, step 0.5) */
+                nga_gyro_lr_deg += dir * 5;
+                if (nga_gyro_lr_deg < 20) nga_gyro_lr_deg = 20;
+                if (nga_gyro_lr_deg > 250) nga_gyro_lr_deg = 250;
+                saved = 1;
+                break;
+            case 2: /* F/B FULL DEG (3.0..25.0, step 0.5) */
+                nga_gyro_fb_deg += dir * 5;
+                if (nga_gyro_fb_deg < 30) nga_gyro_fb_deg = 30;
+                if (nga_gyro_fb_deg > 250) nga_gyro_fb_deg = 250;
+                saved = 1;
+                break;
+            case 3: /* MOVE DZ % (0..40, step 2) */
+                nga_gyro_move_dz += dir * 2;
+                if (nga_gyro_move_dz < 0) nga_gyro_move_dz = 0;
+                if (nga_gyro_move_dz > 40) nga_gyro_move_dz = 40;
+                saved = 1;
+                break;
+            case 4: /* CAM MIN % (0..100, step 5) */
+                nga_gyro_turn_min += dir * 5;
+                if (nga_gyro_turn_min < 0) nga_gyro_turn_min = 0;
+                if (nga_gyro_turn_min > 100) nga_gyro_turn_min = 100;
+                if (nga_gyro_turn_min > nga_gyro_turn_max) nga_gyro_turn_max = nga_gyro_turn_min;
+                saved = 1;
+                break;
+            case 5: /* CAM MAX % (0..100, step 5) */
+                nga_gyro_turn_max += dir * 5;
+                if (nga_gyro_turn_max < 0) nga_gyro_turn_max = 0;
+                if (nga_gyro_turn_max > 100) nga_gyro_turn_max = 100;
+                if (nga_gyro_turn_max < nga_gyro_turn_min) nga_gyro_turn_min = nga_gyro_turn_max;
+                saved = 1;
+                break;
+            case 6: /* CAM DZ % (0..70, step 5) */
+                nga_gyro_turn_dz += dir * 5;
+                if (nga_gyro_turn_dz < 0) nga_gyro_turn_dz = 0;
+                if (nga_gyro_turn_dz > 70) nga_gyro_turn_dz = 70;
+                saved = 1;
+                break;
+            case 7: /* SMOOTH % (10..100, step 5) */
+                nga_gyro_smooth += dir * 5;
+                if (nga_gyro_smooth < 10) nga_gyro_smooth = 10;
+                if (nga_gyro_smooth > 100) nga_gyro_smooth = 100;
+                saved = 1;
+                break;
+            case 8:
+                nga_gyro_calibrated = 0;
+                nga_menu_open = 0;
+                break;
+            case 9:
+                nga_menu_open = 0;
+                break;
+            }
         } else if (item == 1) {
             nga_gyro_calibrated = 0;
             nga_menu_open = 0;
@@ -4305,7 +4403,9 @@ static void nga_update_gyro_movement(void) {
         nga_gyro_calibrated = 1;
     } else {
         /* Smooth exponential low-pass filter kills tap shock & hand jitter. */
-        const float alpha = 0.28f;
+        float alpha = (float)nga_gyro_smooth * 0.01f;
+        if (alpha < 0.05f) alpha = 0.05f;
+        if (alpha > 1.0f) alpha = 1.0f;
         nga_gyro_gf[0] += (gx - nga_gyro_gf[0]) * alpha;
         nga_gyro_gf[1] += (gy - nga_gyro_gf[1]) * alpha;
         nga_gyro_gf[2] += (gz - nga_gyro_gf[2]) * alpha;
@@ -4343,18 +4443,20 @@ static void nga_update_gyro_movement(void) {
     float sin_lr = nga_gyro_gf[0] * rx + nga_gyro_gf[1] * ry + nga_gyro_gf[2] * rz;
     float sin_fb = nga_gyro_gf[0] * fx + nga_gyro_gf[1] * fy + nga_gyro_gf[2] * fz;
 
-    /* Independent axis sensitivities: wrist roll (left/right) is naturally much smaller
-       than pitch (forward/back) while holding the screen readable, so left/right reaches
-       full response at ~5.5 deg while forward/back reaches full speed at ~10 deg. */
-    const float full_lr = 0.095f; /* ~5.5 deg roll = 100% sideways */
-    const float full_fb = 0.175f; /* ~10.0 deg pitch = 100% forward/back */
+    /* Live tunable axis sensitivities (degrees -> sin(rad)) */
+    const float deg2rad = 3.14159265f / 180.0f;
+    float full_lr = sinf(((float)nga_gyro_lr_deg * 0.1f) * deg2rad);
+    float full_fb = sinf(((float)nga_gyro_fb_deg * 0.1f) * deg2rad);
+    if (full_lr < 0.02f) full_lr = 0.02f;
+    if (full_fb < 0.02f) full_fb = 0.02f;
     float ex = sin_lr / full_lr;
     float ey = sin_fb / full_fb;
     float emag = sqrtf(ex * ex + ey * ey);
 
-    const float dz = 0.18f;
+    float dz = (float)nga_gyro_move_dz * 0.01f;
     if (emag > dz) {
-        float t = (emag - dz) / (1.0f - dz);
+        float denom = 1.0f - dz;
+        float t = (denom > 0.05f) ? ((emag - dz) / denom) : 1.0f;
         if (t > 1.0f) t = 1.0f;
         nga_touch_ax = (ex / emag) * t;
         nga_touch_ay = (ey / emag) * t;
@@ -4367,14 +4469,18 @@ static void nga_update_gyro_movement(void) {
         nga_touch_moving = 0;
     }
 
-    /* Proportional left/right camera steering (fractional duty cycle of native L/R arrows).
-       Small tilt turns gently; larger tilt turns faster without ever feeling jumpy. */
+    /* Proportional left/right camera steering (fractional duty cycle of native L/R arrows). */
     float abs_ex = fabsf(ex);
-    const float turn_dz = 0.22f;
-    if (abs_ex > turn_dz) {
-        float u = (abs_ex - turn_dz) / (1.0f - turn_dz);
+    float turn_dz = (float)nga_gyro_turn_dz * 0.01f;
+    float tmin = (float)nga_gyro_turn_min * 0.01f;
+    float tmax = (float)nga_gyro_turn_max * 0.01f;
+    if (tmax > 0.001f && abs_ex > turn_dz) {
+        float denom = 1.0f - turn_dz;
+        float u = (denom > 0.05f) ? ((abs_ex - turn_dz) / denom) : 1.0f;
         if (u > 1.0f) u = 1.0f;
-        float rate = 0.15f + 0.63f * (0.45f * u + 0.55f * u * u);
+        float span = (tmax > tmin) ? (tmax - tmin) : 0.0f;
+        float rate = tmin + span * (0.45f * u + 0.55f * u * u);
+        if (rate > 1.0f) rate = 1.0f;
         nga_gyro_turn_rate = (ex > 0.0f) ? rate : -rate;
     } else {
         nga_gyro_turn_rate = 0.0f;
