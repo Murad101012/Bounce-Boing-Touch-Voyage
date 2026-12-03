@@ -5950,7 +5950,7 @@ static Code host_lookup(Context *ctx, uint32_t address) {
                                         uint32_t it = guest_read32(arr + j * 4u);
                                         if (it >= HEAP_BASE && it < HEAP_BASE + HEAP_SIZE - 0x80u) {
                                             uint32_t lid = guest_read32(it + 0x7Cu);
-                                            if (lid == 15u || lid == 23u || lid == 24u) continue;
+                                            if (lid == 15u || lid == 18u || lid == 23u || lid == 24u) continue;
                                         }
                                         if (widx != j) {
                                             guest_write32(arr + widx * 4u, it);
