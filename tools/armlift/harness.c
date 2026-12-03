@@ -4614,9 +4614,6 @@ static void nga_touch_recompute_gameplay(void) {
             else if (ax > 0.22f) nga_touch_rot_mask |= 0x00100000u;
         }
     }
-    if (nga_touch_mode == 0 && nga_touch_moving) {
-        nga_touch_rot_mask = 0u;
-    }
 }
 
 /* Direct tap-to-select for Bounce3D's in-game Menus (Main Menu, Options, Pause, etc.):
