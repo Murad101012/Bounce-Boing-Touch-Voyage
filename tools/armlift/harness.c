@@ -614,8 +614,8 @@ static const uint32_t nga_res_widths[3]  = { 240u, 480u, 720u };
 static const uint32_t nga_res_heights[3] = { 320u, 640u, 960u };
 static int nga_res_mode = 0; /* 0=Original 240x320, 1=2x 480x640, 2=3x 720x960 */
 static uint32_t nga_fb_w = 240u, nga_fb_h = 320u;
-static int nga_filter_linear = 0; /* 0=Nearest (Crisp), 1=Linear (Smooth) */
-static int nga_fps_mode = 0; /* 0=30 FPS (Orig), 1=60 FPS, 2=120 FPS, 3=VSync, 4=Uncapped */
+static int nga_filter_linear = 1; /* 0=Nearest (Crisp), 1=Linear (Smooth) */
+static int nga_fps_mode = 3; /* 0=30 FPS (Orig), 1=60 FPS, 2=120 FPS, 3=VSync, 4=Uncapped */
 static int nga_win_scale = 2; /* 2=480x640, 3=720x960, 4=960x1280 */
 static int nga_menu_open = 0;
 static int nga_menu_tab = 0; /* 0=GRAPHICS, 1=CHEATS, 2=CONTROLS */
@@ -3757,6 +3757,24 @@ static void nga_port_settings_load(void) {
         }
     }
     fclose(fp);
+    /* Ensure MODERN / ORIGINAL presets always enforce their matching defaults on boot. */
+    if (nga_gfx_mode == 0) {
+        gles_enabled = 1;
+        gles_res_preset = 3;
+        gles_persp_fix = 1;
+        gles_tex_linear = 1;
+        nga_filter_linear = 1;
+        nga_keep_cam_dist = 1;
+        nga_fps_mode = 3;
+    } else if (nga_gfx_mode == 1) {
+        gles_enabled = 1;
+        gles_res_preset = 0;
+        gles_persp_fix = 0;
+        gles_tex_linear = 0;
+        nga_filter_linear = 0;
+        nga_keep_cam_dist = 1;
+        nga_fps_mode = 0;
+    }
     nga_logf("port_settings: loaded \"%s\"", path);
 }
 
