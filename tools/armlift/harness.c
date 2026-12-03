@@ -3259,6 +3259,49 @@ static void nga_all_levels_trampoline(Context *ctx) {
     hle_ret_lr(ctx);
 }
 
+/* Non-destructive All Forms Unlocked when ALL LEVELS cheat is ON:
+   when GameFlowManager has a queued Change Form event (0x11), temporarily spoof
+   settings->current_normal_level (12) during BounceApp::vfunc_2 so FUN_0002ae8c()
+   returns 3 (Rubber, Stone, Beach Ball), then restore real progress immediately. */
+static int nga_gfm_has_form_event(void) {
+    uint32_t app = guest_read32(0x00400058u);
+    if (app < HEAP_BASE || app >= HEAP_BASE + HEAP_SIZE) return 0;
+    uint32_t gfm = guest_read32(app + 0x270u);
+    if (gfm < HEAP_BASE || gfm >= HEAP_BASE + HEAP_SIZE) return 0;
+    uint32_t cnt = guest_read32(gfm + 0x110u);
+    uint32_t arr = guest_read32(gfm + 0x10Cu);
+    if (cnt == 0 || cnt > 64 || arr < HEAP_BASE || arr >= HEAP_BASE + HEAP_SIZE) return 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (guest_read32(arr + i * 12u) == 0x11u) return 1;
+    }
+    return 0;
+}
+
+static int nga_in_all_forms_hook = 0;
+
+static void nga_all_forms_tick_trampoline(Context *ctx) {
+    uint32_t orig_fn = ctx->r[15] & ~1u;
+    uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3];
+    uint32_t settings = nga_get_settings_ptr();
+    uint32_t orig_norm = 0u;
+    int spoofed = 0;
+    if (nga_cheat_all_levels && settings) {
+        orig_norm = guest_read32(settings + 0x90u);
+        if (orig_norm < 12u) {
+            guest_write32(settings + 0x90u, 12u);
+            spoofed = 1;
+        }
+    }
+    nga_in_all_forms_hook = 1;
+    uint32_t ret = hle_call_guest4_ret(ctx, orig_fn, a0, a1, a2, a3);
+    nga_in_all_forms_hook = 0;
+    if (spoofed && settings) {
+        guest_write32(settings + 0x90u, orig_norm);
+    }
+    ctx->r[0] = ret;
+    hle_ret_lr(ctx);
+}
+
 /* Keep DeathScene's displayed lives (+0x50) locked to settings->lives (+0x98) so
    the death animation never visually ticks the number down when LOCK HEALTH is ON. */
 static void nga_death_scene_trampoline(Context *ctx) {
@@ -4184,7 +4227,7 @@ static void nga_draw_overlay(void) {
         locked[7] = is_locked;
         n_items = 10;
     } else if (nga_menu_tab == 1) {
-        snprintf(lines[0], sizeof(lines[0]), "ALL LEVELS: %s", nga_cheat_all_levels ? "ON" : "OFF");
+        snprintf(lines[0], sizeof(lines[0]), "ALL LEVELS/FORMS: %s", nga_cheat_all_levels ? "ON" : "OFF");
         snprintf(lines[1], sizeof(lines[1]), "LOCK HEALTH: %s", nga_cheat_inf_health ? "ON" : "OFF");
         snprintf(lines[2], sizeof(lines[2]), "SPEED MULT: %d.%dX", nga_cheat_speed_mult / 10, nga_cheat_speed_mult % 10);
         snprintf(lines[3], sizeof(lines[3]), "JUMP MULT: %d.%dX", nga_cheat_jump_mult / 10, nga_cheat_jump_mult % 10);
@@ -6160,6 +6203,10 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         !nga_in_all_levels_hook) {
         return nga_all_levels_trampoline;
     }
+    if (aligned == 0x1AC98u && !nga_in_all_forms_hook && nga_cheat_all_levels &&
+        nga_in_gameplay() && nga_gfm_has_form_event()) {
+        return nga_all_forms_tick_trampoline;
+    }
     if (aligned == 0x00024640u) {
         nga_death_scene_frame = nga_frame_count;
         if (nga_cheat_inf_health && !nga_in_death_scene_hook) {
@@ -6258,7 +6305,7 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         nga_n3d_arg1 = ctx->r[1];
         nga_n3d_arg2 = ctx->r[2];
     }
-    if (aligned == 0x1AC98u && hle_framebuffer) {
+    if (aligned == 0x1AC98u && hle_framebuffer && !nga_in_all_forms_hook) {
         union { float f; uint32_t u; } dtu;
         dtu.u = ctx->r[1];
         nga_last_dt = dtu.f;
