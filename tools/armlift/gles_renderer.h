@@ -1185,6 +1185,83 @@ static void gles_ui_draw_icon(int cell, float x, float y, float w, float h, floa
     glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].r);
     glDrawArrays(GL_TRIANGLES, 0, 6);
 }
+
+static GLuint gles_ctrl_tex[3];
+static int gles_ctrl_tex_tried;
+
+static void gles_ensure_ctrl_icons(void) {
+    if (gles_ctrl_tex_tried || !gles_ready) return;
+    gles_ctrl_tex_tried = 1;
+    for (int idx = 0; idx < 3; idx++) {
+        char path[64];
+        snprintf(path, sizeof(path), "ctrl_icons/ctrl_mode_%d.bin", idx);
+        FILE *fp = fopen(path, "rb");
+        if (!fp) continue;
+        uint16_t wh[2] = {0, 0};
+        uint8_t pal[1024];
+        if (fread(wh, 2, 2, fp) == 2 && wh[0] > 0 && wh[0] <= 512 && wh[1] > 0 && wh[1] <= 512 &&
+            fread(pal, 1, 1024, fp) == 1024) {
+            size_t npix = (size_t)wh[0] * (size_t)wh[1];
+            uint8_t *idxs = (uint8_t *)malloc(npix);
+            uint8_t *rgba = (uint8_t *)malloc(npix * 4u);
+            if (idxs && rgba && fread(idxs, 1, npix, fp) == npix) {
+                for (size_t i = 0; i < npix; i++) {
+                    const uint8_t *c = &pal[(size_t)idxs[i] * 4u];
+                    rgba[i * 4u + 0] = c[0];
+                    rgba[i * 4u + 1] = c[1];
+                    rgba[i * 4u + 2] = c[2];
+                    rgba[i * 4u + 3] = c[3];
+                }
+                glGenTextures(1, &gles_ctrl_tex[idx]);
+                glBindTexture(GL_TEXTURE_2D, gles_ctrl_tex[idx]);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)wh[0], (GLsizei)wh[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            }
+            free(idxs);
+            free(rgba);
+        }
+        fclose(fp);
+    }
+}
+
+static void gles_ui_draw_ctrl_icon(int idx, float x, float y, float w, float h, float alpha) {
+    if (!gles_ready || idx < 0 || idx > 2) return;
+    gles_ensure_ctrl_icons();
+    if (!gles_ctrl_tex[idx]) return;
+    float x0 = (2.0f * x / (float)gles_ui_w) - 1.0f;
+    float y0 = 1.0f - (2.0f * y / (float)gles_ui_h);
+    float x1 = (2.0f * (x + w) / (float)gles_ui_w) - 1.0f;
+    float y1 = 1.0f - (2.0f * (y + h) / (float)gles_ui_h);
+    glUseProgram(gles_prog_2d);
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, gles_ctrl_tex[idx]);
+    glUniform1i(gles_2d_u_tex, 0);
+    glUniform1i(gles_2d_u_use_tex, 1);
+    glUniform3f(gles_2d_u_tint, 0.0f, 0.0f, 0.0f);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glEnableVertexAttribArray(2);
+    GlesVert q[6] = {
+        { x0, y1, 0, 1, 0.0f, 1.0f, 1, 1, 1, alpha },
+        { x1, y1, 0, 1, 1.0f, 1.0f, 1, 1, 1, alpha },
+        { x1, y0, 0, 1, 1.0f, 0.0f, 1, 1, 1, alpha },
+        { x0, y1, 0, 1, 0.0f, 1.0f, 1, 1, 1, alpha },
+        { x1, y0, 0, 1, 1.0f, 0.0f, 1, 1, 1, alpha },
+        { x0, y0, 0, 1, 0.0f, 0.0f, 1, 1, 1, alpha },
+    };
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].x);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].u);
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].r);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+}
 #endif
 
 static GLuint gles_get_2d_texture(Context *ctx, uint32_t pixels, uint32_t w, uint32_t h) {

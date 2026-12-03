@@ -721,6 +721,13 @@ static int nga_gyro_turn_min = 15;  /* camera turn speed % right past turn deadz
 static int nga_gyro_turn_max = 78;  /* camera turn speed % at full L/R tilt (0..100) */
 static int nga_gyro_turn_dz  = 22;  /* L/R tilt % before camera turning starts (0..70) */
 static int nga_gyro_smooth   = 28;  /* LPF responsiveness % (10=heavy smooth, 100=raw) */
+static int nga_last_input_is_gamepad = 0; /* tracks active input device for tutorial prompts */
+static int nga_touch_mode_chosen = 0;     /* 1 after user picks control mode on Android */
+#ifdef __ANDROID__
+static int nga_ctrl_picker_open = 0;
+static int nga_gameplay_frames_seen = 0;
+static float nga_picker_card_x[3], nga_picker_card_y[3], nga_picker_card_w[3], nga_picker_card_h[3];
+#endif
 static uint32_t nga_n3d_ctx = 0, nga_n3d_arg1 = 0, nga_n3d_arg2 = 0;
 static uint32_t nga_render_ctx = 0;
 static int gles_ready;
@@ -3269,6 +3276,141 @@ static void nga_death_scene_trampoline(Context *ctx) {
     hle_ret_lr(ctx);
 }
 
+static int nga_in_tut_hook = 0;
+static const char *nga_gp_btn_name(int btn);
+
+/* Context-aware replacement for Resources::vfunc_22 (0x0004F8DC), which formats
+   in-game tutorial/guiding strings containing ${KEYS_MOVE}, ${KEY_JUMP},
+   ${KEY_FORMCHANGE}, ${KEYS_CANNON}, and ${KEYS_WORLDMAP} based on the active
+   platform (PC vs Android) and input mode (Keyboard, Gamepad, Touch Drag,
+   Dual Analog, or Gyro Tilt), preserving native icon glyphs where appropriate. */
+static void nga_tutorial_text_trampoline(Context *ctx) {
+    uint32_t a0 = ctx->r[0];
+    nga_in_tut_hook = 1;
+    uint32_t str_node = hle_call_guest4_ret(ctx, 0x00051B58u, a0 + 0x90u, 0, 0, 0);
+    if (!str_node) {
+        nga_in_tut_hook = 0;
+        ctx->r[0] = a0 + 0xA0u;
+        hle_ret_lr(ctx);
+        return;
+    }
+    int32_t sid = (int32_t)guest_read32(str_node);
+    uint32_t mgr = guest_read32(0x00400234u);
+    uint32_t tab = (mgr >= HEAP_BASE && mgr < HEAP_BASE + HEAP_SIZE) ? guest_read32(mgr + 0x1A4u) : 0u;
+    uint32_t cstr = (tab && sid >= 0) ? guest_read32(tab + (uint32_t)sid * 4u) : 0u;
+    char raw[384];
+    int raw_len = 0;
+    if (cstr) {
+        while (raw_len < (int)sizeof(raw) - 1) {
+            uint8_t ch = host_read8(ctx, cstr + (uint32_t)raw_len);
+            if (!ch) break;
+            raw[raw_len++] = (char)ch;
+        }
+    }
+    raw[raw_len] = '\0';
+
+    char *p_open = strstr(raw, "${");
+    char *p_close = p_open ? strchr(p_open + 2, '}') : NULL;
+    if (!p_open || !p_close) {
+        nga_in_tut_hook = 0;
+        ctx->r[0] = str_node;
+        hle_ret_lr(ctx);
+        return;
+    }
+
+    char tok[64];
+    size_t tlen = (size_t)(p_close - (p_open + 2));
+    if (tlen >= sizeof(tok)) tlen = sizeof(tok) - 1;
+    memcpy(tok, p_open + 2, tlen);
+    tok[tlen] = '\0';
+
+    char rep[96];
+    rep[0] = '\0';
+    int is_move = (!strcmp(tok, "KEYS_MOVE") || !strcmp(tok, "KEYS_CANNON"));
+    int is_jump = !strcmp(tok, "KEY_JUMP");
+    int is_form = !strcmp(tok, "KEY_FORMCHANGE");
+    int is_wmap = !strcmp(tok, "KEYS_WORLDMAP");
+
+    if (nga_last_input_is_gamepad) {
+        if (is_move || is_wmap) {
+            snprintf(rep, sizeof(rep), "L-Stick / \xE2\x96\xB2\xE2\x96\xBC\xE2\x97\x84\xE2\x96\xBA");
+        } else if (is_jump) {
+            if (nga_gp_bind[4] == SDL_GAMEPAD_BUTTON_SOUTH)
+                snprintf(rep, sizeof(rep), "\xE2\x86\x95 (A)");
+            else
+                snprintf(rep, sizeof(rep), "[%s]", nga_gp_btn_name(nga_gp_bind[4]));
+        } else if (is_form) {
+            if (nga_gp_bind[5] == SDL_GAMEPAD_BUTTON_EAST)
+                snprintf(rep, sizeof(rep), "\xE2\x80\xBC (B)");
+            else
+                snprintf(rep, sizeof(rep), "[%s]", nga_gp_btn_name(nga_gp_bind[5]));
+        }
+    } else {
+#ifdef __ANDROID__
+        if (is_move) {
+            if (nga_touch_mode == 0) snprintf(rep, sizeof(rep), "Finger Drag");
+            else if (nga_touch_mode == 1) snprintf(rep, sizeof(rep), "Left Stick");
+            else snprintf(rep, sizeof(rep), "Phone Tilt");
+        } else if (is_jump) {
+            if (nga_touch_mode == 0) snprintf(rep, sizeof(rep), "Double Tap");
+            else snprintf(rep, sizeof(rep), "Jump Icon");
+        } else if (is_form) {
+            if (nga_touch_mode == 0) snprintf(rep, sizeof(rep), "2-Finger Tap");
+            else snprintf(rep, sizeof(rep), "Form Icon");
+        } else if (is_wmap) {
+            snprintf(rep, sizeof(rep), "Swipe / Tap");
+        }
+#else
+        if (is_move || is_wmap) {
+            if (nga_kb_bind[0] == SDL_SCANCODE_UP && nga_kb_bind[1] == SDL_SCANCODE_DOWN &&
+                nga_kb_bind[2] == SDL_SCANCODE_LEFT && nga_kb_bind[3] == SDL_SCANCODE_RIGHT) {
+                snprintf(rep, sizeof(rep), "\xE2\x96\xB2\xE2\x96\xBC\xE2\x97\x84\xE2\x96\xBA");
+            } else {
+                const char *k0 = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[0]);
+                const char *k1 = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[1]);
+                const char *k2 = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[2]);
+                const char *k3 = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[3]);
+                snprintf(rep, sizeof(rep), "%s/%s/%s/%s", k0 ? k0 : "U", k1 ? k1 : "D", k2 ? k2 : "L", k3 ? k3 : "R");
+            }
+        } else if (is_jump) {
+            const char *kj = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[4]);
+            snprintf(rep, sizeof(rep), "[%s]", (kj && kj[0]) ? kj : "Space");
+        } else if (is_form) {
+            const char *kf = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[5]);
+            snprintf(rep, sizeof(rep), "[%s]", (kf && kf[0]) ? kf : "X");
+        }
+#endif
+    }
+
+    if (!rep[0]) {
+        uint32_t ret = hle_call_guest4_ret(ctx, 0x0004F8DCu, a0, 0, 0, 0);
+        nga_in_tut_hook = 0;
+        ctx->r[0] = ret;
+        hle_ret_lr(ctx);
+        return;
+    }
+
+    char out[480];
+    size_t pre_len = (size_t)(p_open - raw);
+    if (pre_len > 200) pre_len = 200;
+    snprintf(out, sizeof(out), "%.*s%s%s", (int)pre_len, raw, rep, p_close + 1);
+
+    static uint32_t tut_scratch = 0u;
+    if (!tut_scratch) tut_scratch = hle_alloc((Harness *)ctx->user, 512u);
+    size_t olen = strlen(out);
+    if (olen > 490) olen = 490;
+    for (size_t i = 0; i <= olen; i++) host_write8(ctx, tut_scratch + (uint32_t)i, (uint8_t)out[i]);
+    uint32_t tmp_str = tut_scratch + 496u;
+    guest_write32(tmp_str, 0xFFFFFFFFu);
+    hle_call_guest4_ret(ctx, 0x00064DD0u, tmp_str, tut_scratch, 0, 0);
+    hle_call_guest4_ret(ctx, 0x00065070u, str_node + 4u, tmp_str, 0, 0);
+    hle_call_guest4_ret(ctx, 0x00065020u, tmp_str, 0, 0, 0);
+
+    nga_in_tut_hook = 0;
+    ctx->r[0] = str_node + 4u;
+    hle_ret_lr(ctx);
+}
+
 /* Multiply PlayerBall jump impulse directly inside PlayerBall::jump (0x0004B4B0),
    since ActiveGameObject::applyForce (0x000CE418) is called directly rather than via host_lookup. */
 static void nga_jump_trampoline(Context *ctx) {
@@ -3605,6 +3747,7 @@ static void nga_port_settings_load(void) {
         else if (!strcmp(key, "gyro_turn_max") && val >= 0 && val <= 100) nga_gyro_turn_max = val;
         else if (!strcmp(key, "gyro_turn_dz") && val >= 0 && val <= 70) nga_gyro_turn_dz = val;
         else if (!strcmp(key, "gyro_smooth") && val >= 10 && val <= 100) nga_gyro_smooth = val;
+        else if (!strcmp(key, "touch_mode_chosen")) nga_touch_mode_chosen = val ? 1 : 0;
         else if (!strncmp(key, "kb_bind_", 8) && key[8] >= '0' && key[8] <= '5' && val > 0 && val < SDL_SCANCODE_COUNT) {
             nga_kb_bind[key[8] - '0'] = val;
         } else if (!strncmp(key, "gp_bind_", 8) && key[8] >= '0' && key[8] <= '5' && val >= 0 && val < SDL_GAMEPAD_BUTTON_COUNT) {
@@ -3643,14 +3786,16 @@ static void nga_port_settings_save(void) {
             "gyro_turn_min=%d\n"
             "gyro_turn_max=%d\n"
             "gyro_turn_dz=%d\n"
-            "gyro_smooth=%d\n",
+            "gyro_smooth=%d\n"
+            "touch_mode_chosen=%d\n",
             nga_gfx_mode,
             gles_enabled, gles_res_preset, gles_persp_fix, gles_tex_linear,
             nga_win_scale, nga_fullscreen, nga_keep_cam_dist, nga_fps_mode, nga_audio_muted,
             nga_cheat_all_levels, nga_cheat_inf_health, nga_cheat_speed_mult, nga_cheat_jump_mult,
             nga_touch_mode,
             nga_gyro_lr_deg, nga_gyro_fb_deg, nga_gyro_move_dz,
-            nga_gyro_turn_min, nga_gyro_turn_max, nga_gyro_turn_dz, nga_gyro_smooth);
+            nga_gyro_turn_min, nga_gyro_turn_max, nga_gyro_turn_dz, nga_gyro_smooth,
+            nga_touch_mode_chosen);
     for (int i = 0; i < 6; i++) {
         fprintf(fp, "kb_bind_%d=%d\ngp_bind_%d=%d\n", i, nga_kb_bind[i], i, nga_gp_bind[i]);
     }
@@ -4208,6 +4353,7 @@ static void nga_menu_adjust(Context *ctx, int dir) {
 #ifdef __ANDROID__
         if (item == 0) {
             nga_touch_mode = (nga_touch_mode + dir + 3) % 3;
+            nga_touch_mode_chosen = 1;
             nga_gyro_calibrated = 0;
             saved = 1;
         } else if (nga_touch_mode == 2) {
@@ -4717,6 +4863,7 @@ static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
     int gameplay = nga_in_gameplay();
 
     if (ev->type == SDL_EVENT_FINGER_DOWN) {
+        nga_last_input_is_gamepad = 0;
 #ifdef __ANDROID__
         nga_touch_hud_hidden = 0;
 #endif
@@ -4981,6 +5128,7 @@ static void nga_poll_events(Context *ctx) {
             continue;
         }
         if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
+            nga_last_input_is_gamepad = 0;
             SDL_Scancode sc = ev.key.scancode;
             uint32_t k = 0u;
             int custom_matched = 0;
@@ -5016,6 +5164,7 @@ static void nga_poll_events(Context *ctx) {
             }
         } else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || ev.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
             int down = (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
+            if (down) nga_last_input_is_gamepad = 1;
 #ifdef __ANDROID__
             if (down) nga_touch_hud_hidden = 1;
 #endif
@@ -5070,6 +5219,7 @@ static void nga_poll_events(Context *ctx) {
         } else if (ev.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
             static uint32_t gp_lstick_mask = 0u, gp_rstick_mask = 0u;
             const int dz = 12000;
+            if (abs(ev.gaxis.value) > dz) nga_last_input_is_gamepad = 1;
 #ifdef __ANDROID__
             if (abs(ev.gaxis.value) > dz) nga_touch_hud_hidden = 1;
 #endif
@@ -5097,6 +5247,100 @@ static void nga_poll_events(Context *ctx) {
         }
     }
 }
+
+#ifdef __ANDROID__
+static void nga_draw_ctrl_picker(void) {
+    int rw = 480, rh = 640;
+    SDL_GetWindowSizeInPixels(nga_window, &rw, &rh);
+    gles_ui_begin(rw, rh);
+    float fw = (float)rw, fh = (float)rh;
+
+    /* Dark translucent backdrop */
+    gles_ui_rect(0, 0, fw, fh, 8, 12, 22, 205);
+
+    /* Title */
+    float ts = fh * 0.0052f;
+    if (ts < 1.8f) ts = 1.8f;
+    const char *title = "CHOOSE CONTROLS";
+    float tw = (float)strlen(title) * 6.0f * ts;
+    nga_draw_text((fw - tw) * 0.5f, fh * 0.065f, ts, title, 255, 255, 255);
+
+    /* 3 side-by-side cards: Center (DUAL ANALOG) is larger & highlighted as (RECOMMENDED) */
+    float gap = fw * 0.025f;
+    float side_w = fw * 0.275f;
+    float mid_w  = fw * 0.330f;
+    float total_w = side_w * 2.0f + mid_w + gap * 2.0f;
+    float start_x = (fw - total_w) * 0.5f;
+
+    float side_h = fh * 0.62f;
+    float mid_h  = fh * 0.72f;
+    float side_y = fh * 0.54f - side_h * 0.5f;
+    float mid_y  = fh * 0.54f - mid_h * 0.5f;
+
+    float cx[3] = { start_x, start_x + side_w + gap, start_x + side_w + gap + mid_w + gap };
+    float cy[3] = { side_y,  mid_y,                  side_y };
+    float cw[3] = { side_w,  mid_w,                  side_w };
+    float ch[3] = { side_h,  mid_h,                  side_h };
+
+    static const char *card_titles[3] = { "TOUCH DRAG", "DUAL ANALOG", "GYRO TILT" };
+    static const char *card_sub1[3]   = { "DRAG + 2-FINGER", "STICKS + BUTTONS", "TILT + TAP JUMP" };
+
+    /* Pass 1: card backgrounds, borders, badges & text */
+    for (int i = 0; i < 3; i++) {
+        nga_picker_card_x[i] = cx[i];
+        nga_picker_card_y[i] = cy[i];
+        nga_picker_card_w[i] = cw[i];
+        nga_picker_card_h[i] = ch[i];
+
+        float b = (i == 1) ? 4.0f : 2.5f;
+        if (i == 1) {
+            gles_ui_rect(cx[i] - b, cy[i] - b, cw[i] + b * 2.0f, ch[i] + b * 2.0f, 255, 205, 65, 255);
+            gles_ui_rect(cx[i], cy[i], cw[i], ch[i], 22, 42, 74, 245);
+            float rh_bar = ch[i] * 0.115f;
+            gles_ui_rect(cx[i], cy[i], cw[i], rh_bar, 255, 195, 45, 255);
+            float bs = fh * 0.0029f;
+            if (bs < 1.2f) bs = 1.2f;
+            const char *badge = "(RECOMMENDED)";
+            float bw = (float)strlen(badge) * 6.0f * bs;
+            nga_draw_text(cx[i] + (cw[i] - bw) * 0.5f, cy[i] + (rh_bar - 7.0f * bs) * 0.5f, bs, badge, 20, 26, 38);
+        } else {
+            gles_ui_rect(cx[i] - b, cy[i] - b, cw[i] + b * 2.0f, ch[i] + b * 2.0f, 110, 155, 215, 220);
+            gles_ui_rect(cx[i], cy[i], cw[i], ch[i], 18, 28, 48, 238);
+        }
+
+        float cs = fh * ((i == 1) ? 0.0038f : 0.0033f);
+        if (cs < 1.3f) cs = 1.3f;
+        float ttw = (float)strlen(card_titles[i]) * 6.0f * cs;
+        nga_draw_text(cx[i] + (cw[i] - ttw) * 0.5f, cy[i] + ch[i] * 0.77f, cs, card_titles[i],
+                      (i == 1) ? 255 : 230, (i == 1) ? 245 : 238, (i == 1) ? 180 : 250);
+
+        float ss = fh * 0.0023f;
+        if (ss < 1.0f) ss = 1.0f;
+        float sw = (float)strlen(card_sub1[i]) * 6.0f * ss;
+        nga_draw_text(cx[i] + (cw[i] - sw) * 0.5f, cy[i] + ch[i] * 0.88f, ss, card_sub1[i], 160, 205, 240);
+    }
+
+    const char *hint = "TAP A CARD TO START (CHANGE ANYTIME IN PORT SETTINGS)";
+    float hs = fh * 0.0024f;
+    if (hs < 1.0f) hs = 1.0f;
+    float hw = (float)strlen(hint) * 6.0f * hs;
+    nga_draw_text((fw - hw) * 0.5f, fh * 0.94f, hs, hint, 175, 205, 235);
+    gles_ui_flush();
+
+    /* Pass 2: draw colored hand-holding-phone illustrations centered inside each card */
+    for (int i = 0; i < 3; i++) {
+        float top_pad = (i == 1) ? (ch[i] * 0.14f) : (ch[i] * 0.06f);
+        float avail_w = cw[i] * 0.88f;
+        float avail_h = ch[i] * ((i == 1) ? 0.58f : 0.64f);
+        float iw = avail_w;
+        float ih = iw * (176.0f / 256.0f);
+        if (ih > avail_h) { ih = avail_h; iw = ih * (256.0f / 176.0f); }
+        float ix = cx[i] + (cw[i] - iw) * 0.5f;
+        float iy = cy[i] + top_pad + (avail_h - ih) * 0.5f;
+        gles_ui_draw_ctrl_icon(i, ix, iy, iw, ih, 1.0f);
+    }
+}
+#endif
 
 static void nga_present(Context *ctx) {
     if (!hle_framebuffer) return;
@@ -5149,6 +5393,57 @@ static void nga_present(Context *ctx) {
             dump_gles_screen_png(nga_window, path);
         }
     }
+
+#ifdef __ANDROID__
+    if (!nga_touch_mode_chosen && !nga_ctrl_picker_open && !nga_menu_open && nga_in_gameplay()) {
+        if (++nga_gameplay_frames_seen >= 6) {
+            nga_ctrl_picker_open = 1;
+        }
+    }
+    if (nga_ctrl_picker_open) {
+        if (nga_sdl_audio) SDL_PauseAudioStreamDevice(nga_sdl_audio);
+        uint64_t pause_t0 = nga_monotonic_ns();
+        while (nga_ctrl_picker_open) {
+            SDL_Event ev;
+            while (SDL_PollEvent(&ev)) {
+                if (ev.type == SDL_EVENT_QUIT) {
+                    nga_clean_exit = 1;
+                    exit(0);
+                }
+                if (ev.type == SDL_EVENT_FINGER_DOWN) {
+                    int rw = 480, rh = 640;
+                    SDL_GetWindowSizeInPixels(nga_window, &rw, &rh);
+                    float px = ev.tfinger.x * (float)rw, py = ev.tfinger.y * (float)rh;
+                    for (int ci = 0; ci < 3; ci++) {
+                        if (px >= nga_picker_card_x[ci] && px <= nga_picker_card_x[ci] + nga_picker_card_w[ci] &&
+                            py >= nga_picker_card_y[ci] && py <= nga_picker_card_y[ci] + nga_picker_card_h[ci]) {
+                            nga_touch_mode = ci;
+                            nga_touch_mode_chosen = 1;
+                            nga_gyro_calibrated = 0;
+                            nga_port_settings_save();
+                            nga_ctrl_picker_open = 0;
+                            break;
+                        }
+                    }
+                } else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                    nga_last_input_is_gamepad = 1;
+                    nga_touch_hud_hidden = 1;
+                    nga_touch_mode = 1;
+                    nga_touch_mode_chosen = 1;
+                    nga_port_settings_save();
+                    nga_ctrl_picker_open = 0;
+                }
+            }
+            gles_composite_to_screen(ctx, nga_window, hle_framebuffer, nga_fb_w, nga_fb_h, 0);
+            nga_draw_ctrl_picker();
+            SDL_GL_SwapWindow(nga_window);
+            SDL_Delay(16);
+        }
+        uint64_t paused = nga_monotonic_ns() - pause_t0;
+        if (nga_next_tick_ns) nga_next_tick_ns += paused;
+        if (nga_sdl_audio && !nga_audio_muted && nga_audio_playing) SDL_ResumeAudioStreamDevice(nga_sdl_audio);
+    }
+#endif
 
     if (nga_menu_open) {
         if (nga_sdl_audio) SDL_PauseAudioStreamDevice(nga_sdl_audio);
@@ -5650,6 +5945,9 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         if (nga_cheat_inf_health && !nga_in_death_scene_hook) {
             return nga_death_scene_trampoline;
         }
+    }
+    if (aligned == 0x0004F8DCu && !nga_in_tut_hook) {
+        return nga_tutorial_text_trampoline;
     }
     if (aligned == 0x000300FCu && nga_cheat_inf_health && ctx->r[1] == 0x16u) {
         uint32_t settings = nga_get_settings_ptr();

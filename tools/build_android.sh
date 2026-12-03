@@ -29,6 +29,9 @@ for f in image.txt text.bin data.bin imports.tsv; do
     cp -a "$ROOT/build/recomp/game/$f" "$ASSETS_DST/build/recomp/game/"
 done
 cp -a "$ROOT/build/recomp/nrenderer/imports.tsv" "$ASSETS_DST/build/recomp/nrenderer/"
+if [ -d "$ROOT/android/ctrl_icons" ]; then
+    cp -a "$ROOT/android/ctrl_icons" "$ASSETS_DST/"
+fi
 
 # 3. Configure local.properties and Gradle wrapper (8.11.1 for AGP 8.7.3 + Java 21)
 printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$ROOT/android/local.properties"
