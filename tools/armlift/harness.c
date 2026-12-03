@@ -4792,32 +4792,17 @@ static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
             nga_touch_recompute_gameplay();
         } else {
             /* TOUCH DRAG mode (0):
-               1st finger in main area drags to move (never rotates);
-               2nd finger placed on the left or right side rotates the camera simultaneously. */
-            int has_move_finger = 0;
-            for (int i = 0; i < 8; i++) {
-                if (i != slot && nga_fingers[i].active && nga_fingers[i].zone == 0) {
-                    has_move_finger = 1;
-                    break;
-                }
-            }
+               Left/Right 10% edges rotate camera (works with 1st or 2nd finger);
+               middle 80% drags to move + double-tap to jump. */
             if (fy < 0.14f && fx > 0.90f) {
                 f->zone = 3;
                 nga_touch_pulse_key(ctx, 0x02000000u, 90); /* Change Form */
-            } else if (has_move_finger) {
-                if (fx < 0.40f) {
-                    f->zone = 1; /* 2nd finger on left side -> Rotate Left */
-                } else if (fx > 0.60f) {
-                    f->zone = 2; /* 2nd finger on right side -> Rotate Right */
-                } else {
-                    f->zone = 3;
-                }
             } else if (fx < 0.10f) {
                 f->zone = 1; /* Very left 10% edge -> Rotate Left */
             } else if (fx > 0.90f) {
                 f->zone = 2; /* Very right 10% edge -> Rotate Right */
             } else {
-                f->zone = 0; /* Main area -> Forward/Back/Side drag + double-tap jump */
+                f->zone = 0; /* Main 80% area -> Forward/Back/Side drag + double-tap jump */
             }
             nga_touch_recompute_gameplay();
         }
