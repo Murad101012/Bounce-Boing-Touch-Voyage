@@ -4225,7 +4225,7 @@ static void nga_draw_overlay(void) {
     int is_bt_guide = (nga_menu_tab == 2 && nga_touch_mode == 0);
     static const char *bt_sub[4] = {
         "HOLD & DRAG SCREEN",
-        "HOLD LEFT OR RIGHT EDGE",
+        "HOLD LEFT OR RIGHT EDGE OF SCREEN",
         "DOUBLE-TAP THE MIDDLE",
         "TAP WITH TWO FINGERS",
     };
@@ -5350,7 +5350,7 @@ static void nga_draw_ctrl_picker(void) {
         };
         static const char *g_l2[4]   = {
             "IN THE MIDDLE TO ROLL",
-            "EDGE OF THE SCREEN",
+            "EDGE OF SCREEN",
             "IN THE MIDDLE TO JUMP",
             "TO SWITCH BALL FORM",
         };
