@@ -4646,8 +4646,29 @@ static void nga_draw_touch_hud(void) {
     gles_ui_draw_icon(5, fw * 0.02f, fh * 0.03f, p_sz, p_sz, 0.85f, 0);
 
     if (nga_touch_mode == 1) {
-        /* Left Virtual Analog Stick (Movement): cell 0 ring + cell 1 frosted knob */
-        float lcx = fw * 0.15f, lcy = fh * 0.72f, lr = fh * 0.175f;
+        /* Left Virtual Analog Stick (Movement): floats under finger while held, rests at (0.15, 0.72) */
+        float lr = fh * 0.175f;
+        float lcx = fw * 0.15f, lcy = fh * 0.72f;
+        float rr = fh * 0.155f;
+        float rcx = fw * 0.85f, rcy = fh * 0.72f;
+        for (int i = 0; i < 8; i++) {
+            if (!nga_fingers[i].active) continue;
+            if (nga_fingers[i].zone == 4) {
+                lcx = nga_fingers[i].x0 * fw;
+                lcy = nga_fingers[i].y0 * fh;
+                if (lcx < lr) lcx = lr;
+                if (lcx > fw * 0.50f) lcx = fw * 0.50f;
+                if (lcy < lr) lcy = lr;
+                if (lcy > fh - lr) lcy = fh - lr;
+            } else if (nga_fingers[i].zone == 5) {
+                rcx = nga_fingers[i].x0 * fw;
+                rcy = nga_fingers[i].y0 * fh;
+                if (rcx < fw * 0.55f) rcx = fw * 0.55f;
+                if (rcx > fw - rr) rcx = fw - rr;
+                if (rcy < rr) rcy = rr;
+                if (rcy > fh - rr) rcy = fh - rr;
+            }
+        }
         gles_ui_draw_icon(0, lcx - lr, lcy - lr, lr * 2.0f, lr * 2.0f, 0.88f, 0);
         float kr = lr * 0.44f;
         float lkx = lcx + nga_touch_ax * (lr * 0.66f);
@@ -4655,7 +4676,6 @@ static void nga_draw_touch_hud(void) {
         gles_ui_draw_icon(1, lkx - kr, lky - kr, kr * 2.0f, kr * 2.0f, 0.92f, 0);
 
         /* Right Virtual Analog Stick (Camera Rotate L/R): cell 2 track + cell 1 knob */
-        float rcx = fw * 0.85f, rcy = fh * 0.72f, rr = fh * 0.155f;
         gles_ui_draw_icon(2, rcx - rr, rcy - rr, rr * 2.0f, rr * 2.0f, 0.88f, 0);
         float rkr = rr * 0.40f;
         float rkx = rcx + nga_rstick_ax * (rr * 0.52f);
@@ -4732,10 +4752,10 @@ static void nga_touch_recompute_gameplay(void) {
                 nga_touch_moving = 1;
             }
         } else if (nga_fingers[i].zone == 4 && nga_touch_mode == 1) {
-            /* Left virtual analog stick centered at (0.15, 0.72), radius 0.17*h */
+            /* Floating left virtual analog stick: neutral center snaps under initial touch (x0, y0) */
             const float R = 0.17f;
-            float dx = (nga_fingers[i].x - 0.15f) * asp;
-            float dy = (nga_fingers[i].y - 0.72f);
+            float dx = (nga_fingers[i].x - nga_fingers[i].x0) * asp;
+            float dy = (nga_fingers[i].y - nga_fingers[i].y0);
             float ax = dx / R;
             float ay = -dy / R;
             float mag = sqrtf(ax * ax + ay * ay);
@@ -4747,9 +4767,9 @@ static void nga_touch_recompute_gameplay(void) {
                 nga_touch_moving = 1;
             }
         } else if (nga_fingers[i].zone == 5 && nga_touch_mode == 1) {
-            /* Right virtual analog stick centered at (0.85, 0.72) -> Rotate L/R */
+            /* Floating right virtual analog stick: neutral center snaps under initial touch (x0, y0) */
             const float R = 0.15f;
-            float dx = (nga_fingers[i].x - 0.85f) * asp;
+            float dx = (nga_fingers[i].x - nga_fingers[i].x0) * asp;
             float ax = dx / R;
             if (ax < -1.0f) ax = -1.0f;
             if (ax > 1.0f) ax = 1.0f;
@@ -4904,8 +4924,8 @@ static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
             } else if (fx >= 0.78f && fx <= 0.96f && fy >= 0.30f && fy <= 0.50f) {
                 f->zone = 3;
                 nga_touch_pulse_key(ctx, 0x02000000u, 90); /* FORM button */
-            } else if (fx < 0.45f && fy > 0.35f) {
-                f->zone = 4; /* Left Virtual Analog Stick (Move) */
+            } else if (fx < 0.50f) {
+                f->zone = 4; /* Floating Left Virtual Analog Stick (Move) anywhere on left half */
             } else if (fx > 0.75f && fy > 0.50f) {
                 f->zone = 5; /* Right Virtual Analog Stick (Rotate L/R) */
             } else {
