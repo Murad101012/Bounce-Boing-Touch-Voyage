@@ -5939,6 +5939,12 @@ static Code host_lookup(Context *ctx, uint32_t address) {
                                 uint32_t arr = guest_read32(pg + 0x44u);
                                 uint32_t cnt = guest_read32(pg + 0x48u);
                                 if (arr >= HEAP_BASE && arr < HEAP_BASE + HEAP_SIZE && cnt <= 32u) {
+                                    uint32_t orig_y[32];
+                                    for (uint32_t j = 0; j < cnt; j++) {
+                                        uint32_t it = guest_read32(arr + j * 4u);
+                                        orig_y[j] = (it >= HEAP_BASE && it < HEAP_BASE + HEAP_SIZE - 0x80u)
+                                                    ? guest_read32(it + 0x24u) : 0u;
+                                    }
                                     uint32_t widx = 0;
                                     for (uint32_t j = 0; j < cnt; j++) {
                                         uint32_t it = guest_read32(arr + j * 4u);
@@ -5946,7 +5952,12 @@ static Code host_lookup(Context *ctx, uint32_t address) {
                                             uint32_t lid = guest_read32(it + 0x7Cu);
                                             if (lid == 15u || lid == 23u || lid == 24u) continue;
                                         }
-                                        if (widx != j) guest_write32(arr + widx * 4u, it);
+                                        if (widx != j) {
+                                            guest_write32(arr + widx * 4u, it);
+                                            if (it >= HEAP_BASE && it < HEAP_BASE + HEAP_SIZE - 0x80u) {
+                                                guest_write32(it + 0x24u, orig_y[widx]);
+                                            }
+                                        }
                                         widx++;
                                     }
                                     if (widx != cnt) guest_write32(pg + 0x48u, widx);
