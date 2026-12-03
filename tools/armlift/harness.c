@@ -4571,7 +4571,7 @@ static void nga_touch_recompute_gameplay(void) {
             nga_touch_rot_mask |= 0x00080000u;
         } else if (nga_fingers[i].zone == 2) {
             nga_touch_rot_mask |= 0x00100000u;
-        } else if (nga_fingers[i].zone == 0 && nga_touch_mode == 0) {
+        } else if (nga_fingers[i].zone == 0 && nga_touch_mode == 0 && nga_fingers[i].swiped != 2) {
             const float R = 0.25f;
             float dx = (nga_fingers[i].x - nga_fingers[i].x0) * asp;
             float dy = (nga_fingers[i].y - nga_fingers[i].y0);
@@ -4793,16 +4793,23 @@ static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
         } else {
             /* TOUCH DRAG mode (0):
                Left/Right 10% edges rotate camera (works with 1st or 2nd finger);
-               middle 80% drags to move + double-tap to jump. */
-            if (fy < 0.14f && fx > 0.90f) {
-                f->zone = 3;
-                nga_touch_pulse_key(ctx, 0x02000000u, 90); /* Change Form */
-            } else if (fx < 0.10f) {
+               middle 80% drags to move + double-tap to jump;
+               two-finger tap in middle 80% changes form. */
+            if (fx < 0.10f) {
                 f->zone = 1; /* Very left 10% edge -> Rotate Left */
             } else if (fx > 0.90f) {
                 f->zone = 2; /* Very right 10% edge -> Rotate Right */
             } else {
-                f->zone = 0; /* Main 80% area -> Forward/Back/Side drag + double-tap jump */
+                f->zone = 0; /* Main 80% area -> Move / double-tap jump / 2-finger form */
+                for (int i = 0; i < 8; i++) {
+                    if (i != slot && nga_fingers[i].active && nga_fingers[i].zone == 0) {
+                        f->swiped = 2; /* 2nd finger in play area -> 2-finger form tap candidate */
+                        if ((now - nga_fingers[i].t0_ns) < 250000000ull) {
+                            nga_fingers[i].swiped = 2;
+                        }
+                        break;
+                    }
+                }
             }
             nga_touch_recompute_gameplay();
         }
@@ -4837,7 +4844,14 @@ static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
                 }
                 float dist = sqrtf((f.x - f.x0) * (f.x - f.x0) + (f.y - f.y0) * (f.y - f.y0));
                 uint64_t dur_ms = (now - f.t0_ns) / 1000000ull;
-                if (f.zone == 0 && gameplay && dur_ms < 260 && dist < 0.045f) {
+                if (f.zone == 0 && gameplay && f.swiped == 2 && dur_ms < 320 && dist < 0.06f) {
+                    /* Two-finger tap in play area -> Change Form! (debounced so lifting both fires once) */
+                    static uint64_t last_2f_form_ns = 0u;
+                    if (!last_2f_form_ns || (now - last_2f_form_ns) > 300000000ull) {
+                        last_2f_form_ns = now;
+                        nga_touch_pulse_key(ctx, 0x02000000u, 90);
+                    }
+                } else if (f.zone == 0 && gameplay && f.swiped != 2 && dur_ms < 260 && dist < 0.045f) {
                     /* Quick tap in play area: check for double-tap -> Jump! */
                     float tap_dist = sqrtf((f.x - nga_last_tap_x) * (f.x - nga_last_tap_x) +
                                            (f.y - nga_last_tap_y) * (f.y - nga_last_tap_y));
