@@ -725,8 +725,10 @@ static int nga_last_input_is_gamepad = 0; /* tracks active input device for tuto
 static int nga_touch_mode_chosen = 0;     /* 1 after user picks control mode on Android */
 #ifdef __ANDROID__
 static int nga_ctrl_picker_open = 0;
+static int nga_ctrl_picker_guide = 0;
 static int nga_gameplay_frames_seen = 0;
 static float nga_picker_card_x[3], nga_picker_card_y[3], nga_picker_card_w[3], nga_picker_card_h[3];
+static float nga_guide_btn_x[2], nga_guide_btn_y[2], nga_guide_btn_w[2], nga_guide_btn_h[2];
 #endif
 static uint32_t nga_n3d_ctx = 0, nga_n3d_arg1 = 0, nga_n3d_arg2 = 0;
 static uint32_t nga_render_ctx = 0;
@@ -4081,7 +4083,9 @@ static int nga_menu_row_count(void) {
     if (nga_menu_tab == 0) return 11;
     if (nga_menu_tab == 1) return 6;
 #ifdef __ANDROID__
-    return (nga_touch_mode == 2) ? 11 : 4; /* CONTROLS on Android: +7 gyro sliders when GYRO TILT active */
+    if (nga_touch_mode == 2) return 11; /* tab + mode + 7 gyro sliders + recenter + resume */
+    if (nga_touch_mode == 0) return 8;  /* tab + mode + 5 Bounce Touch Controls guide lines + resume */
+    return 3; /* tab + mode + resume */
 #else
     return 9; /* CONTROLS on Desktop: tab + 6 actions + reset + resume */
 #endif
@@ -4170,8 +4174,8 @@ static void nga_draw_overlay(void) {
         n_items = 5;
     } else {
 #ifdef __ANDROID__
-        static const char *tm_names[3] = { "TOUCH DRAG", "DUAL ANALOG", "GYRO TILT" };
-        snprintf(lines[0], sizeof(lines[0]), "TOUCH MODE: %s", tm_names[nga_touch_mode]);
+        static const char *tm_names[3] = { "BOUNCE TOUCH CONTROLS", "DUAL ANALOG", "GYRO TILT" };
+        snprintf(lines[0], sizeof(lines[0]), "MODE: %s", tm_names[nga_touch_mode]);
         if (nga_touch_mode == 2) {
             snprintf(lines[1], sizeof(lines[1]), "L/R FULL: < %d.%d DEG >", nga_gyro_lr_deg / 10, nga_gyro_lr_deg % 10);
             snprintf(lines[2], sizeof(lines[2]), "F/B FULL: < %d.%d DEG >", nga_gyro_fb_deg / 10, nga_gyro_fb_deg % 10);
@@ -4183,10 +4187,18 @@ static void nga_draw_overlay(void) {
             snprintf(lines[8], sizeof(lines[8]), "RECENTER GYRO");
             snprintf(lines[9], sizeof(lines[9]), "RESUME GAME");
             n_items = 10;
+        } else if (nga_touch_mode == 0) {
+            snprintf(lines[1], sizeof(lines[1]), "MOVING: DRAG SCREEN");
+            snprintf(lines[2], sizeof(lines[2]), "ROTATING: L/R 10%% EDGES");
+            snprintf(lines[3], sizeof(lines[3]), "JUMPING: DOUBLE TAP");
+            snprintf(lines[4], sizeof(lines[4]), "CHANGE FORM: 2-FINGER TAP");
+            snprintf(lines[5], sizeof(lines[5]), "PAUSE: BACK BUTTON");
+            snprintf(lines[6], sizeof(lines[6]), "RESUME GAME");
+            locked[1] = locked[2] = locked[3] = locked[4] = locked[5] = 1;
+            n_items = 7;
         } else {
-            snprintf(lines[1], sizeof(lines[1]), "RECENTER GYRO");
-            snprintf(lines[2], sizeof(lines[2]), "RESUME GAME");
-            n_items = 3;
+            snprintf(lines[1], sizeof(lines[1]), "RESUME GAME");
+            n_items = 2;
         }
 #else
         static const char *act_names[6] = { "UP", "DOWN", "LEFT", "RIGHT", "JUMP", "FORM" };
@@ -4410,10 +4422,9 @@ static void nga_menu_adjust(Context *ctx, int dir) {
                 nga_menu_open = 0;
                 break;
             }
+        } else if (nga_touch_mode == 0) {
+            if (item == 6) nga_menu_open = 0;
         } else if (item == 1) {
-            nga_gyro_calibrated = 0;
-            nga_menu_open = 0;
-        } else if (item == 2) {
             nga_menu_open = 0;
         }
 #else
@@ -5278,6 +5289,69 @@ static void nga_draw_ctrl_picker(void) {
     /* Dark translucent backdrop */
     gles_ui_rect(0, 0, fw, fh, 8, 12, 22, 205);
 
+    if (nga_ctrl_picker_guide) {
+        /* Bounce Touch Controls quick-guide overlay shown when user picks Bounce Touch Controls */
+        float pw = fw * 0.84f, ph = fh * 0.80f;
+        float px = (fw - pw) * 0.5f, py = (fh - ph) * 0.5f;
+        gles_ui_rect(px - 3.5f, py - 3.5f, pw + 7.0f, ph + 7.0f, 110, 175, 255, 255);
+        gles_ui_rect(px, py, pw, ph, 18, 28, 48, 245);
+
+        float ts = fh * 0.0046f;
+        if (ts < 1.6f) ts = 1.6f;
+        const char *gtitle = "BOUNCE TOUCH CONTROLS";
+        float gtw = (float)strlen(gtitle) * 6.0f * ts;
+        nga_draw_text(px + (pw - gtw) * 0.5f, py + ph * 0.06f, ts, gtitle, 255, 225, 95);
+        gles_ui_rect(px + pw * 0.04f, py + ph * 0.16f, pw * 0.92f, 2.0f, 75, 115, 170, 255);
+
+        static const char *guide_rows[5] = {
+            "MOVING: DRAG SCREEN",
+            "ROTATING: L/R 10% EDGES",
+            "JUMPING: DOUBLE TAP",
+            "CHANGE FORM: TWO-FINGER TAP",
+            "PAUSE: BACK BUTTON",
+        };
+        float ls = fh * 0.0031f;
+        if (ls < 1.2f) ls = 1.2f;
+        float tx = px + pw * 0.43f;
+        for (int i = 0; i < 5; i++) {
+            float ry = py + ph * (0.24f + i * 0.105f);
+            nga_draw_text(tx, ry, ls, guide_rows[i], 235, 244, 255);
+        }
+
+        /* Bottom buttons: BACK (left) and START PLAYING (right) */
+        float bw = pw * 0.28f, bh = ph * 0.14f, by = py + ph * 0.80f;
+        nga_guide_btn_x[0] = px + pw * 0.16f;
+        nga_guide_btn_y[0] = by;
+        nga_guide_btn_w[0] = bw;
+        nga_guide_btn_h[0] = bh;
+        gles_ui_rect(nga_guide_btn_x[0], by, bw, bh, 50, 66, 94, 245);
+        const char *b0 = "BACK";
+        float bs = fh * 0.0035f;
+        if (bs < 1.3f) bs = 1.3f;
+        nga_draw_text(nga_guide_btn_x[0] + (bw - (float)strlen(b0) * 6.0f * bs) * 0.5f,
+                      by + (bh - 7.0f * bs) * 0.5f, bs, b0, 230, 238, 250);
+
+        float bw1 = pw * 0.36f;
+        nga_guide_btn_x[1] = px + pw * 0.52f;
+        nga_guide_btn_y[1] = by;
+        nga_guide_btn_w[1] = bw1;
+        nga_guide_btn_h[1] = bh;
+        gles_ui_rect(nga_guide_btn_x[1], by, bw1, bh, 46, 170, 92, 250);
+        const char *b1 = "START PLAYING";
+        nga_draw_text(nga_guide_btn_x[1] + (bw1 - (float)strlen(b1) * 6.0f * bs) * 0.5f,
+                      by + (bh - 7.0f * bs) * 0.5f, bs, b1, 255, 255, 255);
+        gles_ui_flush();
+
+        /* Colored Bounce Touch Controls illustration on left half */
+        float avail_w = pw * 0.36f, avail_h = ph * 0.52f;
+        float iw = avail_w, ih = iw * (176.0f / 256.0f);
+        if (ih > avail_h) { ih = avail_h; iw = ih * (256.0f / 176.0f); }
+        float ix = px + pw * 0.04f + (avail_w - iw) * 0.5f;
+        float iy = py + ph * 0.22f + (avail_h - ih) * 0.5f;
+        gles_ui_draw_ctrl_icon(0, ix, iy, iw, ih, 1.0f);
+        return;
+    }
+
     /* Title */
     float ts = fh * 0.0052f;
     if (ts < 1.8f) ts = 1.8f;
@@ -5302,8 +5376,8 @@ static void nga_draw_ctrl_picker(void) {
     float cw[3] = { side_w,  mid_w,                  side_w };
     float ch[3] = { side_h,  mid_h,                  side_h };
 
-    static const char *card_titles[3] = { "TOUCH DRAG", "DUAL ANALOG", "GYRO TILT" };
-    static const char *card_sub1[3]   = { "DRAG + 2-FINGER", "STICKS + BUTTONS", "TILT + TAP JUMP" };
+    static const char *card_titles[3] = { "BOUNCE TOUCH", "DUAL ANALOG", "GYRO TILT" };
+    static const char *card_sub1[3]   = { "TOUCH CONTROLS", "STICKS + BUTTONS", "TILT + TAP JUMP" };
 
     /* Pass 1: card backgrounds, borders, badges & text */
     for (int i = 0; i < 3; i++) {
@@ -5434,15 +5508,34 @@ static void nga_present(Context *ctx) {
                     int rw = 480, rh = 640;
                     SDL_GetWindowSizeInPixels(nga_window, &rw, &rh);
                     float px = ev.tfinger.x * (float)rw, py = ev.tfinger.y * (float)rh;
-                    for (int ci = 0; ci < 3; ci++) {
-                        if (px >= nga_picker_card_x[ci] && px <= nga_picker_card_x[ci] + nga_picker_card_w[ci] &&
-                            py >= nga_picker_card_y[ci] && py <= nga_picker_card_y[ci] + nga_picker_card_h[ci]) {
-                            nga_touch_mode = ci;
+                    if (nga_ctrl_picker_guide) {
+                        if (px >= nga_guide_btn_x[0] && px <= nga_guide_btn_x[0] + nga_guide_btn_w[0] &&
+                            py >= nga_guide_btn_y[0] && py <= nga_guide_btn_y[0] + nga_guide_btn_h[0]) {
+                            nga_ctrl_picker_guide = 0; /* BACK to 3-card picker */
+                        } else if (px >= nga_guide_btn_x[1] && px <= nga_guide_btn_x[1] + nga_guide_btn_w[1] &&
+                                   py >= nga_guide_btn_y[1] && py <= nga_guide_btn_y[1] + nga_guide_btn_h[1]) {
+                            nga_touch_mode = 0;
                             nga_touch_mode_chosen = 1;
                             nga_gyro_calibrated = 0;
                             nga_port_settings_save();
+                            nga_ctrl_picker_guide = 0;
                             nga_ctrl_picker_open = 0;
-                            break;
+                        }
+                    } else {
+                        for (int ci = 0; ci < 3; ci++) {
+                            if (px >= nga_picker_card_x[ci] && px <= nga_picker_card_x[ci] + nga_picker_card_w[ci] &&
+                                py >= nga_picker_card_y[ci] && py <= nga_picker_card_y[ci] + nga_picker_card_h[ci]) {
+                                if (ci == 0) {
+                                    nga_ctrl_picker_guide = 1; /* Show Bounce Touch Controls guide first */
+                                } else {
+                                    nga_touch_mode = ci;
+                                    nga_touch_mode_chosen = 1;
+                                    nga_gyro_calibrated = 0;
+                                    nga_port_settings_save();
+                                    nga_ctrl_picker_open = 0;
+                                }
+                                break;
+                            }
                         }
                     }
                 } else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
