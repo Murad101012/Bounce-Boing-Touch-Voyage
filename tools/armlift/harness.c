@@ -710,6 +710,7 @@ static float nga_gyro_g0[3] = {0.0f, 0.0f, 1.0f};
 static float nga_gyro_gf[3] = {0.0f, 0.0f, 1.0f};
 static int nga_gyro_calibrated = 0;
 static float nga_rstick_ax = 0.0f; /* right virtual stick [-1..1] for DUAL ANALOG */
+static float nga_gyro_turn_rate = 0.0f; /* proportional [-1..1] camera turn rate from gyro roll */
 static int nga_touch_hud_hidden = 0; /* auto-hidden on gamepad input until screen touched */
 #endif
 static uint32_t nga_n3d_ctx = 0, nga_n3d_arg1 = 0, nga_n3d_arg2 = 0;
@@ -4242,6 +4243,22 @@ static void nga_touch_apply_masks(Context *ctx) {
     if (nga_touch_mode != 0 || !nga_touch_moving) {
         want |= nga_touch_rot_mask;
     }
+#ifdef __ANDROID__
+    /* In GYRO TILT mode (2), tilting left/right also proportionally pulses the native
+       Left/Right turn keys via a smooth accumulator so small tilts steer & rotate
+       gently instead of snapping to 100% turn speed. Manual edge touch overrides. */
+    if (nga_touch_mode == 2 && nga_touch_rot_mask == 0u && nga_gyro_turn_rate != 0.0f) {
+        static float gyro_turn_accum = 0.0f;
+        static int gyro_turn_dir = 0;
+        int dir = (nga_gyro_turn_rate > 0.0f) ? 1 : -1;
+        if (dir != gyro_turn_dir) { gyro_turn_accum = 0.0f; gyro_turn_dir = dir; }
+        gyro_turn_accum += fabsf(nga_gyro_turn_rate);
+        if (gyro_turn_accum >= 1.0f) {
+            gyro_turn_accum -= 1.0f;
+            want |= (dir > 0) ? 0x00100000u : 0x00080000u;
+        }
+    }
+#endif
     uint32_t diff = want ^ sent_mask;
     if (diff) {
         for (uint32_t bit = 0x00020000u; bit <= 0x00100000u; bit <<= 1) {
@@ -4270,6 +4287,7 @@ static void nga_update_gyro_movement(void) {
         nga_gyro_calibrated = 0;
         nga_touch_moving = 0;
         nga_touch_ax = 0.0f; nga_touch_ay = 0.0f; nga_touch_mag = 0.0f;
+        nga_gyro_turn_rate = 0.0f;
         return;
     }
     if (!nga_accel_sensor) return;
@@ -4325,14 +4343,21 @@ static void nga_update_gyro_movement(void) {
     float sin_lr = nga_gyro_gf[0] * rx + nga_gyro_gf[1] * ry + nga_gyro_gf[2] * rz;
     float sin_fb = nga_gyro_gf[0] * fx + nga_gyro_gf[1] * fy + nga_gyro_gf[2] * fz;
 
-    const float dz = 0.032f;   /* ~1.8 deg deadzone */
-    const float full = 0.195f; /* ~11.2 deg = 100% full speed */
-    float raw_mag = sqrtf(sin_lr * sin_lr + sin_fb * sin_fb);
-    if (raw_mag > dz) {
-        float t = (raw_mag - dz) / (full - dz);
+    /* Independent axis sensitivities: wrist roll (left/right) is naturally much smaller
+       than pitch (forward/back) while holding the screen readable, so left/right reaches
+       full response at ~5.5 deg while forward/back reaches full speed at ~10 deg. */
+    const float full_lr = 0.095f; /* ~5.5 deg roll = 100% sideways */
+    const float full_fb = 0.175f; /* ~10.0 deg pitch = 100% forward/back */
+    float ex = sin_lr / full_lr;
+    float ey = sin_fb / full_fb;
+    float emag = sqrtf(ex * ex + ey * ey);
+
+    const float dz = 0.18f;
+    if (emag > dz) {
+        float t = (emag - dz) / (1.0f - dz);
         if (t > 1.0f) t = 1.0f;
-        nga_touch_ax = (sin_lr / raw_mag) * t;
-        nga_touch_ay = (sin_fb / raw_mag) * t;
+        nga_touch_ax = (ex / emag) * t;
+        nga_touch_ay = (ey / emag) * t;
         nga_touch_mag = t;
         nga_touch_moving = 1;
     } else {
@@ -4340,6 +4365,19 @@ static void nga_update_gyro_movement(void) {
         nga_touch_ay = 0.0f;
         nga_touch_mag = 0.0f;
         nga_touch_moving = 0;
+    }
+
+    /* Proportional left/right camera steering (fractional duty cycle of native L/R arrows).
+       Small tilt turns gently; larger tilt turns faster without ever feeling jumpy. */
+    float abs_ex = fabsf(ex);
+    const float turn_dz = 0.22f;
+    if (abs_ex > turn_dz) {
+        float u = (abs_ex - turn_dz) / (1.0f - turn_dz);
+        if (u > 1.0f) u = 1.0f;
+        float rate = 0.15f + 0.63f * (0.45f * u + 0.55f * u * u);
+        nga_gyro_turn_rate = (ex > 0.0f) ? rate : -rate;
+    } else {
+        nga_gyro_turn_rate = 0.0f;
     }
 }
 
