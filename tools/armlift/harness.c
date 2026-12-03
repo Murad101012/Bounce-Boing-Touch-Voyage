@@ -5929,24 +5929,27 @@ static Code host_lookup(Context *ctx, uint32_t address) {
                             guest_read32(sk0 + 0x14u) == 19u) {
                             guest_write32(sk0 + 0x10u, 3u);
                             guest_write32(sk0 + 0x14u, 0xFFFFFFFFu);
-                            /* Remove N-Gage phone orientation "Display"/"Ekran" item
-                               (locId=24) from Options menu (page 10). */
-                            uint32_t pg10 = guest_read32(pages + 10u * 4u);
-                            if (pg10 >= HEAP_BASE && pg10 < HEAP_BASE + HEAP_SIZE - 0x90u) {
-                                uint32_t arr = guest_read32(pg10 + 0x44u);
-                                uint32_t cnt = guest_read32(pg10 + 0x48u);
+                            /* Remove legacy/online items from menus:
+                               - locId=15: "Rankings" (Main Menu)
+                               - locId=23: "Keys" (Options; replaced by Port Settings -> CONTROLS)
+                               - locId=24: "Display" (Options; legacy Symbian orientation) */
+                            for (uint32_t pi = 0; pi < 23u; pi++) {
+                                uint32_t pg = guest_read32(pages + pi * 4u);
+                                if (pg < HEAP_BASE || pg >= HEAP_BASE + HEAP_SIZE - 0x90u) continue;
+                                uint32_t arr = guest_read32(pg + 0x44u);
+                                uint32_t cnt = guest_read32(pg + 0x48u);
                                 if (arr >= HEAP_BASE && arr < HEAP_BASE + HEAP_SIZE && cnt <= 32u) {
                                     uint32_t widx = 0;
                                     for (uint32_t j = 0; j < cnt; j++) {
                                         uint32_t it = guest_read32(arr + j * 4u);
                                         if (it >= HEAP_BASE && it < HEAP_BASE + HEAP_SIZE - 0x80u) {
                                             uint32_t lid = guest_read32(it + 0x7Cu);
-                                            if (lid == 24u || lid == 23u) continue;
+                                            if (lid == 15u || lid == 23u || lid == 24u) continue;
                                         }
                                         if (widx != j) guest_write32(arr + widx * 4u, it);
                                         widx++;
                                     }
-                                    if (widx != cnt) guest_write32(pg10 + 0x48u, widx);
+                                    if (widx != cnt) guest_write32(pg + 0x48u, widx);
                                 }
                             }
                             arena_skip_menu = menu;
