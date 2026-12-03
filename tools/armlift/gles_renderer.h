@@ -1186,16 +1186,23 @@ static void gles_ui_draw_icon(int cell, float x, float y, float w, float h, floa
     glDrawArrays(GL_TRIANGLES, 0, 6);
 }
 
-static GLuint gles_ctrl_tex[3];
+static GLuint gles_ctrl_tex[7];
 static int gles_ctrl_tex_tried;
 
 static void gles_ensure_ctrl_icons(void) {
     if (gles_ctrl_tex_tried || !gles_ready) return;
     gles_ctrl_tex_tried = 1;
-    for (int idx = 0; idx < 3; idx++) {
-        char path[64];
-        snprintf(path, sizeof(path), "ctrl_icons/ctrl_mode_%d.bin", idx);
-        FILE *fp = fopen(path, "rb");
+    static const char *names[7] = {
+        "ctrl_icons/ctrl_mode_0.bin",
+        "ctrl_icons/ctrl_mode_1.bin",
+        "ctrl_icons/ctrl_mode_2.bin",
+        "ctrl_icons/guide_0.bin",
+        "ctrl_icons/guide_1.bin",
+        "ctrl_icons/guide_2.bin",
+        "ctrl_icons/guide_3.bin",
+    };
+    for (int idx = 0; idx < 7; idx++) {
+        FILE *fp = fopen(names[idx], "rb");
         if (!fp) continue;
         uint16_t wh[2] = {0, 0};
         uint8_t pal[1024];
@@ -1228,7 +1235,7 @@ static void gles_ensure_ctrl_icons(void) {
 }
 
 static void gles_ui_draw_ctrl_icon(int idx, float x, float y, float w, float h, float alpha) {
-    if (!gles_ready || idx < 0 || idx > 2) return;
+    if (!gles_ready || idx < 0 || idx > 6) return;
     gles_ensure_ctrl_icons();
     if (!gles_ctrl_tex[idx]) return;
     float x0 = (2.0f * x / (float)gles_ui_w) - 1.0f;

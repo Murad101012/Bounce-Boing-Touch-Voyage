@@ -4188,11 +4188,11 @@ static void nga_draw_overlay(void) {
             snprintf(lines[9], sizeof(lines[9]), "RESUME GAME");
             n_items = 10;
         } else if (nga_touch_mode == 0) {
-            snprintf(lines[1], sizeof(lines[1]), "MOVING: DRAG SCREEN");
-            snprintf(lines[2], sizeof(lines[2]), "ROTATING: L/R 10%% EDGES");
-            snprintf(lines[3], sizeof(lines[3]), "JUMPING: DOUBLE TAP");
+            snprintf(lines[1], sizeof(lines[1]), "MOVING: HOLD & DRAG SCREEN");
+            snprintf(lines[2], sizeof(lines[2]), "ROTATING: HOLD L/R 10%% EDGE");
+            snprintf(lines[3], sizeof(lines[3]), "JUMPING: DOUBLE-TAP MIDDLE");
             snprintf(lines[4], sizeof(lines[4]), "CHANGE FORM: 2-FINGER TAP");
-            snprintf(lines[5], sizeof(lines[5]), "PAUSE: BACK BUTTON");
+            snprintf(lines[5], sizeof(lines[5]), "PAUSE: PRESS BACK BUTTON");
             snprintf(lines[6], sizeof(lines[6]), "RESUME GAME");
             locked[1] = locked[2] = locked[3] = locked[4] = locked[5] = 1;
             n_items = 7;
@@ -4234,10 +4234,17 @@ static void nga_draw_overlay(void) {
             nga_draw_text(px + 12 * s, iy, s, ">",
                 locked[i] ? 150 : 255, locked[i] ? 155 : 230, locked[i] ? 165 : 100);
         }
-        uint8_t cr = locked[i] ? 120 : (row_idx == nga_menu_cursor ? 255 : 210);
-        uint8_t cg = locked[i] ? 130 : (row_idx == nga_menu_cursor ? 255 : 220);
-        uint8_t cb = locked[i] ? 145 : (row_idx == nga_menu_cursor ? 255 : 230);
+        uint8_t cr = locked[i] ? 150 : (row_idx == nga_menu_cursor ? 255 : 210);
+        uint8_t cg = locked[i] ? 185 : (row_idx == nga_menu_cursor ? 255 : 220);
+        uint8_t cb = locked[i] ? 220 : (row_idx == nga_menu_cursor ? 255 : 230);
+#ifdef __ANDROID__
+        int has_guide_ico = (nga_menu_tab == 2 && nga_touch_mode == 0 && i >= 1 && i <= 4);
+        float tx = has_guide_ico ? (px + 42 * s) : (px + 22 * s);
+        float ts = s * (has_guide_ico ? 0.78f : (nga_menu_tab == 2 ? 0.88f : 0.92f));
+        nga_draw_text(tx, iy, ts, lines[i], cr, cg, cb);
+#else
         nga_draw_text(px + 22 * s, iy, s * (nga_menu_tab == 2 ? 0.90f : 0.92f), lines[i], cr, cg, cb);
+#endif
     }
 
     if (nga_menu_tab == 1) {
@@ -4246,7 +4253,7 @@ static void nga_draw_overlay(void) {
 #ifdef __ANDROID__
         nga_draw_text(px + 10 * s, py + ph - 38 * s, s * 0.68f,
             nga_touch_mode == 2 ? "TAP LEFT (-) OR RIGHT (+) TO TUNE GYRO"
-                                : "SELECT GYRO TILT FOR TUNING SLIDERS",
+                                : "TAP MODE ROW TO SWITCH CONTROL STYLE",
             255, 230, 120);
 #else
         nga_draw_text(px + 10 * s, py + ph - 38 * s, s * 0.68f,
@@ -4264,6 +4271,17 @@ static void nga_draw_overlay(void) {
     nga_draw_text(px + 10 * s, py + ph - 12 * s, s * 0.68f, "ARROWS:CHANGE  Q/E:TAB  TAB:CLOSE", 150, 175, 205);
 #endif
     gles_ui_flush();
+#ifdef __ANDROID__
+    if (nga_menu_tab == 2 && nga_touch_mode == 0) {
+        /* Draw mini gesture reference icons next to Moving/Rotating/Jumping/Form rows */
+        for (int i = 1; i <= 4; i++) {
+            float iy = py + (50.0f + i * row_step) * s;
+            float ih = 15.0f * s;
+            float iw = ih * (160.0f / 104.0f);
+            gles_ui_draw_ctrl_icon(2 + i, px + 14 * s, iy - 4.0f * s, iw, ih, 1.0f);
+        }
+    }
+#endif
 }
 
 static void nga_apply_gfx_mode(Context *ctx, int mode) {
@@ -5290,49 +5308,79 @@ static void nga_draw_ctrl_picker(void) {
     gles_ui_rect(0, 0, fw, fh, 8, 12, 22, 205);
 
     if (nga_ctrl_picker_guide) {
-        /* Bounce Touch Controls quick-guide overlay shown when user picks Bounce Touch Controls */
-        float pw = fw * 0.84f, ph = fh * 0.80f;
+        /* Detailed, illustrated 2x2 Bounce Touch Controls quick-guide overlay */
+        float pw = fw * 0.88f, ph = fh * 0.86f;
         float px = (fw - pw) * 0.5f, py = (fh - ph) * 0.5f;
         gles_ui_rect(px - 3.5f, py - 3.5f, pw + 7.0f, ph + 7.0f, 110, 175, 255, 255);
-        gles_ui_rect(px, py, pw, ph, 18, 28, 48, 245);
+        gles_ui_rect(px, py, pw, ph, 16, 24, 42, 246);
 
-        float ts = fh * 0.0046f;
+        float ts = fh * 0.0045f;
         if (ts < 1.6f) ts = 1.6f;
-        const char *gtitle = "BOUNCE TOUCH CONTROLS";
+        const char *gtitle = "HOW TO PLAY: BOUNCE TOUCH CONTROLS";
         float gtw = (float)strlen(gtitle) * 6.0f * ts;
-        nga_draw_text(px + (pw - gtw) * 0.5f, py + ph * 0.06f, ts, gtitle, 255, 225, 95);
-        gles_ui_rect(px + pw * 0.04f, py + ph * 0.16f, pw * 0.92f, 2.0f, 75, 115, 170, 255);
+        nga_draw_text(px + (pw - gtw) * 0.5f, py + ph * 0.045f, ts, gtitle, 255, 225, 95);
+        gles_ui_rect(px + pw * 0.03f, py + ph * 0.135f, pw * 0.94f, 2.0f, 75, 115, 170, 255);
 
-        static const char *guide_rows[5] = {
-            "MOVING: DRAG SCREEN",
-            "ROTATING: L/R 10% EDGES",
-            "JUMPING: DOUBLE TAP",
-            "CHANGE FORM: TWO-FINGER TAP",
-            "PAUSE: BACK BUTTON",
+        static const char *g_hdr[4]  = { "MOVING", "ROTATING CAMERA", "JUMPING", "CHANGE FORM" };
+        static const char *g_l1[4]   = {
+            "HOLD & DRAG ANYWHERE",
+            "HOLD LEFT OR RIGHT",
+            "DOUBLE-TAP ANYWHERE",
+            "TAP WITH TWO FINGERS",
         };
-        float ls = fh * 0.0031f;
-        if (ls < 1.2f) ls = 1.2f;
-        float tx = px + pw * 0.43f;
-        for (int i = 0; i < 5; i++) {
-            float ry = py + ph * (0.24f + i * 0.105f);
-            nga_draw_text(tx, ry, ls, guide_rows[i], 235, 244, 255);
+        static const char *g_l2[4]   = {
+            "IN THE MIDDLE TO ROLL",
+            "10% EDGE (WORKS MOVING)",
+            "IN THE MIDDLE TO JUMP",
+            "TO SWITCH BALL FORM",
+        };
+
+        float gx_gap = pw * 0.025f, gy_gap = ph * 0.03f;
+        float box_w = (pw - pw * 0.06f - gx_gap) * 0.5f;
+        float box_h = ph * 0.265f;
+        float bx0 = px + pw * 0.03f;
+        float by0 = py + ph * 0.165f;
+
+        float hs = fh * 0.0031f;
+        if (hs < 1.2f) hs = 1.2f;
+        float ds = fh * 0.0023f;
+        if (ds < 1.0f) ds = 1.0f;
+
+        float box_x[4], box_y[4];
+        for (int i = 0; i < 4; i++) {
+            int col = i % 2, row = i / 2;
+            box_x[i] = bx0 + col * (box_w + gx_gap);
+            box_y[i] = by0 + row * (box_h + gy_gap);
+            gles_ui_rect(box_x[i] - 1.5f, box_y[i] - 1.5f, box_w + 3.0f, box_h + 3.0f, 80, 125, 185, 220);
+            gles_ui_rect(box_x[i], box_y[i], box_w, box_h, 24, 38, 64, 240);
+
+            float text_x = box_x[i] + box_w * 0.40f;
+            nga_draw_text(text_x, box_y[i] + box_h * 0.14f, hs, g_hdr[i], 255, 225, 105);
+            nga_draw_text(text_x, box_y[i] + box_h * 0.45f, ds, g_l1[i], 235, 244, 255);
+            nga_draw_text(text_x, box_y[i] + box_h * 0.66f, ds, g_l2[i], 175, 215, 245);
         }
 
+        const char *pnote = "TIP: PRESS YOUR PHONE BACK BUTTON ANYTIME TO PAUSE OR OPEN SETTINGS";
+        float ps = fh * 0.0022f;
+        if (ps < 1.0f) ps = 1.0f;
+        nga_draw_text(px + (pw - (float)strlen(pnote) * 6.0f * ps) * 0.5f,
+                      py + ph * 0.755f, ps, pnote, 155, 225, 185);
+
         /* Bottom buttons: BACK (left) and START PLAYING (right) */
-        float bw = pw * 0.28f, bh = ph * 0.14f, by = py + ph * 0.80f;
+        float bw = pw * 0.26f, bh = ph * 0.125f, by = py + ph * 0.835f;
         nga_guide_btn_x[0] = px + pw * 0.16f;
         nga_guide_btn_y[0] = by;
         nga_guide_btn_w[0] = bw;
         nga_guide_btn_h[0] = bh;
         gles_ui_rect(nga_guide_btn_x[0], by, bw, bh, 50, 66, 94, 245);
         const char *b0 = "BACK";
-        float bs = fh * 0.0035f;
-        if (bs < 1.3f) bs = 1.3f;
+        float bs = fh * 0.0033f;
+        if (bs < 1.2f) bs = 1.2f;
         nga_draw_text(nga_guide_btn_x[0] + (bw - (float)strlen(b0) * 6.0f * bs) * 0.5f,
                       by + (bh - 7.0f * bs) * 0.5f, bs, b0, 230, 238, 250);
 
-        float bw1 = pw * 0.36f;
-        nga_guide_btn_x[1] = px + pw * 0.52f;
+        float bw1 = pw * 0.38f;
+        nga_guide_btn_x[1] = px + pw * 0.48f;
         nga_guide_btn_y[1] = by;
         nga_guide_btn_w[1] = bw1;
         nga_guide_btn_h[1] = bh;
@@ -5342,13 +5390,15 @@ static void nga_draw_ctrl_picker(void) {
                       by + (bh - 7.0f * bs) * 0.5f, bs, b1, 255, 255, 255);
         gles_ui_flush();
 
-        /* Colored Bounce Touch Controls illustration on left half */
-        float avail_w = pw * 0.36f, avail_h = ph * 0.52f;
-        float iw = avail_w, ih = iw * (176.0f / 256.0f);
-        if (ih > avail_h) { ih = avail_h; iw = ih * (256.0f / 176.0f); }
-        float ix = px + pw * 0.04f + (avail_w - iw) * 0.5f;
-        float iy = py + ph * 0.22f + (avail_h - ih) * 0.5f;
-        gles_ui_draw_ctrl_icon(0, ix, iy, iw, ih, 1.0f);
+        /* Draw the 4 mini gesture reference images inside each box */
+        for (int i = 0; i < 4; i++) {
+            float avail_w = box_w * 0.34f, avail_h = box_h * 0.78f;
+            float iw = avail_w, ih = iw * (104.0f / 160.0f);
+            if (ih > avail_h) { ih = avail_h; iw = ih * (160.0f / 104.0f); }
+            float ix = box_x[i] + box_w * 0.03f + (avail_w - iw) * 0.5f;
+            float iy = box_y[i] + (box_h - ih) * 0.5f;
+            gles_ui_draw_ctrl_icon(3 + i, ix, iy, iw, ih, 1.0f);
+        }
         return;
     }
 
