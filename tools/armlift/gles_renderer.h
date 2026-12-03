@@ -394,7 +394,7 @@ static GLenum gles_map_depth_func(uint32_t df) {
     case 1: return GL_GEQUAL;
     case 2: return GL_LEQUAL;
     case 3: return GL_GREATER;
-    case 4: return GL_LESS;
+    case 4: return GL_LEQUAL; /* Coplanar pupils/decals drawn after base mesh win depth ties */
     case 5: return GL_EQUAL;
     case 6: return GL_NOTEQUAL;
     default: return GL_ALWAYS;
@@ -894,11 +894,16 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
                        baked into NRenderer16's z_buf), plus live signed Z-bias
                        from n3d+0x86 (stored as bias + 0x7F). */
                     float z_eff = vz;
-                    if (gles_n3d_obj) {
+                    if (gles_n3d_obj >= 0x20000000u && gles_n3d_obj < 0x30000000u) {
                         uint8_t raw_zb = host_read8(ctx, gles_n3d_obj + 0x86u);
-                        if (raw_zb != 0 && raw_zb != 0x7Fu) {
+                        if (raw_zb != 0x7Fu) {
                             int32_t zb = (int32_t)raw_zb - 0x7F;
-                            z_eff += (float)zb * ((gles_far_p - gles_near_p) / 65535.0f);
+                            float z_shift = (float)zb * ((gles_far_p - gles_near_p) / 65535.0f) * 2.5f;
+                            /* Guarantee enough bias to clear +-1.0 unit int32 vz quantization
+                               (stops Bounce's black pupils from Z-fighting with the white eyeball). */
+                            if (zb < 0 && z_shift > -3.5f) z_shift = -3.5f;
+                            else if (zb > 0 && z_shift < 3.5f) z_shift = 3.5f;
+                            z_eff += z_shift;
                         }
                     }
                     if (z_eff < gles_near_p) z_eff = gles_near_p;
