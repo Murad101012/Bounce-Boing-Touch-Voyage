@@ -4801,10 +4801,7 @@ static void nga_handle_touch_event(Context *ctx, const SDL_Event *ev) {
                     break;
                 }
             }
-            if (fy < 0.14f && fx < 0.10f) {
-                f->zone = 3;
-                nga_touch_pulse_key(ctx, 0x00001000u, 80); /* Pause */
-            } else if (fy < 0.14f && fx > 0.90f) {
+            if (fy < 0.14f && fx > 0.90f) {
                 f->zone = 3;
                 nga_touch_pulse_key(ctx, 0x02000000u, 90); /* Change Form */
             } else if (has_move_finger) {
