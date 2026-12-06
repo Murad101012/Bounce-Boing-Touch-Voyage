@@ -913,16 +913,24 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
                     float B = (-2.0f * gles_far_p * gles_near_p) * inv_range;
                     z_ndc = (A * z_eff + B) / z_eff;
                 }
-            } else if (has_z && gles_persp_fix && live_persp) {
+            } else if (has_z && gles_persp_fix) {
                 uint32_t vz_buf = guest_read32(va[k] + 8u) & 0xFFFFFFu;
-                float d = (float)vz_buf / 16777215.0f;
-                w_clip = gles_near_p + d * (gles_far_p - gles_near_p);
-                if (w_clip < 1.0f) w_clip = 1.0f;
+                /* Subtract the +0x7F bias baked into NRenderer16's 16-bit z_buf
+                   so near-clipped / fallback triangles (e.g. large river/ground
+                   quads) match the exact depth space of use_view_proj==1 instead
+                   of shifting ~51 world units further back, and keep live_persp==0
+                   meshes in the same hyperbolic depth buffer space. */
+                int32_t z16 = (int32_t)(vz_buf >> 8) - 0x7F;
+                if (z16 < 0) z16 = 0;
+                float d = (float)z16 / 65535.0f;
+                float z_eff = gles_near_p + d * (gles_far_p - gles_near_p);
+                if (z_eff < 1.0f) z_eff = 1.0f;
+                if (live_persp) w_clip = z_eff;
                 if (gles_far_p > gles_near_p) {
                     float inv_range = 1.0f / (gles_far_p - gles_near_p);
                     float A = (gles_far_p + gles_near_p) * inv_range;
                     float B = (-2.0f * gles_far_p * gles_near_p) * inv_range;
-                    z_ndc = (A * w_clip + B) / w_clip;
+                    z_ndc = (A * z_eff + B) / z_eff;
                 }
             }
             float fu = 0.0f, fv = 0.0f;
