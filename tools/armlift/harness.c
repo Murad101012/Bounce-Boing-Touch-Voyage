@@ -3537,7 +3537,9 @@ static void nga_speed_cap_trampoline(Context *ctx) {
     if (track_touch_move) {
         /* Redirect the camera-forward force computed by Game::vfunc_3 along the true
            2D analog touch drag vector (nga_touch_ax right, nga_touch_ay forward)
-           without rotating the camera! */
+           without rotating the camera! Enforce the true directional speed cap here:
+           Game::vfunc_3 only caps velocity when dot(vel, +cam_fwd) >= 0, so moving
+           backward or sideways otherwise bypassed the speed cap completely. */
         float fx1 = nga_read_f32(ball + 0xF8u);
         float fz1 = nga_read_f32(ball + 0x100u);
         float dfx = fx1 - fx0, dfz = fz1 - fz0;
@@ -3548,10 +3550,29 @@ static void nga_speed_cap_trampoline(Context *ctx) {
             float rlen = sqrtf(rx * rx + rz * rz);
             if (rlen > 0.001f) { rx /= rlen; rz /= rlen; }
             else { rx = fwd_z; rz = -fwd_x; }
-            float new_dfx = fmag * (nga_touch_ay * fwd_x + nga_touch_ax * rx);
-            float new_dfz = fmag * (nga_touch_ay * fwd_z + nga_touch_ax * rz);
-            nga_write_f32(ball + 0xF8u, fx0 + new_dfx);
-            nga_write_f32(ball + 0x100u, fz0 + new_dfz);
+            float dir_x = nga_touch_ay * fwd_x + nga_touch_ax * rx;
+            float dir_z = nga_touch_ay * fwd_z + nga_touch_ax * rz;
+            float dlen = sqrtf(dir_x * dir_x + dir_z * dir_z);
+            float ndx = (dlen > 0.001f) ? (dir_x / dlen) : fwd_x;
+            float ndz = (dlen > 0.001f) ? (dir_z / dlen) : fwd_z;
+            /* Match original Game::vfunc_3 backward speed cap (0.5x max_speed when
+               pulling straight back, smoothly interpolated from 1.0x sideways). */
+            float back_cap = (nga_touch_ay < 0.0f) ? (1.0f + 0.5f * nga_touch_ay) : 1.0f;
+            float eff_max = nga_read_f32(ball + 0x15Cu) * back_cap;
+            float rvx = nga_read_f32(ball + 0x38u) - nga_read_f32(ball + 0x124u);
+            float rvz = nga_read_f32(ball + 0x40u) - nga_read_f32(ball + 0x12Cu);
+            float v_along = rvx * ndx + rvz * ndz;
+            float v_horiz = sqrtf(rvx * rvx + rvz * rvz);
+            if (v_along > 0.0f && v_horiz >= eff_max) {
+                nga_write_f32(ball + 0xF8u, fx0);
+                nga_write_f32(ball + 0x100u, fz0);
+            } else {
+                float back_f = (nga_touch_ay < 0.0f) ? (1.0f + 0.35f * nga_touch_ay) : 1.0f;
+                float new_dfx = fmag * back_f * dir_x;
+                float new_dfz = fmag * back_f * dir_z;
+                nga_write_f32(ball + 0xF8u, fx0 + new_dfx);
+                nga_write_f32(ball + 0x100u, fz0 + new_dfz);
+            }
         }
     }
     if (track_jump) {
