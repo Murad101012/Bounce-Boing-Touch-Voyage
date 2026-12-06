@@ -16,7 +16,7 @@
 #include <string.h>
 
 /* Resolution scale presets for GPU 3D FBO:
-   0 = 1x (Original), 1 = 2x, 2 = 3x, 3 = Native Window (Auto HD, default). */
+   0 = Original (240x320), 1 = 50% (Fast), 2 = 75% (Balanced), 3 = Native (default). */
 static SDL_GLContext gles_ctx;
 static int gles_res_preset = 3;    /* Default: Native Window Resolution */
 static uint32_t gles_fbo_w = 480u;
@@ -26,7 +26,8 @@ static uint32_t gles_2d_h = 320u;
 static int gles_tex_linear = 1;    /* 1 = Linear filtering, 0 = Nearest */
 
 /* GL objects */
-static GLuint gles_prog_3d;
+static GLuint gles_prog_3d;        /* Opaque 3D shader (no discard -> hardware Early-Z) */
+static GLuint gles_prog_3d_ck;     /* Color-key 3D shader (alpha cutout discard) */
 static GLuint gles_prog_2d;
 static GLuint gles_fbo;
 static GLuint gles_fbo_color;
@@ -34,12 +35,18 @@ static GLuint gles_fbo_depth;
 static GLuint gles_tex_2d;         /* 240x320 RGBA8888 2D/HUD overlay texture */
 static GLuint gles_tex_white;      /* 1x1 white fallback texture */
 
-/* 3D shader locations */
+typedef void (*GlesDiscardFbFn)(GLenum target, GLsizei numAttachments, const GLenum *attachments);
+static GlesDiscardFbFn gles_discard_fb;
+
+/* 3D shader locations (opaque + colorkey) */
 static GLint gles_u_tex;
-static GLint gles_u_use_tex;
-static GLint gles_u_tex_env;       /* 0=MODULATE, 1=MODULATE2X, 2=ADD */
-static GLint gles_u_colorkey;
+static GLint gles_u_tex_scale;
+static GLint gles_u_tex_add;
 static GLint gles_u_alpha;
+static GLint gles_ck_u_tex;
+static GLint gles_ck_u_tex_scale;
+static GLint gles_ck_u_tex_add;
+static GLint gles_ck_u_alpha;
 
 /* 2D/UI shader locations */
 static GLint gles_2d_u_tex;
@@ -67,6 +74,7 @@ typedef struct {
     uint32_t hash;
     GLuint gl_tex;
     uint32_t last_use;
+    uint8_t filter_lin;
 } Gles2DTexEntry;
 static Gles2DTexEntry gles_2d_tex_cache[GLES_2D_TEX_CACHE];
 static uint32_t gles_2d_tex_tick;
@@ -97,9 +105,11 @@ static char gles_renderer_short[64] = "OpenGL ES";
 static char gles_vendor_name[64] = "";
 
 #define GLES_MAX_VERTS 24576
+#define GLES_VBO_RING 8
 static GlesVert gles_verts[GLES_MAX_VERTS];
 static int gles_vert_count;
-static GLuint gles_vbo_3d;
+static GLuint gles_vbos[GLES_VBO_RING];
+static int gles_vbo_idx;
 
 /* Tracked GL batch state */
 typedef struct {
@@ -122,6 +132,7 @@ typedef struct {
     uint32_t tw, th;
     uint8_t is_8bit;
     uint8_t colorkey;
+    uint8_t filter_lin;
     uint32_t hash;
     GLuint gl_tex;
     uint32_t last_use;
@@ -248,11 +259,18 @@ static void gles_update_fbo_for_window(SDL_Window *win, uint32_t log_w, uint32_t
     if (gles_res_preset == 3) {
         fw = (uint32_t)ww;
         fh = (uint32_t)wh;
+    } else if (gles_res_preset == 2) {
+        fw = (uint32_t)((ww * 3 + 2) / 4);
+        fh = (uint32_t)((wh * 3 + 2) / 4);
+    } else if (gles_res_preset == 1) {
+        fw = (uint32_t)((ww + 1) / 2);
+        fh = (uint32_t)((wh + 1) / 2);
     } else {
-        uint32_t sc = (uint32_t)(gles_res_preset + 1);
-        fw = log_w * sc;
-        fh = log_h * sc;
+        fw = log_w;
+        fh = log_h;
     }
+    if (fw < 64u) fw = 64u;
+    if (fh < 64u) fh = 64u;
     if (fw > 3840u) fw = 3840u;
     if (fh > 2160u) fh = 2160u;
     if (fw != gles_fbo_w || fh != gles_fbo_h || !gles_fbo) {
@@ -286,26 +304,30 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
     const char *fsrc_3d =
         "precision mediump float;\n"
         "uniform sampler2D uTex;\n"
-        "uniform int uUseTex;\n"
-        "uniform int uTexEnv;\n"
-        "uniform int uColorKey;\n"
+        "uniform float uTexScale;\n"
+        "uniform float uTexAdd;\n"
         "uniform float uAlpha;\n"
         "varying vec2 vUV;\n"
         "varying vec4 vCol;\n"
         "void main() {\n"
-        "  vec4 t = (uUseTex != 0) ? texture2D(uTex, vUV) : vec4(1.0);\n"
-        "  if (uColorKey != 0 && t.a < 0.5) discard;\n"
-        "  vec3 rgb;\n"
-        "  if (uUseTex == 0) {\n"
-        "    rgb = vCol.rgb;\n"
-        "  } else if (uTexEnv == 1) {\n"
-        "    rgb = clamp(t.rgb * vCol.rgb * 2.0, 0.0, 1.0);\n"
-        "  } else if (uTexEnv == 2) {\n"
-        "    rgb = clamp(t.rgb + vCol.rgb, 0.0, 1.0);\n"
-        "  } else {\n"
-        "    rgb = t.rgb * vCol.rgb;\n"
-        "  }\n"
-        "  gl_FragColor = vec4(rgb, uAlpha);\n"
+        "  vec3 t = texture2D(uTex, vUV).rgb;\n"
+        "  vec3 rgb = t * (vCol.rgb * uTexScale + vec3(uTexAdd)) + vCol.rgb * uTexAdd;\n"
+        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), uAlpha);\n"
+        "}\n";
+
+    const char *fsrc_3d_ck =
+        "precision mediump float;\n"
+        "uniform sampler2D uTex;\n"
+        "uniform float uTexScale;\n"
+        "uniform float uTexAdd;\n"
+        "uniform float uAlpha;\n"
+        "varying vec2 vUV;\n"
+        "varying vec4 vCol;\n"
+        "void main() {\n"
+        "  vec4 t = texture2D(uTex, vUV);\n"
+        "  if (t.a < 0.5) discard;\n"
+        "  vec3 rgb = t.rgb * (vCol.rgb * uTexScale + vec3(uTexAdd)) + vCol.rgb * uTexAdd;\n"
+        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), uAlpha);\n"
         "}\n";
 
     const char *vsrc_2d =
@@ -335,23 +357,33 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
         "}\n";
 
     gles_prog_3d = gles_link_program(vsrc_3d, fsrc_3d, 1);
+    gles_prog_3d_ck = gles_link_program(vsrc_3d, fsrc_3d_ck, 1);
     gles_prog_2d = gles_link_program(vsrc_2d, fsrc_2d, 0);
-    if (!gles_prog_3d || !gles_prog_2d) return 0;
+    if (!gles_prog_3d || !gles_prog_3d_ck || !gles_prog_2d) return 0;
 
-    gles_u_tex      = glGetUniformLocation(gles_prog_3d, "uTex");
-    gles_u_use_tex  = glGetUniformLocation(gles_prog_3d, "uUseTex");
-    gles_u_tex_env  = glGetUniformLocation(gles_prog_3d, "uTexEnv");
-    gles_u_colorkey = glGetUniformLocation(gles_prog_3d, "uColorKey");
-    gles_u_alpha    = glGetUniformLocation(gles_prog_3d, "uAlpha");
+    gles_u_tex       = glGetUniformLocation(gles_prog_3d, "uTex");
+    gles_u_tex_scale = glGetUniformLocation(gles_prog_3d, "uTexScale");
+    gles_u_tex_add   = glGetUniformLocation(gles_prog_3d, "uTexAdd");
+    gles_u_alpha     = glGetUniformLocation(gles_prog_3d, "uAlpha");
+
+    gles_ck_u_tex       = glGetUniformLocation(gles_prog_3d_ck, "uTex");
+    gles_ck_u_tex_scale = glGetUniformLocation(gles_prog_3d_ck, "uTexScale");
+    gles_ck_u_tex_add   = glGetUniformLocation(gles_prog_3d_ck, "uTexAdd");
+    gles_ck_u_alpha     = glGetUniformLocation(gles_prog_3d_ck, "uAlpha");
 
     gles_2d_u_tex     = glGetUniformLocation(gles_prog_2d, "uTex");
     gles_2d_u_use_tex = glGetUniformLocation(gles_prog_2d, "uUseTex");
     gles_2d_u_tint    = glGetUniformLocation(gles_prog_2d, "uTint");
 
+    gles_discard_fb = (GlesDiscardFbFn)SDL_GL_GetProcAddress("glDiscardFramebufferEXT");
+    if (!gles_discard_fb) {
+        gles_discard_fb = (GlesDiscardFbFn)SDL_GL_GetProcAddress("glInvalidateFramebuffer");
+    }
+
     /* 1x1 white texture */
     uint32_t white = 0xFFFFFFFFu;
     glGenTextures(1, &gles_tex_white);
-    glGenBuffers(1, &gles_vbo_3d);
+    glGenBuffers(GLES_VBO_RING, gles_vbos);
     glBindTexture(GL_TEXTURE_2D, gles_tex_white);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -406,9 +438,11 @@ static void gles_flush_batch(void) {
 
     glBindFramebuffer(GL_FRAMEBUFFER, gles_fbo);
     glViewport(0, 0, (GLsizei)gles_fbo_w, (GLsizei)gles_fbo_h);
-    glUseProgram(gles_prog_3d);
 
     uint32_t f = gles_state.flags;
+    int use_tex = (f & 0x10u) && gles_state.tex != 0;
+    int use_ck = ((f & 0x20u) != 0) && use_tex;
+    glUseProgram(use_ck ? gles_prog_3d_ck : gles_prog_3d);
     if (f & 0x1u) {
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(gles_map_depth_func(gles_state.depth_func));
@@ -455,27 +489,37 @@ static void gles_flush_batch(void) {
         glDisable(GL_BLEND);
     }
 
-    int use_tex = (f & 0x10u) && gles_state.tex != 0;
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, use_tex ? gles_state.tex : gles_tex_white);
-    if (use_tex) {
-        /* Use nearest for colorkey textures to avoid dark fringe halos on cutout edges. */
-        int lin = gles_tex_linear && !(f & 0x20u);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, lin ? GL_LINEAR : GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, lin ? GL_LINEAR : GL_NEAREST);
-    }
 
-    glUniform1i(gles_u_tex, 0);
-    glUniform1i(gles_u_use_tex, use_tex ? 1 : 0);
-    glUniform1i(gles_u_tex_env, (GLint)gles_state.tex_env);
-    glUniform1i(gles_u_colorkey, (f & 0x20u) ? 1 : 0);
-    glUniform1f(gles_u_alpha, src_alpha);
+    float tex_scale = 1.0f, tex_add = 0.0f;
+    if (use_tex) {
+        if (gles_state.tex_env == 1u) {
+            tex_scale = 2.0f;
+        } else if (gles_state.tex_env == 2u) {
+            tex_scale = 0.0f;
+            tex_add = 1.0f;
+        }
+    }
+    if (use_ck) {
+        glUniform1i(gles_ck_u_tex, 0);
+        glUniform1f(gles_ck_u_tex_scale, tex_scale);
+        glUniform1f(gles_ck_u_tex_add, tex_add);
+        glUniform1f(gles_ck_u_alpha, src_alpha);
+    } else {
+        glUniform1i(gles_u_tex, 0);
+        glUniform1f(gles_u_tex_scale, tex_scale);
+        glUniform1f(gles_u_tex_add, tex_add);
+        glUniform1f(gles_u_alpha, src_alpha);
+    }
 
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
-    if (gles_vbo_3d) {
-        glBindBuffer(GL_ARRAY_BUFFER, gles_vbo_3d);
+    GLuint vbo = gles_vbos[gles_vbo_idx];
+    gles_vbo_idx = (gles_vbo_idx + 1) & (GLES_VBO_RING - 1);
+    if (vbo) {
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)gles_vert_count * sizeof(GlesVert)), gles_verts, GL_STREAM_DRAW);
         glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), (const void *)offsetof(GlesVert, x));
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GlesVert), (const void *)offsetof(GlesVert, u));
@@ -519,12 +563,19 @@ static GLuint gles_get_texture(Context *ctx, uint32_t tex_data, uint32_t palette
     if (is_8bit && !palette) return 0;
     gles_tex_tick++;
     uint32_t hash = gles_hash_tex(ctx, tex_data, palette, tw, th, is_8bit);
+    uint8_t want_lin = (uint8_t)(gles_tex_linear && !colorkey);
     static int last_slot = 0;
     {
         GlesTexEntry *le = &gles_tex_cache[last_slot];
         if (le->gl_tex && le->tex_data == tex_data && le->palette == palette && le->tw == tw && le->th == th &&
             le->is_8bit == (uint8_t)is_8bit && le->colorkey == (uint8_t)colorkey && le->hash == hash) {
             le->last_use = gles_tex_tick;
+            if (le->filter_lin != want_lin) {
+                glBindTexture(GL_TEXTURE_2D, le->gl_tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
+                le->filter_lin = want_lin;
+            }
             return le->gl_tex;
         }
     }
@@ -538,6 +589,12 @@ static GLuint gles_get_texture(Context *ctx, uint32_t tex_data, uint32_t palette
                 e->is_8bit == (uint8_t)is_8bit && e->colorkey == (uint8_t)colorkey && e->hash == hash) {
                 e->last_use = gles_tex_tick;
                 last_slot = i;
+                if (e->filter_lin != want_lin) {
+                    glBindTexture(GL_TEXTURE_2D, e->gl_tex);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
+                    e->filter_lin = want_lin;
+                }
                 return e->gl_tex;
             }
             if (e->last_use < lru_tick) { lru_tick = e->last_use; lru_idx = i; }
@@ -576,8 +633,8 @@ static GLuint gles_get_texture(Context *ctx, uint32_t tex_data, uint32_t palette
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)tw, (GLsizei)th, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
 
     e->tex_data = tex_data;
     e->palette = palette;
@@ -585,6 +642,7 @@ static GLuint gles_get_texture(Context *ctx, uint32_t tex_data, uint32_t palette
     e->th = th;
     e->is_8bit = (uint8_t)is_8bit;
     e->colorkey = (uint8_t)colorkey;
+    e->filter_lin = want_lin;
     e->hash = hash;
     e->last_use = gles_tex_tick;
     return e->gl_tex;
@@ -621,10 +679,22 @@ static void gles_draw_quad_2d_tint(GLuint tex, int flip_y, int blend, float tint
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].x);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].u);
-    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].r);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
+    GLuint vbo = gles_vbos[gles_vbo_idx];
+    gles_vbo_idx = (gles_vbo_idx + 1) & (GLES_VBO_RING - 1);
+    if (vbo) {
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)sizeof(q), q, GL_STREAM_DRAW);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlesVert), (const void *)offsetof(GlesVert, x));
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GlesVert), (const void *)offsetof(GlesVert, u));
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), (const void *)offsetof(GlesVert, r));
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    } else {
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].x);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].u);
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].r);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
 }
 static void gles_draw_quad_2d(GLuint tex, int flip_y, int blend) {
     gles_draw_quad_2d_tint(tex, flip_y, blend, 1.0f);
@@ -652,6 +722,8 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
         uint16_t clr565 = (uint16_t)(((gles_clear_argb >> 8) & 0xF800u) |
                                      ((gles_clear_argb >> 5) & 0x07E0u) |
                                      ((gles_clear_argb >> 3) & 0x001Fu));
+        uint64_t clr64 = (uint64_t)clr565 | ((uint64_t)clr565 << 16) | ((uint64_t)clr565 << 32) | ((uint64_t)clr565 << 48);
+        uint64_t sent64 = (uint64_t)GLES_SENTINEL | ((uint64_t)GLES_SENTINEL << 16) | ((uint64_t)GLES_SENTINEL << 32) | ((uint64_t)GLES_SENTINEL << 48);
         static uint32_t bg_rgba[720 * 960];
         uint32_t npix = lw * lh;
         int any_bg = 0;
@@ -666,28 +738,49 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
                 if (chunk > npix - i) chunk = npix - i;
                 const uint16_t *src16 = (const uint16_t *)(rp + off);
                 uint16_t *dst16 = (uint16_t *)(wp + off);
-                uint32_t *out32 = bg_rgba + i;
-                for (uint32_t k = 0; k < chunk; k++) {
+                uint32_t k = 0;
+                if (!any_bg && (off & 7u) == 0u) {
+                    uint32_t n4 = chunk & ~3u;
+                    for (; k < n4; k += 4u) {
+                        uint64_t w64;
+                        memcpy(&w64, src16 + k, 8);
+                        if (w64 == sent64) continue;
+                        if (w64 == clr64) {
+                            memcpy(dst16 + k, &sent64, 8);
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                for (; k < chunk; k++) {
                     uint16_t px = src16[k];
                     if (px != clr565 && px != GLES_SENTINEL) {
-                        any_bg = 1;
-                        out32[k] = gles_rgb565_to_rgba8888(px, 255);
-                    } else {
-                        out32[k] = 0;
+                        if (!any_bg) {
+                            memset(bg_rgba, 0, (size_t)(i + k) * sizeof(uint32_t));
+                            any_bg = 1;
+                        }
+                        bg_rgba[i + k] = gles_rgb565_to_rgba8888(px, 255);
+                    } else if (any_bg) {
+                        bg_rgba[i + k] = 0;
                     }
-                    dst16[k] = GLES_SENTINEL;
+                    if (px != GLES_SENTINEL) dst16[k] = GLES_SENTINEL;
                 }
                 i += chunk;
             } else {
                 uint16_t px = (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));
                 if (px != clr565 && px != GLES_SENTINEL) {
-                    any_bg = 1;
+                    if (!any_bg) {
+                        memset(bg_rgba, 0, (size_t)i * sizeof(uint32_t));
+                        any_bg = 1;
+                    }
                     bg_rgba[i] = gles_rgb565_to_rgba8888(px, 255);
-                } else {
+                } else if (any_bg) {
                     bg_rgba[i] = 0;
                 }
-                host_write8(ctx, a, (uint8_t)(GLES_SENTINEL & 0xFFu));
-                host_write8(ctx, a + 1u, (uint8_t)(GLES_SENTINEL >> 8));
+                if (px != GLES_SENTINEL) {
+                    host_write8(ctx, a, (uint8_t)(GLES_SENTINEL & 0xFFu));
+                    host_write8(ctx, a + 1u, (uint8_t)(GLES_SENTINEL >> 8));
+                }
                 i++;
             }
         }
@@ -1297,6 +1390,7 @@ static GLuint gles_get_2d_texture(Context *ctx, uint32_t pixels, uint32_t w, uin
         hash *= 16777619u;
     }
 
+    uint8_t want_lin = gles_tex_linear ? 1u : 0u;
     int free_idx = -1, lru_idx = 0;
     uint32_t lru_tick = 0xFFFFFFFFu;
     for (int i = 0; i < GLES_2D_TEX_CACHE; i++) {
@@ -1304,6 +1398,12 @@ static GLuint gles_get_2d_texture(Context *ctx, uint32_t pixels, uint32_t w, uin
         if (e->gl_tex) {
             if (e->pixels == pixels && e->w == w && e->h == h && e->hash == hash) {
                 e->last_use = gles_2d_tex_tick;
+                if (e->filter_lin != want_lin) {
+                    glBindTexture(GL_TEXTURE_2D, e->gl_tex);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
+                    e->filter_lin = want_lin;
+                }
                 return e->gl_tex;
             }
             if (e->last_use < lru_tick) { lru_tick = e->last_use; lru_idx = i; }
@@ -1332,14 +1432,15 @@ static GLuint gles_get_2d_texture(Context *ctx, uint32_t pixels, uint32_t w, uin
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba4);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
 
     e->pixels = pixels;
     e->w = w;
     e->h = h;
     e->hash = hash;
     e->last_use = gles_2d_tex_tick;
+    e->filter_lin = want_lin;
     return e->gl_tex;
 }
 
@@ -1432,6 +1533,18 @@ static void gles_submit_2d_sprite(Context *ctx, uint32_t fb_addr, uint32_t fb_w,
 
 static void gles_draw_2d_sprites(void) {
     if (gles_2d_sprite_count == 0) return;
+    static GlesVert spr_verts[GLES_MAX_2D_SPRITES * 6];
+    for (int i = 0; i < gles_2d_sprite_count; i++) {
+        Gles2DSprite *s = &gles_2d_sprites[i];
+        GlesVert *q = &spr_verts[i * 6];
+        q[0] = (GlesVert){ s->x0, s->y1, 0, 1, s->u0, s->v1, 1, 1, 1, s->alpha };
+        q[1] = (GlesVert){ s->x1, s->y1, 0, 1, s->u1, s->v1, 1, 1, 1, s->alpha };
+        q[2] = (GlesVert){ s->x1, s->y0, 0, 1, s->u1, s->v0, 1, 1, 1, s->alpha };
+        q[3] = (GlesVert){ s->x0, s->y1, 0, 1, s->u0, s->v1, 1, 1, 1, s->alpha };
+        q[4] = (GlesVert){ s->x1, s->y0, 0, 1, s->u1, s->v0, 1, 1, 1, s->alpha };
+        q[5] = (GlesVert){ s->x0, s->y0, 0, 1, s->u0, s->v0, 1, 1, 1, s->alpha };
+    }
+
     glUseProgram(gles_prog_2d);
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
@@ -1444,26 +1557,37 @@ static void gles_draw_2d_sprites(void) {
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
 
-    for (int i = 0; i < gles_2d_sprite_count; i++) {
+    GLuint vbo = gles_vbos[gles_vbo_idx];
+    gles_vbo_idx = (gles_vbo_idx + 1) & (GLES_VBO_RING - 1);
+    if (vbo) {
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)gles_2d_sprite_count * 6u * sizeof(GlesVert)), spr_verts, GL_STREAM_DRAW);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlesVert), (const void *)offsetof(GlesVert, x));
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GlesVert), (const void *)offsetof(GlesVert, u));
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), (const void *)offsetof(GlesVert, r));
+    } else {
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &spr_verts[0].x);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &spr_verts[0].u);
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &spr_verts[0].r);
+    }
+
+    int i = 0;
+    while (i < gles_2d_sprite_count) {
         Gles2DSprite *s = &gles_2d_sprites[i];
+        int j = i + 1;
+        while (j < gles_2d_sprite_count) {
+            Gles2DSprite *n = &gles_2d_sprites[j];
+            if (n->gl_tex != s->gl_tex || n->additive != s->additive ||
+                n->tr != s->tr || n->tg != s->tg || n->tb != s->tb) break;
+            j++;
+        }
         glBlendFunc(GL_SRC_ALPHA, s->additive ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
         glBindTexture(GL_TEXTURE_2D, s->gl_tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
         glUniform3f(gles_2d_u_tint, s->tr, s->tg, s->tb);
-        GlesVert q[6] = {
-            { s->x0, s->y1, 0, 1, s->u0, s->v1, 1, 1, 1, s->alpha },
-            { s->x1, s->y1, 0, 1, s->u1, s->v1, 1, 1, 1, s->alpha },
-            { s->x1, s->y0, 0, 1, s->u1, s->v0, 1, 1, 1, s->alpha },
-            { s->x0, s->y1, 0, 1, s->u0, s->v1, 1, 1, 1, s->alpha },
-            { s->x1, s->y0, 0, 1, s->u1, s->v0, 1, 1, 1, s->alpha },
-            { s->x0, s->y0, 0, 1, s->u0, s->v0, 1, 1, 1, s->alpha },
-        };
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].x);
-        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].u);
-        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].r);
-        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDrawArrays(GL_TRIANGLES, i * 6, (j - i) * 6);
+        i = j;
     }
+    if (vbo) glBindBuffer(GL_ARRAY_BUFFER, 0);
     glUniform3f(gles_2d_u_tint, 0.0f, 0.0f, 0.0f);
 }
 
@@ -1471,6 +1595,11 @@ static void gles_draw_2d_sprites(void) {
 static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_addr, uint32_t lw, uint32_t lh, int upload_2d) {
     if (!gles_ready) return;
     gles_flush_batch();
+    if (gles_discard_fb && gles_frame_tris > 0 && gles_fbo) {
+        static const GLenum depth_att = GL_DEPTH_ATTACHMENT;
+        glBindFramebuffer(GL_FRAMEBUFFER, gles_fbo);
+        gles_discard_fb(GL_FRAMEBUFFER, 1, &depth_att);
+    }
 
     int ww = 480, wh = 640;
     SDL_GetWindowSizeInPixels(win, &ww, &wh);

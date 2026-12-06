@@ -49,6 +49,7 @@ typedef struct {
     uint32_t address;
     char dll[48];
     uint32_t ordinal;
+    Code fast_code;
 } ImportInfo;
 
 typedef struct {
@@ -2001,8 +2002,14 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
            fate (fault vs unwind) varied run to run; wall-clock time() is
            the only nondeterministic input, so pin it while debugging.
            P4 can restore a real clock with a fixed boot offset. */
-        const char *fixed = getenv("NGA_FIXED_TIME");
-        uint32_t value = fixed ? (uint32_t)strtoul(fixed, NULL, 0) : 1767225600u;
+        static int ft_inited = 0;
+        static uint32_t ft_val = 1767225600u;
+        if (!ft_inited) {
+            ft_inited = 1;
+            const char *fixed = getenv("NGA_FIXED_TIME");
+            if (fixed) ft_val = (uint32_t)strtoul(fixed, NULL, 0);
+        }
+        uint32_t value = ft_val;
         if (ctx->r[0]) guest_write32(ctx->r[0], value);
         ctx->r[0] = value;
         return;
@@ -2928,12 +2935,14 @@ static void import_return(Context *ctx) {
 }
 
 static void hle_switch8(Context *ctx) {
+    static int hle_tr = -1;
+    if (hle_tr < 0) hle_tr = getenv("HLE_TRACE") != NULL;
     uint32_t lr = ctx->r[14];
     uint32_t index = ctx->r[3];
     uint32_t count = host_read8(ctx, lr - 1);
     uint32_t offset = host_read8(ctx, lr + (index < count ? index : count));
     uint32_t target = lr + (offset << 1);
-    if (getenv("HLE_TRACE")) fprintf(stderr, "switch8 lr=0x%08X index=%u count=%u offset=0x%02X target=0x%08X\n", lr, index, count, offset, target);
+    if (UNLIKELY(hle_tr)) fprintf(stderr, "switch8 lr=0x%08X index=%u count=%u offset=0x%02X target=0x%08X\n", lr, index, count, offset, target);
     ctx->r[15] = target & ~1u;
     ctx->thumb = (uint8_t)(target & 1u);
 }
@@ -2941,6 +2950,11 @@ static void hle_switch8(Context *ctx) {
 static int nga_dirty;
 /* TEMP diagnosis for flicker (remove before P4 done): per-slot histogram. */
 static void import_stub(Context *ctx) {
+    static int throw_tr = -1, loopimp_tr = -1;
+    if (UNLIKELY(throw_tr < 0)) {
+        throw_tr = getenv("HLE_THROW_TRACE") != NULL;
+        loopimp_tr = getenv("HLE_LOOPIMP_TRACE") != NULL;
+    }
     Harness *harness = (Harness *)ctx->user;
     int index = harness->current_import;
     ImportInfo *import = NULL;
@@ -2952,25 +2966,29 @@ static void import_stub(Context *ctx) {
         ie->lr = ctx->r[14];
         ie->r0 = ctx->r[0];
         ie->r1 = ctx->r[1];
-        if (harness->trace_imports) {
+        if (UNLIKELY(harness->trace_imports)) {
             fprintf(stderr, "import %s_ord%u from 0x%08X (r0=0x%08X r1=0x%08X r2=0x%08X r3=0x%08X)\n",
                     import->dll, import->ordinal, ctx->r[14], ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3]);
         }
     }
-    if (getenv("HLE_THROW_TRACE") && import && !strcmp(import->dll, "drtaeabi") && import->ordinal == 191) {
+    if (UNLIKELY(throw_tr) && import && !strcmp(import->dll, "drtaeabi") && import->ordinal == 191) {
         fprintf(stderr, "throw191 lr=0x%08X r0=0x%08X r1=0x%08X r2=0x%08X\n", ctx->r[14], ctx->r[0], ctx->r[1], ctx->r[2]);
         fprintf(stderr, "throw191 heap_next=0x%08X heap_size=0x%08X\n", ((Harness *)ctx->user)->heap_next, HEAP_SIZE);
     }
-    if (getenv("HLE_LOOPIMP_TRACE") && harness->current_import >= 0 && (uint32_t)ctx->r[14] >= 0x2614Cu && (uint32_t)ctx->r[14] < 0x28000u) {
+    if (UNLIKELY(loopimp_tr) && harness->current_import >= 0 && (uint32_t)ctx->r[14] >= 0x2614Cu && (uint32_t)ctx->r[14] < 0x28000u) {
         ImportInfo *ii = &harness->imports[harness->current_import];
         static int n = 0; if (++n <= 60) fprintf(stderr, "loopimp %s_ord%u from=0x%08X\n", ii->dll, ii->ordinal, ctx->r[14]);
     }
     int seen = harness->hle_count++;
-    if (harness->stop_on_import && seen >= harness->stop_after) {
+    if (UNLIKELY(harness->stop_on_import) && seen >= harness->stop_after) {
         ctx->exit = EXIT_UNWIND;
         return;
     }
-    if (harness->hle && import) {
+    if (LIKELY(harness->hle && import)) {
+        if (import->fast_code) {
+            import->fast_code(ctx);
+            return;
+        }
         if (!strcmp(import->dll, "drtrvct2_2") && import->ordinal == 28) {
             hle_switch8(ctx);
             return;
@@ -3789,6 +3807,8 @@ static int nga_port_settings_path(char *out, size_t out_cap) {
     return 1;
 }
 
+static void nga_fast_cache_flush(void);
+
 static void nga_port_settings_load(void) {
     static int loaded = 0;
     if (loaded) return;
@@ -3804,7 +3824,7 @@ static void nga_port_settings_load(void) {
         if (sscanf(line, "%63[^=]=%d", key, &val) != 2) continue;
         if (!strcmp(key, "gfx_mode") && val >= 0 && val <= 2) nga_gfx_mode = val;
         else if (!strcmp(key, "gles_enabled")) gles_enabled = val ? 1 : 0;
-        else if (!strcmp(key, "gles_res_preset") && val >= 0 && val <= 3) gles_res_preset = (val == 0) ? 0 : 3;
+        else if (!strcmp(key, "gles_res_preset") && val >= 0 && val <= 3) gles_res_preset = val;
         else if (!strcmp(key, "gles_persp_fix")) gles_persp_fix = val ? 1 : 0;
         else if (!strcmp(key, "gles_tex_linear")) { gles_tex_linear = val ? 1 : 0; nga_filter_linear = gles_tex_linear; }
         else if (!strcmp(key, "win_scale") && val >= 2 && val <= 4) nga_win_scale = val;
@@ -4239,11 +4259,12 @@ static void nga_draw_overlay(void) {
     int n_items = 0;
     if (nga_menu_tab == 0) {
         static const char *mode_names[3] = { "MODERN", "ORIGINAL", "CUSTOM" };
+        static const char *res_names[4] = { "ORIGINAL (240X320)", "50% (FAST)", "75% (BALANCED)", "NATIVE" };
         static const char *fps_names[5] = { "30 FPS (ORIG)", "60 FPS", "120 FPS", "VSYNC", "UNCAPPED" };
         int is_locked = (nga_gfx_mode != 2);
         snprintf(lines[0], sizeof(lines[0]), "MODE: %s", mode_names[nga_gfx_mode]);
         snprintf(lines[1], sizeof(lines[1]), "GPU: %s", gles_enabled ? "OPENGL ES 2.0" : "SOFTWARE CPU (ORIG)");
-        snprintf(lines[2], sizeof(lines[2]), "3D RES: %s", gles_res_preset == 0 ? "ORIGINAL (240X320)" : "NATIVE");
+        snprintf(lines[2], sizeof(lines[2]), "3D RES: %s", res_names[(gles_res_preset >= 0 && gles_res_preset <= 3) ? gles_res_preset : 3]);
         snprintf(lines[3], sizeof(lines[3]), "3D SMOOTH: %s", gles_persp_fix ? "MODERN" : "ORIGINAL");
         snprintf(lines[4], sizeof(lines[4]), "FILTER: %s", gles_tex_linear ? "LINEAR" : "NEAREST");
         snprintf(lines[5], sizeof(lines[5]), "FULLSCREEN: %s", nga_fullscreen ? "ON" : "OFF");
@@ -4430,9 +4451,9 @@ static void nga_menu_adjust(Context *ctx, int dir) {
     if (nga_menu_tab == 0) {
         int is_custom = (nga_gfx_mode == 2);
         switch (item) {
-        case 0: nga_apply_gfx_mode(ctx, nga_gfx_mode + dir); saved = 1; break;
-        case 1: if (is_custom) { gles_enabled = !gles_enabled; saved = 1; } break;
-        case 2: if (is_custom) { nga_apply_resolution(ctx, gles_res_preset == 0 ? 3 : 0); saved = 1; } break;
+        case 0: nga_apply_gfx_mode(ctx, nga_gfx_mode + dir); nga_fast_cache_flush(); saved = 1; break;
+        case 1: if (is_custom) { gles_enabled = !gles_enabled; nga_fast_cache_flush(); saved = 1; } break;
+        case 2: if (is_custom) { nga_apply_resolution(ctx, (gles_res_preset + dir + 4) % 4); saved = 1; } break;
         case 3: if (is_custom) { gles_persp_fix = !gles_persp_fix; saved = 1; } break;
         case 4: if (is_custom) { nga_apply_filter(!gles_tex_linear); saved = 1; } break;
         case 5:
@@ -5956,43 +5977,658 @@ static void hle_vfunc_000D291C(Context *ctx) {
     hle_ret_lr(ctx);
 }
 
+/* =========================================================================
+ * Pre-resolved fast-path import handlers + L1-friendly host_lookup cache.
+ * Eliminates per-call getenv(), strcmp() chains, and L2-thrashing hash probes
+ * for hot soft-float, integer division, math, memory, and guest code dispatch.
+ * ========================================================================= */
+#define NGA_FAST_CACHE_BITS 11u
+#define NGA_FAST_CACHE_SIZE (1u << NGA_FAST_CACHE_BITS)
+#define NGA_FAST_CACHE_MASK (NGA_FAST_CACHE_SIZE - 1u)
+typedef struct {
+    uint32_t addr;
+    Code code;
+} NgaFastCacheEntry;
+static NgaFastCacheEntry nga_fast_cache[NGA_FAST_CACHE_SIZE];
+static unsigned nga_pump_counter;
+
+static void nga_fast_cache_flush(void) {
+    memset(nga_fast_cache, 0, sizeof(nga_fast_cache));
+}
+
+static inline uint32_t nga_fast_cache_idx(uint32_t address) {
+    return ((address >> 1) ^ (address >> 12)) & NGA_FAST_CACHE_MASK;
+}
+
+static inline void nga_fast_cache_put(uint32_t address, Code code) {
+    if (!address || !code) return;
+    uint32_t ci = nga_fast_cache_idx(address);
+    nga_fast_cache[ci].addr = address;
+    nga_fast_cache[ci].code = code;
+}
+
+static int nga_is_hooked_addr(uint32_t aligned) {
+    switch (aligned) {
+    case 0x000092D8u: case 0x000092F4u:
+    case 0x00019C6Cu: case 0x0001AC98u: case 0x00024640u:
+    case 0x000286C0u: case 0x0002ECE8u: case 0x000300FCu:
+    case 0x0003B8A4u: case 0x0003E168u: case 0x00046A40u:
+    case 0x00048E20u: case 0x0004F8DCu: case 0x000555BCu:
+    case 0x000560C0u: case 0x0007A514u: case 0x0007B0E8u:
+    case 0x0009B680u: case 0x0009B88Cu: case 0x0009B900u:
+    case 0x000BC2F0u: case 0x000CE418u: case 0x000D2800u:
+    case 0x000D293Cu:
+        return 1;
+    default:
+        return gles_is_nr_tri_fn(aligned);
+    }
+}
+
+static void fast_imp_nop(Context *ctx) { import_return(ctx); }
+static void fast_imp_ret0(Context *ctx) { ctx->r[0] = 0; import_return(ctx); }
+static void fast_imp_fadd(Context *ctx) {
+    union { float f; uint32_t u; } a, b;
+    a.u = ctx->r[0]; b.u = ctx->r[1];
+    a.f = a.f + b.f;
+    ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_fsub(Context *ctx) {
+    union { float f; uint32_t u; } a, b;
+    a.u = ctx->r[0]; b.u = ctx->r[1];
+    a.f = a.f - b.f;
+    ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_frsub(Context *ctx) {
+    union { float f; uint32_t u; } a, b;
+    a.u = ctx->r[0]; b.u = ctx->r[1];
+    a.f = b.f - a.f;
+    ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_fmul(Context *ctx) {
+    union { float f; uint32_t u; } a, b;
+    a.u = ctx->r[0]; b.u = ctx->r[1];
+    a.f = a.f * b.f;
+    ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_fdiv(Context *ctx) {
+    union { float f; uint32_t u; } a, b;
+    a.u = ctx->r[0]; b.u = ctx->r[1];
+    a.f = (b.f != 0.0f) ? (a.f / b.f) : 0.0f;
+    ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_fcmp(Context *ctx) {
+    union { float f; uint32_t u; } a, b;
+    a.u = ctx->r[0]; b.u = ctx->r[1];
+    if (UNLIKELY(isnan(a.f) || isnan(b.f))) {
+        ctx->n = 0; ctx->z = 0; ctx->c = 1; ctx->v = 1;
+    } else {
+        ctx->n = (a.f < b.f) ? 1 : 0;
+        ctx->z = (a.f == b.f) ? 1 : 0;
+        ctx->c = (a.f >= b.f) ? 1 : 0;
+        ctx->v = 0;
+    }
+    import_return(ctx);
+}
+static void fast_imp_frcmp(Context *ctx) {
+    union { float f; uint32_t u; } a, b;
+    a.u = ctx->r[1]; b.u = ctx->r[0];
+    if (UNLIKELY(isnan(a.f) || isnan(b.f))) {
+        ctx->n = 0; ctx->z = 0; ctx->c = 1; ctx->v = 1;
+    } else {
+        ctx->n = (a.f < b.f) ? 1 : 0;
+        ctx->z = (a.f == b.f) ? 1 : 0;
+        ctx->c = (a.f >= b.f) ? 1 : 0;
+        ctx->v = 0;
+    }
+    import_return(ctx);
+}
+static void fast_imp_dfp25(Context *ctx) {
+    if (UNLIKELY(ctx->r[14] == 0x0003DB3Cu || ctx->r[14] == 0x0007B504u)) {
+        static const ImportInfo dfp25_info = { 0, "dfpaeabi", 25, NULL };
+        hle_import(ctx, &dfp25_info);
+        import_return(ctx);
+        return;
+    }
+    union { float f; uint32_t u; } a;
+    a.u = ctx->r[0];
+    ctx->r[0] = (uint32_t)(int32_t)a.f;
+    import_return(ctx);
+}
+static void fast_imp_f2uiz(Context *ctx) {
+    union { float f; uint32_t u; } a;
+    a.u = ctx->r[0];
+    ctx->r[0] = (a.f >= 0.0f) ? (uint32_t)a.f : 0u;
+    import_return(ctx);
+}
+static void fast_imp_i2f(Context *ctx) {
+    union { float f; uint32_t u; } a;
+    a.f = (float)(int32_t)ctx->r[0];
+    ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_ui2f(Context *ctx) {
+    union { float f; uint32_t u; } a;
+    a.f = (float)(uint32_t)ctx->r[0];
+    ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_l2f(Context *ctx) {
+    union { float f; uint32_t u; } a;
+    int64_t v = (int64_t)(((uint64_t)ctx->r[1] << 32) | ctx->r[0]);
+    a.f = (float)v;
+    ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_f2d(Context *ctx) {
+    union { float f; uint32_t u; } a;
+    union { double d; uint64_t u; } r;
+    a.u = ctx->r[0];
+    r.d = (double)a.f;
+    ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+    import_return(ctx);
+}
+static void fast_imp_d2f(Context *ctx) {
+    union { double d; uint64_t u; } x;
+    union { float f; uint32_t u; } a;
+    x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+    a.f = (float)x.d;
+    ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_d2iz(Context *ctx) {
+    union { double d; uint64_t u; } x;
+    x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+    ctx->r[0] = (uint32_t)(int32_t)x.d;
+    import_return(ctx);
+}
+static void fast_imp_i2d(Context *ctx) {
+    union { double d; uint64_t u; } r;
+    r.d = (double)(int32_t)ctx->r[0];
+    ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+    import_return(ctx);
+}
+static void fast_imp_ui2d(Context *ctx) {
+    union { double d; uint64_t u; } r;
+    r.d = (double)ctx->r[0];
+    ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+    import_return(ctx);
+}
+static void fast_imp_dadd(Context *ctx) {
+    union { double d; uint64_t u; } x, y, r;
+    x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+    y.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+    r.d = x.d + y.d;
+    ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+    import_return(ctx);
+}
+static void fast_imp_dmul(Context *ctx) {
+    union { double d; uint64_t u; } x, y, r;
+    x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+    y.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+    r.d = x.d * y.d;
+    ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+    import_return(ctx);
+}
+static void fast_imp_dcmpeq(Context *ctx) {
+    union { double d; uint64_t u; } x, y;
+    x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+    y.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+    ctx->n = (x.d < y.d) ? 1 : 0;
+    ctx->z = (x.d == y.d) ? 1 : 0;
+    ctx->c = (x.d >= y.d) ? 1 : 0;
+    import_return(ctx);
+}
+static void fast_imp_dcmp(Context *ctx) {
+    union { double d; uint64_t u; } x, y;
+    x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+    y.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+    if (UNLIKELY(isnan(x.d) || isnan(y.d))) {
+        ctx->n = 0; ctx->z = 0; ctx->c = 1; ctx->v = 1;
+    } else {
+        ctx->n = (x.d < y.d) ? 1 : 0;
+        ctx->z = (x.d == y.d) ? 1 : 0;
+        ctx->c = (x.d >= y.d) ? 1 : 0;
+        ctx->v = 0;
+    }
+    import_return(ctx);
+}
+static void fast_imp_drcmp(Context *ctx) {
+    union { double d; uint64_t u; } x, y;
+    x.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+    y.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+    if (UNLIKELY(isnan(x.d) || isnan(y.d))) {
+        ctx->n = 0; ctx->z = 0; ctx->c = 1; ctx->v = 1;
+    } else {
+        ctx->n = (x.d < y.d) ? 1 : 0;
+        ctx->z = (x.d == y.d) ? 1 : 0;
+        ctx->c = (x.d >= y.d) ? 1 : 0;
+        ctx->v = 0;
+    }
+    import_return(ctx);
+}
+static void fast_imp_runtime10(Context *ctx) {
+    if (UNLIKELY(ctx->r[0] < 0x10000000u && ctx->r[1] >= 0x10000000u && ctx->r[1] < 0x30000000u)) {
+        hle_factory(ctx);
+    } else {
+        union { float f; uint32_t u; } a;
+        a.u = ctx->r[0];
+        ctx->r[0] = (uint32_t)(int32_t)a.f;
+    }
+    import_return(ctx);
+}
+static void fast_imp_runtime11(Context *ctx) {
+    if (nga_realtime_clock()) {
+        if (UNLIKELY(!nga_floor_patched)) {
+            nga_floor_patched = 1;
+            if (guest_read32(0x00059EECu) == 33333u) guest_write32(0x00059EECu, 500u);
+        }
+        if (ctx->r[14] == 0x00059D98u) SDL_DelayNS(200000ull);
+        hle_time_us = nga_guest_time_us();
+    } else {
+        hle_time_us += 16667;
+    }
+    ctx->r[0] = (uint32_t)hle_time_us;
+    ctx->r[1] = (uint32_t)(hle_time_us >> 32);
+    import_return(ctx);
+}
+static void fast_imp_alloc(Context *ctx) {
+    ctx->r[0] = hle_alloc((Harness *)ctx->user, ctx->r[0]);
+    import_return(ctx);
+}
+static void fast_imp_idivmod(Context *ctx) {
+    int32_t num = (int32_t)ctx->r[0], den = (int32_t)ctx->r[1];
+    int32_t q = 0, r = 0;
+    if (LIKELY(den != 0)) {
+        if (UNLIKELY(num == INT32_MIN && den == -1)) { q = INT32_MIN; r = 0; }
+        else { q = num / den; r = num % den; }
+    }
+    ctx->r[0] = (uint32_t)q;
+    ctx->r[1] = (uint32_t)r;
+    import_return(ctx);
+}
+static void fast_imp_uidivmod(Context *ctx) {
+    uint32_t num = ctx->r[0], den = ctx->r[1];
+    ctx->r[0] = LIKELY(den != 0) ? (num / den) : 0u;
+    ctx->r[1] = LIKELY(den != 0) ? (num % den) : 0u;
+    import_return(ctx);
+}
+static void fast_imp_ldivmod(Context *ctx) {
+    int64_t num = (int64_t)(((uint64_t)ctx->r[1] << 32) | ctx->r[0]);
+    int64_t den = (int64_t)(((uint64_t)ctx->r[3] << 32) | ctx->r[2]);
+    int64_t q = 0, r = 0;
+    if (LIKELY(den != 0)) {
+        if (UNLIKELY(num == INT64_MIN && den == -1)) { q = INT64_MIN; r = 0; }
+        else { q = num / den; r = num % den; }
+    }
+    ctx->r[0] = (uint32_t)(uint64_t)q; ctx->r[1] = (uint32_t)((uint64_t)q >> 32);
+    ctx->r[2] = (uint32_t)(uint64_t)r; ctx->r[3] = (uint32_t)((uint64_t)r >> 32);
+    import_return(ctx);
+}
+static void fast_imp_memclr(Context *ctx) {
+    uint32_t dst = ctx->r[0], count = ctx->r[1];
+    while (count > 0) {
+        uint32_t doff = dst & (PAGE_SIZE - 1u);
+        uint32_t chunk = PAGE_SIZE - doff;
+        if (chunk > count) chunk = count;
+        memset(page_for(dst, 1) + doff, 0, chunk);
+        dst += chunk; count -= chunk;
+    }
+    import_return(ctx);
+}
+static void fast_imp_memcpy(Context *ctx) {
+    uint32_t dst = ctx->r[0], src = ctx->r[1], count = ctx->r[2];
+    while (count > 0) {
+        uint32_t doff = dst & (PAGE_SIZE - 1u), soff = src & (PAGE_SIZE - 1u);
+        uint32_t chunk = PAGE_SIZE - (doff > soff ? doff : soff);
+        if (chunk > count) chunk = count;
+        memcpy(page_for(dst, 1) + doff, page_for(src, 0) + soff, chunk);
+        dst += chunk; src += chunk; count -= chunk;
+    }
+    import_return(ctx);
+}
+static void fast_imp_memmove(Context *ctx) {
+    uint32_t dst = ctx->r[0], src = ctx->r[1], count = ctx->r[2];
+    if (src < dst && src + count > dst) {
+        for (uint32_t i = count; i-- > 0;) host_write8(ctx, dst + i, host_read8(ctx, src + i));
+    } else {
+        while (count > 0) {
+            uint32_t doff = dst & (PAGE_SIZE - 1u), soff = src & (PAGE_SIZE - 1u);
+            uint32_t chunk = PAGE_SIZE - (doff > soff ? doff : soff);
+            if (chunk > count) chunk = count;
+            memcpy(page_for(dst, 1) + doff, page_for(src, 0) + soff, chunk);
+            dst += chunk; src += chunk; count -= chunk;
+        }
+    }
+    import_return(ctx);
+}
+static void fast_imp_memset_fill(Context *ctx) {
+    if (gles_ready && gles_enabled && ctx->r[14] == 0x0007B174u) {
+        import_return(ctx);
+        return;
+    }
+    uint32_t dst = ctx->r[0], count = ctx->r[1];
+    uint8_t value = (uint8_t)ctx->r[2];
+    while (count > 0) {
+        uint32_t doff = dst & (PAGE_SIZE - 1u);
+        uint32_t chunk = PAGE_SIZE - doff;
+        if (chunk > count) chunk = count;
+        memset(page_for(dst, 1) + doff, value, chunk);
+        dst += chunk; count -= chunk;
+    }
+    import_return(ctx);
+}
+static void fast_imp_floorf(Context *ctx) {
+    union { float f; uint32_t u; } a;
+    a.u = ctx->r[0]; a.f = floorf(a.f); ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_tanf(Context *ctx) {
+    union { float f; uint32_t u; } a;
+    a.u = ctx->r[0]; a.f = tanf(a.f); ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_atanf(Context *ctx) {
+    union { float f; uint32_t u; } a;
+    a.u = ctx->r[0]; a.f = atanf(a.f); ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_acosf(Context *ctx) {
+    union { float f; uint32_t u; } a;
+    a.u = ctx->r[0]; a.f = acosf(a.f); ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_atan2(Context *ctx) {
+    union { double d; uint64_t u; } x, y, r;
+    x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+    y.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+    r.d = atan2(x.d, y.d);
+    ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+    import_return(ctx);
+}
+static void fast_imp_atan2f(Context *ctx) {
+    union { float f; uint32_t u; } a, b, out;
+    a.u = ctx->r[0]; b.u = ctx->r[1];
+    out.f = atan2f(a.f, b.f);
+    ctx->r[0] = out.u;
+    import_return(ctx);
+}
+static void fast_imp_cosf(Context *ctx) {
+    union { float f; uint32_t u; } a;
+    a.u = ctx->r[0]; a.f = cosf(a.f); ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_fabsf(Context *ctx) {
+    union { float f; uint32_t u; } a;
+    a.u = ctx->r[0]; a.f = fabsf(a.f); ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_fabs(Context *ctx) {
+    union { double d; uint64_t u; } x, r;
+    x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+    r.d = fabs(x.d);
+    ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+    import_return(ctx);
+}
+static void fast_imp_fmod(Context *ctx) {
+    union { double d; uint64_t u; } x, y, r;
+    x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+    y.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+    r.d = y.d != 0.0 ? fmod(x.d, y.d) : 0.0;
+    ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+    import_return(ctx);
+}
+static void fast_imp_fmodf(Context *ctx) {
+    union { float f; uint32_t u; } a, b;
+    a.u = ctx->r[0]; b.u = ctx->r[1];
+    a.f = b.f != 0.0f ? fmodf(a.f, b.f) : 0.0f;
+    ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_pow(Context *ctx) {
+    union { double d; uint64_t u; } x, y, r;
+    x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+    y.u = ((uint64_t)ctx->r[3] << 32) | ctx->r[2];
+    r.d = pow(x.d, y.d);
+    ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+    import_return(ctx);
+}
+static void fast_imp_sin(Context *ctx) {
+    union { double d; uint64_t u; } x, r;
+    x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+    r.d = sin(x.d);
+    ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+    import_return(ctx);
+}
+static void fast_imp_sinf(Context *ctx) {
+    union { float f; uint32_t u; } a;
+    a.u = ctx->r[0]; a.f = sinf(a.f); ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_sqrt(Context *ctx) {
+    union { double d; uint64_t u; } x, r;
+    x.u = ((uint64_t)ctx->r[1] << 32) | ctx->r[0];
+    r.d = x.d >= 0.0 ? sqrt(x.d) : 0.0;
+    ctx->r[0] = (uint32_t)r.u; ctx->r[1] = (uint32_t)(r.u >> 32);
+    import_return(ctx);
+}
+static void fast_imp_sqrtf(Context *ctx) {
+    union { float f; uint32_t u; } a;
+    a.u = ctx->r[0]; a.f = sqrtf(a.f); ctx->r[0] = a.u;
+    import_return(ctx);
+}
+static void fast_imp_rand(Context *ctx) {
+    ctx->r[0] = (uint32_t)(rand() & 0x7fffffff);
+    import_return(ctx);
+}
+static void fast_imp_toupper(Context *ctx) {
+    int c = (int)(ctx->r[0] & 0xff);
+    if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+    ctx->r[0] = (uint32_t)c;
+    import_return(ctx);
+}
+
+static void resolve_fast_import(ImportInfo *imp) {
+    static int env_inited = 0, libm_tr = 0, tr_450 = 0, tr_986 = 0, tr_152 = 0;
+    if (!env_inited) {
+        env_inited = 1;
+        libm_tr = getenv("HLE_LIBM_TRACE") != NULL;
+        tr_450 = getenv("HLE_450_TRACE") != NULL;
+        tr_986 = getenv("HLE_986_TRACE") != NULL;
+        tr_152 = getenv("HLE_152_TRACE") != NULL;
+    }
+    imp->fast_code = NULL;
+    const char *dll = imp->dll;
+    uint32_t ord = imp->ordinal;
+    if (!strcmp(dll, "dfpaeabi")) {
+        switch (ord) {
+        case 1:  imp->fast_code = fast_imp_dcmpeq; break;
+        case 2:  imp->fast_code = fast_imp_dcmp; break;
+        case 3:  imp->fast_code = fast_imp_drcmp; break;
+        case 4:
+        case 5:  imp->fast_code = fast_imp_fcmp; break;
+        case 6:  imp->fast_code = fast_imp_frcmp; break;
+        case 7:  imp->fast_code = fast_imp_d2f; break;
+        case 8:  imp->fast_code = fast_imp_d2iz; break;
+        case 12: imp->fast_code = fast_imp_dadd; break;
+        case 20: imp->fast_code = fast_imp_dmul; break;
+        case 24: imp->fast_code = fast_imp_f2d; break;
+        case 25: imp->fast_code = fast_imp_dfp25; break;
+        case 27: imp->fast_code = fast_imp_f2uiz; break;
+        case 29: imp->fast_code = fast_imp_fadd; break;
+        case 36: imp->fast_code = fast_imp_fdiv; break;
+        case 37: imp->fast_code = fast_imp_fmul; break;
+        case 39: imp->fast_code = fast_imp_frsub; break;
+        case 40: imp->fast_code = fast_imp_fsub; break;
+        case 41: imp->fast_code = fast_imp_i2d; break;
+        case 42:
+        case 46: imp->fast_code = fast_imp_i2f; break;
+        case 48: imp->fast_code = fast_imp_l2f; break;
+        default: break;
+        }
+    } else if (!strcmp(dll, "runtime")) {
+        switch (ord) {
+        case 9:  imp->fast_code = fast_imp_ret0; break;
+        case 10: imp->fast_code = fast_imp_runtime10; break;
+        case 11: imp->fast_code = fast_imp_runtime11; break;
+        case 12: imp->fast_code = fast_imp_fadd; break;
+        default: break;
+        }
+    } else if (!strcmp(dll, "ngiutil")) {
+        switch (ord) {
+        case 13: imp->fast_code = fast_imp_fdiv; break;
+        case 14: imp->fast_code = fast_imp_fmul; break;
+        case 17: imp->fast_code = fast_imp_frsub; break;
+        default: break;
+        }
+    } else if (!strcmp(dll, "ArenaEnv")) {
+        switch (ord) {
+        case 1: imp->fast_code = fast_imp_fcmp; break;
+        case 2: imp->fast_code = fast_imp_fsub; break;
+        default: break;
+        }
+    } else if (!strcmp(dll, "drtaeabi")) {
+        switch (ord) {
+        case 135: imp->fast_code = fast_imp_idivmod; break;
+        case 139:
+        case 177: imp->fast_code = fast_imp_ldivmod; break;
+        case 143: imp->fast_code = fast_imp_memclr; break;
+        case 144: imp->fast_code = fast_imp_nop; break;
+        case 146:
+        case 147: imp->fast_code = fast_imp_memcpy; break;
+        case 149: if (!tr_152) imp->fast_code = fast_imp_memmove; break;
+        case 152: if (!tr_152) imp->fast_code = fast_imp_memset_fill; break;
+        case 155: imp->fast_code = fast_imp_uidivmod; break;
+        case 167: imp->fast_code = fast_imp_memmove; break;
+        default: break;
+        }
+    } else if (!strcmp(dll, "drtrvct2_2")) {
+        if (ord == 28) imp->fast_code = hle_switch8;
+    } else if (!strcmp(dll, "libstdcpp")) {
+        switch (ord) {
+        case 450: if (!tr_450) imp->fast_code = fast_imp_i2d; break;
+        case 453: imp->fast_code = fast_imp_i2f; break;
+        case 986: if (!tr_986) imp->fast_code = fast_imp_ui2d; break;
+        case 988: imp->fast_code = fast_imp_ui2f; break;
+        case 990:
+        case 992: imp->fast_code = fast_imp_alloc; break;
+        default: break;
+        }
+    } else if (!strcmp(dll, "libm")) {
+        switch (ord) {
+        case 4:   if (!libm_tr) imp->fast_code = fast_imp_fabs; break;
+        case 23:  imp->fast_code = fast_imp_acosf; break;
+        case 31:  imp->fast_code = fast_imp_atan2; break;
+        case 32:  imp->fast_code = fast_imp_atan2f; break;
+        case 33:  imp->fast_code = fast_imp_atanf; break;
+        case 44:  imp->fast_code = fast_imp_cosf; break;
+        case 59:  imp->fast_code = fast_imp_fabsf; break;
+        case 67:  imp->fast_code = fast_imp_floorf; break;
+        case 75:  imp->fast_code = fast_imp_fmod; break;
+        case 76:  imp->fast_code = fast_imp_fmodf; break;
+        case 122: if (!libm_tr) imp->fast_code = fast_imp_pow; break;
+        case 141: imp->fast_code = fast_imp_sin; break;
+        case 142: imp->fast_code = fast_imp_sinf; break;
+        case 145: imp->fast_code = fast_imp_sqrt; break;
+        case 146: imp->fast_code = fast_imp_sqrtf; break;
+        case 148: imp->fast_code = fast_imp_tanf; break;
+        default: break;
+        }
+    } else if (!strcmp(dll, "libc")) {
+        switch (ord) {
+        case 72:  imp->fast_code = fast_imp_floorf; break;
+        case 270: imp->fast_code = fast_imp_rand; break;
+        case 397: imp->fast_code = fast_imp_tanf; break;
+        case 402: imp->fast_code = fast_imp_toupper; break;
+        default: break;
+        }
+    } else if (!strcmp(dll, "libpthread")) {
+        if (ord == 1) imp->fast_code = fast_imp_ret0;
+    }
+}
+
 static Code host_lookup(Context *ctx, uint32_t address) {
     Harness *harness = (Harness *)ctx->user;
+    static int fast_inited = 0, perf_tr = 0, nr_tr = 0, ev_tr = 0, lookup_tr = 0;
+    static int throw_tr = 0, loopimp_tr = 0;
+    if (UNLIKELY(!fast_inited)) {
+        fast_inited = 1;
+        perf_tr = getenv("NGA_PERF_TRACE") != NULL;
+        nr_tr = getenv("NGA_NR_TRACE") != NULL;
+        ev_tr = getenv("NGA_EVENT_TRACE") != NULL;
+        lookup_tr = nga_any_lookup_trace();
+        throw_tr = getenv("HLE_THROW_TRACE") != NULL;
+        loopimp_tr = getenv("HLE_LOOPIMP_TRACE") != NULL;
+    }
+    int fast_ok = !lookup_tr && !perf_tr && !nr_tr && !throw_tr && !loopimp_tr &&
+                  harness->hle && !harness->trace_imports && !harness->stop_on_import;
+
+    if (UNLIKELY(ctx->r[14] == 0x000328F4u)) {
+        /* Repurposed MI_MAIN_NGAGE (cmd=47) in Main Menu & Pause Menu -> open Port Settings overlay. */
+        nga_menu_open = 1;
+        ctx->r[0] = 0u;
+        return hle_ret_lr;
+    }
+    if (LIKELY(fast_ok)) {
+        uint32_t ci = nga_fast_cache_idx(address);
+        NgaFastCacheEntry *ce = &nga_fast_cache[ci];
+        if (LIKELY(ce->addr == address && ce->code != NULL)) {
+            if (UNLIKELY((++nga_pump_counter & 65535u) == 0u)) nga_pump(ctx);
+            return ce->code;
+        }
+    }
+
     uint32_t aligned = address & ~1u;
-    if (aligned < STUB_BASE) {
+    if (UNLIKELY(!fast_ok) && aligned < STUB_BASE) {
         NgaPcTrace *pe = &nga_pc_ring[nga_pc_ring_idx++ & 63u];
         pe->pc = address;
         pe->lr = ctx->r[14];
         pe->r0 = ctx->r[0];
         pe->r1 = ctx->r[1];
     }
-    {
-        static int perf_tr = -1;
-        if (perf_tr < 0) perf_tr = getenv("NGA_PERF_TRACE") != NULL;
-        if (perf_tr) {
-            static uint64_t p_nr = 0, p_t0 = 0;
-            static uint32_t p_ticks = 0;
-            static double p_dt_sum = 0.0;
-            if (aligned == 0x00083A68u) p_nr++;
-            if (aligned == 0x1AC98u) {
-                union { float f; uint32_t u; } dtu;
-                dtu.u = ctx->r[1];
-                p_dt_sum += (double)dtu.f;
+    if (LIKELY(fast_ok)) {
+        if (aligned >= STUB_BASE && aligned < STUB_BASE + (uint32_t)harness->import_count * STUB_STRIDE) {
+            int idx = (int)((aligned - STUB_BASE) / STUB_STRIDE);
+            Code fc = harness->imports[idx].fast_code;
+            if (LIKELY(fc != NULL)) {
+                nga_fast_cache_put(address, fc);
+                return fc;
             }
-            if (aligned == 0x0003E168u) {
-                p_ticks++;
-                if (p_ticks == 1) fprintf(stderr, "PERF tick=1\n");
-                if ((p_ticks % 25) == 0) {
-                    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-                    uint64_t now = (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000ull);
-                    if (p_t0) fprintf(stderr, "PERF tick=%u ms_per_25=%llu (%.1f fps) sim_ms=%.1f (%.2fx) nr_calls=%llu\n",
-                        p_ticks, (unsigned long long)(now - p_t0), (now > p_t0) ? 25000.0 / (now - p_t0) : 0.0,
-                        p_dt_sum * 1000.0, (now > p_t0) ? (p_dt_sum * 1000.0) / (double)(now - p_t0) : 0.0,
-                        (unsigned long long)p_nr);
-                    p_t0 = now;
-                    p_nr = 0;
-                    p_dt_sum = 0.0;
-                }
+            harness->current_import = idx;
+            return import_stub;
+        }
+        if (aligned >= HLE_CALL_BASE && aligned < HLE_CALL_BASE + HLE_MAX_CALLS * HLE_CALL_STRIDE) {
+            hle_current = (int)((aligned - HLE_CALL_BASE) / HLE_CALL_STRIDE);
+            return hle_callback;
+        }
+    }
+    if (UNLIKELY(perf_tr)) {
+        static uint64_t p_nr = 0, p_t0 = 0;
+        static uint32_t p_ticks = 0;
+        static double p_dt_sum = 0.0;
+        if (aligned == 0x00083A68u) p_nr++;
+        if (aligned == 0x1AC98u) {
+            union { float f; uint32_t u; } dtu;
+            dtu.u = ctx->r[1];
+            p_dt_sum += (double)dtu.f;
+        }
+        if (aligned == 0x0003E168u) {
+            p_ticks++;
+            if (p_ticks == 1) fprintf(stderr, "PERF tick=1\n");
+            if ((p_ticks % 25) == 0) {
+                struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+                uint64_t now = (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000ull);
+                if (p_t0) fprintf(stderr, "PERF tick=%u ms_per_25=%llu (%.1f fps) sim_ms=%.1f (%.2fx) nr_calls=%llu\n",
+                    p_ticks, (unsigned long long)(now - p_t0), (now > p_t0) ? 25000.0 / (now - p_t0) : 0.0,
+                    p_dt_sum * 1000.0, (now > p_t0) ? (p_dt_sum * 1000.0) / (double)(now - p_t0) : 0.0,
+                    (unsigned long long)p_nr);
+                p_t0 = now;
+                p_nr = 0;
+                p_dt_sum = 0.0;
             }
         }
     }
@@ -6012,12 +6648,6 @@ static Code host_lookup(Context *ctx, uint32_t address) {
             if (down) { fprintf(stderr, "test_key DOWN 0x%08X at tick %d\n", tk, kt); nga_send_key(ctx, tk, 1); }
             if (up)   { fprintf(stderr, "test_key UP 0x%08X at tick %d\n", tk, kt); nga_send_key(ctx, tk, 0); }
         }
-    }
-    if (ctx->r[14] == 0x000328F4u) {
-        /* Repurposed MI_MAIN_NGAGE (cmd=47) in Main Menu & Pause Menu -> open Port Settings overlay. */
-        nga_menu_open = 1;
-        ctx->r[0] = 0u;
-        return hle_ret_lr;
     }
     if (aligned == 0x3B8A4u) { hle_load_scene = ctx->r[0]; hle_pump_total = 0; }
     if (aligned == 0x0003E168u) {
@@ -6372,6 +7002,7 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         }
     }
     if (gles_ready && gles_enabled && gles_is_nr_tri_fn(aligned)) {
+        if (LIKELY(fast_ok)) nga_fast_cache_put(address, gles_nr_trampoline);
         return gles_nr_trampoline;
     }
     if (aligned == 0x000BC2F0u) {
@@ -6384,7 +7015,7 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         dtu.u = ctx->r[1];
         nga_last_dt = dtu.f;
         nga_frame_count++;
-        if (getenv("NGA_EVENT_TRACE")) {
+        if (UNLIKELY(ev_tr)) {
             uint32_t app = ctx->r[0];
             uint32_t gfm = (app >= 0x20000000u && app < 0x30000000u) ? guest_read32(app + 0x270u) : 0u;
             uint32_t settings = (app >= 0x20000000u && app < 0x30000000u) ? guest_read32(app + 0x3DCu) : 0u;
@@ -6547,7 +7178,7 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         }
     }
     }
-    { static unsigned n = 0; if ((++n & 1023) == 0) nga_pump(ctx); }
+    if (UNLIKELY((++nga_pump_counter & 65535u) == 0u)) nga_pump(ctx);
     if (aligned == 0x000092D8u) {
         ctx->r[12] += 1u;
         ctx->r[15] = 0x000092DCu;
@@ -6564,29 +7195,36 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         aligned = 0x000092F8u;
         address = 0x000092F8u;
     }
-    static struct { uint32_t addr; Code code; } entry_ht[262144];
+    static struct { uint32_t addr; Code code; } entry_ht[131072];
     static int ht_ready = 0;
-    if (!ht_ready) {
+    if (UNLIKELY(!ht_ready)) {
         ht_ready = 1;
         for (uint32_t i = 0; i < recomp_entry_count; i++) {
-            uint32_t h = (recomp_entries[i].address * 2654435761u) >> 14;
-            while (entry_ht[h & 262143u].code) h++;
-            entry_ht[h & 262143u].addr = recomp_entries[i].address;
-            entry_ht[h & 262143u].code = recomp_entries[i].code;
+            uint32_t h = (recomp_entries[i].address * 2654435761u) >> 15;
+            while (entry_ht[h & 131071u].code) h++;
+            entry_ht[h & 131071u].addr = recomp_entries[i].address;
+            entry_ht[h & 131071u].code = recomp_entries[i].code;
         }
         for (uint32_t i = 0; i < nr_recomp_entry_count; i++) {
-            uint32_t h = (nr_recomp_entries[i].address * 2654435761u) >> 14;
-            while (entry_ht[h & 262143u].code) h++;
-            entry_ht[h & 262143u].addr = nr_recomp_entries[i].address;
-            entry_ht[h & 262143u].code = nr_recomp_entries[i].code;
+            uint32_t h = (nr_recomp_entries[i].address * 2654435761u) >> 15;
+            while (entry_ht[h & 131071u].code) h++;
+            entry_ht[h & 131071u].addr = nr_recomp_entries[i].address;
+            entry_ht[h & 131071u].code = nr_recomp_entries[i].code;
         }
     }
-    if (!getenv("NGA_NR_TRACE")) {
-        uint32_t h = (address * 2654435761u) >> 14;
+    if (LIKELY(!nr_tr)) {
+        uint32_t h = (address * 2654435761u) >> 15;
         for (;;) {
-            uint32_t a = entry_ht[h & 262143u].addr;
-            if (a == address) return entry_ht[h & 262143u].code;
-            if (!entry_ht[h & 262143u].code) break;
+            uint32_t idx = h & 131071u;
+            uint32_t a = entry_ht[idx].addr;
+            if (a == address) {
+                Code c = entry_ht[idx].code;
+                if (LIKELY(fast_ok) && !nga_is_hooked_addr(aligned)) {
+                    nga_fast_cache_put(address, c);
+                }
+                return c;
+            }
+            if (!entry_ht[idx].code) break;
             h++;
         }
     } else {
@@ -6714,6 +7352,7 @@ static void load_imports(Harness *harness, const char *path) {
             import->address = address;
             import->ordinal = ordinal;
             snprintf(import->dll, sizeof(import->dll), "%s", dll);
+            resolve_fast_import(import);
         }
     }
     fclose(file);
