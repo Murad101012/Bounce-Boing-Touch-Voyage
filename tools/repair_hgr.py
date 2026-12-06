@@ -1510,6 +1510,65 @@ def repair_prim_inbounds_faces(buf: bytearray, raw: bytes, pos_data_off: int, id
             for u, v in need_dir:
                 need_by_u[u].add(v)
 
+    # Pass 5: 2-index boundary-closing repair for triangles with 0 matched opposite edges
+    # whose 4-byte burst hit 2 indices (either already partially edited or creating a huge
+    # >2x edge stretch). Checks all 3 edge pairs and requires <= 2 changed indices (0 clean FPs).
+    for ti in range(len(tris)):
+        t = tris[ti]
+        a, b, c = t
+        cur_valid = (a < vtx and b < vtx and c < vtx and a != b and b != c and c != a)
+        cur_m = sum(1 for u, v in ((a, b), (b, c), (c, a)) if dir_e[(v, u)] > 0) if cur_valid else 0
+        if cur_m > 0:
+            continue
+        ra, rb, rc = struct.unpack_from("<HHH", raw, idx_off + ti * 6)
+        was_edited = (ra, rb, rc) != (a, b, c)
+        cur_me = max(math.dist(vs[a], vs[b]), math.dist(vs[b], vs[c]), math.dist(vs[c], vs[a])) if cur_valid else 99999.0
+        if not was_edited and cur_me < max(med * 3.5, 3000.0):
+            continue
+        # Temporarily remove this triangle's edges
+        if cur_valid:
+            dir_e[(a, b)] -= 1; dir_e[(b, c)] -= 1; dir_e[(c, a)] -= 1
+        cands = [
+            [v for v in range(vtx) if bytes_can_corrupt_to(struct.pack("<H", v), struct.pack("<H", x))]
+            for x in (ra, rb, rc)
+        ]
+        best = None
+        for keep in range(3):
+            kv = (ra, rb, rc)[keep]
+            if kv >= vtx:
+                continue
+            s1 = (keep + 1) % 3
+            s2 = (keep + 2) % 3
+            for v1 in cands[s1]:
+                if v1 == kv:
+                    continue
+                for v2 in cands[s2]:
+                    if v2 == kv or v2 == v1:
+                        continue
+                    nt = [0, 0, 0]; nt[keep] = kv; nt[s1] = v1; nt[s2] = v2
+                    e0, e1, e2 = (nt[0], nt[1]), (nt[1], nt[2]), (nt[2], nt[0])
+                    if dir_e[e0] > 0 or dir_e[e1] > 0 or dir_e[e2] > 0:
+                        continue
+                    m = sum(1 for u, v in (e0, e1, e2) if dir_e[(v, u)] > 0 and dir_e[(u, v)] == 0)
+                    if m < 2:
+                        continue
+                    me = max(math.dist(vs[nt[0]], vs[nt[1]]), math.dist(vs[nt[1]], vs[nt[2]]), math.dist(vs[nt[2]], vs[nt[0]]))
+                    if (was_edited and me <= max(cur_me * 1.15, 2800.0)) or (not was_edited and me < cur_me * 0.50):
+                        sc = (m, -me)
+                        if best is None or sc > best[0]:
+                            best = (sc, nt)
+        if cur_valid:
+            dir_e[(a, b)] += 1; dir_e[(b, c)] += 1; dir_e[(c, a)] += 1
+        if best is not None:
+            _, nt = best
+            if nt != t:
+                for s in range(3):
+                    if nt[s] != t[s]:
+                        write_slot(ti, s, nt[s], "tri_burst2")
+                        fixed += 1
+                tris[ti] = nt
+                dir_e, undir_e, enrm, ex, med, p90 = rebuild_stats()
+
     return fixed
 
 
