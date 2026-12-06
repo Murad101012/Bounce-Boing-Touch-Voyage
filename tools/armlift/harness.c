@@ -3503,7 +3503,7 @@ static void nga_speed_cap_trampoline(Context *ctx) {
     int scaled = 0;
     int is_game_tick = (orig_fn == 0x000286C0u && ball >= HEAP_BASE && ball < HEAP_BASE + HEAP_SIZE);
     int track_jump = (is_game_tick && nga_cheat_jump_mult > 10);
-    int track_touch_move = (is_game_tick && nga_touch_moving);
+    int track_touch_move = (is_game_tick && nga_touch_moving && guest_read32(a0 + 0x110u) <= 1u);
     float fx0 = track_touch_move ? nga_read_f32(ball + 0xF8u) : 0.0f;
     float fz0 = track_touch_move ? nga_read_f32(ball + 0x100u) : 0.0f;
     float vy0 = track_jump ? nga_read_f32(ball + 0x3Cu) : 0.0f;
@@ -4593,15 +4593,36 @@ static void nga_touch_pulse_key(Context *ctx, uint32_t bit, uint64_t dur_ms) {
     nga_send_key(ctx, bit, 1);
 }
 
+static uint32_t nga_get_game_mode(void) {
+    uint32_t app = guest_read32(0x00400058u);
+    if (app < HEAP_BASE || app >= HEAP_BASE + HEAP_SIZE) return 0u;
+    uint32_t gfm = guest_read32(app + 0x270u);
+    if (gfm < HEAP_BASE || gfm >= HEAP_BASE + HEAP_SIZE) return 0u;
+    uint32_t game_sc = guest_read32(gfm + 0x13Cu);
+    if (game_sc < HEAP_BASE || game_sc >= HEAP_BASE + HEAP_SIZE) return 0u;
+    return guest_read32(game_sc + 0x110u);
+}
+
 static void nga_touch_apply_masks(Context *ctx) {
     static uint32_t sent_mask = 0u;
 
     uint32_t want = 0u;
     if (nga_touch_moving) {
-        /* Hold Forward so Game::vfunc_3 computes the exact camera-forward force
-           magnitude, which nga_speed_cap_trampoline then redirects along the true
-           2D analog drag/stick/gyro vector without rotating the camera! */
-        want |= 0x00020000u;
+        uint32_t gmode = nga_in_gameplay() ? nga_get_game_mode() : 0u;
+        if (gmode > 1u) {
+            /* In scripted/cannon/rocket/wheel modes (Game+0x110 > 1), send true 4-way
+               directional keys from the 2D analog vector so aiming up/down/left/right
+               works properly instead of always pulsing Up. */
+            if (nga_touch_ay > 0.30f) want |= 0x00020000u;
+            else if (nga_touch_ay < -0.30f) want |= 0x00040000u;
+            if (nga_touch_ax < -0.30f) want |= 0x00080000u;
+            else if (nga_touch_ax > 0.30f) want |= 0x00100000u;
+        } else {
+            /* Hold Forward so Game::vfunc_3 computes the exact camera-forward force
+               magnitude, which nga_speed_cap_trampoline then redirects along the true
+               2D analog drag/stick/gyro vector without rotating the camera! */
+            want |= 0x00020000u;
+        }
     }
     /* Rotation (zone 1/2/5) works simultaneously with movement in all touch modes:
        in TOUCH DRAG (0), a single finger dragging only moves (zone 0), while a
