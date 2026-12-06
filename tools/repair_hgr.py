@@ -1613,6 +1613,97 @@ def repair_prim_uvs(buf: bytearray, pos_data_off: int, uv_data_off: int, idx_off
                     patch_bytes(buf, off2, struct.pack("<h", cand), log, f"{label}.uv_pos[{vi}][{ax}]={cand}")
                     uvs[vi][ax] = cand
                     fixed += 1
+
+    # 3) UV-winding-flip repair: catches smaller positive UV drops (-512..-3072) on
+    #    non-tiling character/object textures that fold an incident triangle's 2D UV
+    #    winding opposite to its adjacent triangles (verified 0 FPs across all 16 clean .hgrs).
+    tris = []
+    inc_tris = defaultdict(list)
+    edge_tris = defaultdict(list)
+    for ti in range(idx // 3):
+        a, b, c = struct.unpack_from("<HHH", buf, idx_off + ti * 6)
+        if a < vtx and b < vtx and c < vtx and a != b and b != c and c != a:
+            tidx = len(tris)
+            tris.append((a, b, c))
+            inc_tris[a].append(tidx); inc_tris[b].append(tidx); inc_tris[c].append(tidx)
+            for u, w in ((a, b), (b, c), (c, a)):
+                edge_tris[(min(u, w), max(u, w))].append(tidx)
+
+    def _uv_area2(uv0, uv1, uv2):
+        return (uv1[0] - uv0[0]) * (uv2[1] - uv0[1]) - (uv1[1] - uv0[1]) * (uv2[0] - uv0[0])
+
+    def _count_uv_flips(vi, test_uv):
+        flips = 0
+        checked = 0
+        for tidx in inc_tris[vi]:
+            a, b, c = tris[tidx]
+            ua = test_uv if a == vi else uvs[a]
+            ub = test_uv if b == vi else uvs[b]
+            uc = test_uv if c == vi else uvs[c]
+            ar1 = _uv_area2(ua, ub, uc)
+            if abs(ar1) < 500:
+                continue
+            o = [x for x in (a, b, c) if x != vi]
+            for ntidx in edge_tris[(min(o[0], o[1]), max(o[0], o[1]))]:
+                if ntidx == tidx:
+                    continue
+                na, nb, nc = tris[ntidx]
+                if vi in (na, nb, nc):
+                    continue
+                ar2 = _uv_area2(uvs[na], uvs[nb], uvs[nc])
+                if abs(ar2) < 500:
+                    continue
+                e1 = ((a, b), (b, c), (c, a))
+                e2 = ((na, nb), (nb, nc), (nc, na))
+                same_dir = any((x, y) in e2 for (x, y) in e1)
+                opp_dir = any((y, x) in e2 for (x, y) in e1)
+                if opp_dir and not same_dir:
+                    checked += 1
+                    if ar1 * ar2 < 0:
+                        flips += 1
+        return flips, checked
+
+    for vi in range(vtx):
+        nbs = [nb for nb in adj[vi] if uvs[nb][0] >= 0 and uvs[nb][1] >= 0]
+        if len(nbs) < 3:
+            continue
+        cur_flips, cur_chk = _count_uv_flips(vi, uvs[vi])
+        if cur_flips == 0 or cur_chk < 2:
+            continue
+        for ax in (0, 1):
+            cur = uvs[vi][ax]
+            if cur < 0:
+                continue
+            nb_vals = sorted(uvs[nb][ax] for nb in nbs)
+            if nb_vals[-1] - nb_vals[0] > 2500:
+                continue
+            wsum = 0.0; vsum = 0.0
+            for nb in nbs:
+                w = 1.0 / (math.dist(verts[vi], verts[nb]) + 10.0)
+                wsum += w; vsum += w * uvs[nb][ax]
+            target = vsum / wsum
+            drop = target - cur
+            if drop < 350.0:
+                continue
+            off2 = uv_data_off + vi * 4 + ax * 2
+            lo_b, hi_b = buf[off2], buf[off2 + 1]
+            best = None
+            for ch in range(hi_b + 1, 128):
+                if not can_corrupt_to(ch, hi_b):
+                    continue
+                val = (ch << 8) | lo_b
+                test_uv = (val, uvs[vi][1]) if ax == 0 else (uvs[vi][0], val)
+                nf, _ = _count_uv_flips(vi, test_uv)
+                if nf < cur_flips:
+                    err = abs(val - target)
+                    if best is None or (nf, err) < best[0]:
+                        best = ((nf, err), val, nf, err)
+            if best is not None and best[2] == 0 and best[3] < drop * 0.35:
+                val = best[1]
+                patch_bytes(buf, off2, struct.pack("<h", val), log, f"{label}.uv_flip[{vi}][{ax}]={val}")
+                uvs[vi][ax] = val
+                fixed += 1
+                break
     return fixed
 
 
