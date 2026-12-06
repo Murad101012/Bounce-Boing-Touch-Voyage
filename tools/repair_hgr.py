@@ -973,6 +973,7 @@ def repair_mesh_seam_twins(buf: bytearray, raw: bytes, mesh_prim_links: list,
                             key = (pj, vj)
                             cand_shared[key] += 1
                             cand_info[key] = (pos_j, pb_j)
+                    near_neg = any(abs(vi - nv) <= 1 for nv in neg_vs)
                     best = None
                     d_cur = sum(math.dist(cur_pos, np_) for np_ in nb_set) / len(nb_set)
                     for (pj, vj), sh_cnt in cand_shared.items():
@@ -980,7 +981,7 @@ def repair_mesh_seam_twins(buf: bytearray, raw: bytes, mesh_prim_links: list,
                         if not bytes_can_corrupt_to(pb_j, raw6):
                             continue
                         d_new = sum(math.dist(pos_j, np_) for np_ in nb_set) / len(nb_set)
-                        if (sh_cnt >= 2 and d_new < d_cur * 0.90) or (sh_cnt == 1 and d_new < d_cur * 0.80):
+                        if (sh_cnt >= 2 and d_new < d_cur * 0.90) or (sh_cnt == 1 and d_new < d_cur * 0.80) or (near_neg and sh_cnt >= 1 and d_new < d_cur):
                             bdiffs = sum(1 for a, b in zip(pb_j, raw6) if a != b)
                             sc = (sh_cnt, -bdiffs, d_cur - d_new)
                             if best is None or sc > best[0]:
