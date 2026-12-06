@@ -12,7 +12,7 @@ import java.io.InputStream;
 
 public class MainActivity extends SDLActivity {
     private static final String TAG = "BounceBoingVoyage";
-    private static final String ASSET_STAMP = "v5";
+    private static final String ASSET_STAMP = "v6";
 
     @Override
     protected String[] getLibraries() {

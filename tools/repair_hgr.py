@@ -623,7 +623,21 @@ def repair_prim_neg_positions(buf: bytearray, pos_data_off: int, idx_off: int, v
                     continue
                 off2 = pos_data_off + vi * 6 + ci * 2
                 raw2 = bytes(buf[off2:off2 + 2])
-                cand = _solve_i16_coord(raw2, target[ci], 16383)
+                # If >= 2 clean neighbors share an exact coplanar value on this axis (e.g. a flat floor)
+                # that satisfies bytes_can_corrupt_to, prefer that exact plane value over an averaged centroid.
+                coplanar_cand = None
+                if nbs:
+                    nb_counts = Counter(verts[nb][ci] for nb in nbs)
+                    best_cp = None
+                    for val, cnt in nb_counts.items():
+                        if cnt >= 2 and 0 <= val <= 16383 and bytes_can_corrupt_to(struct.pack("<h", val), raw2):
+                            if abs(val - target[ci]) < 2500.0:
+                                sc = (cnt, -abs(val - target[ci]))
+                                if best_cp is None or sc > best_cp[0]:
+                                    best_cp = (sc, val)
+                    if best_cp is not None:
+                        coplanar_cand = best_cp[1]
+                cand = coplanar_cand if coplanar_cand is not None else _solve_i16_coord(raw2, target[ci], 16383)
                 if cand is not None:
                     new_coords[ci] = cand
             # If parallelogram prediction overshot and flipped an incident triangle against a
@@ -1519,6 +1533,7 @@ def repair_prim_uvs(buf: bytearray, pos_data_off: int, uv_data_off: int, idx_off
     fb_v = clean_vs[len(clean_vs) // 2] if clean_vs else 2048
 
     # 1) All negative UV coordinates (100% certain corruption, 0 in all 16 clean .hgr files!)
+    repaired_uv_offs = set()
     for _pass in range(2):
         rem = [vi for vi in sorted(bad_uv_vs) if uvs[vi][0] < 0 or uvs[vi][1] < 0]
         if not rem:
@@ -1546,9 +1561,36 @@ def repair_prim_uvs(buf: bytearray, pos_data_off: int, uv_data_off: int, idx_off
                 if cand is not None:
                     patch_bytes(buf, off2, struct.pack("<h", cand), log, f"{label}.uv[{vi}][{ax}]={cand}")
                     uvs[vi][ax] = cand
+                    repaired_uv_offs.add(off2)
                     fixed += 1
             if uvs[vi][0] >= 0 and uvs[vi][1] >= 0:
                 bad_uv_vs.discard(vi)
+
+    # 1b) Burst-adjacent positive UV corruptions (within +-4 bytes of a repaired negative UV)
+    if repaired_uv_offs:
+        for vi in range(vtx):
+            nbs = [nb for nb in adj[vi] if uvs[nb][0] >= 0 and uvs[nb][1] >= 0]
+            if len(nbs) < 2:
+                continue
+            for ax in (0, 1):
+                off2 = uv_data_off + vi * 4 + ax * 2
+                if off2 in repaired_uv_offs:
+                    continue
+                if not any(abs(off2 - ro) <= 4 for ro in repaired_uv_offs):
+                    continue
+                wsum = 0.0; vsum = 0.0
+                for nb in nbs:
+                    w = 1.0 / (math.dist(verts[vi], verts[nb]) + 10.0)
+                    wsum += w; vsum += w * uvs[nb][ax]
+                target = vsum / wsum
+                cur = uvs[vi][ax]
+                if abs(cur - target) > 500.0:
+                    raw2 = bytes(buf[off2:off2 + 2])
+                    cand = _solve_i16_coord(raw2, target, 32767, lo_penalty=220.0)
+                    if cand is not None and cand != cur and abs(cand - target) < abs(cur - target) * 0.25:
+                        patch_bytes(buf, off2, struct.pack("<h", cand), log, f"{label}.uv_burst[{vi}][{ax}]={cand}")
+                        uvs[vi][ax] = cand
+                        fixed += 1
 
     # 2) Positive UV drops (non-wrapping corruption decreases UV high byte; verified 0 FPs on all 16 clean .hgrs)
     for vi in range(vtx):
@@ -2637,6 +2679,13 @@ def repair_hgr_file(name: str, raw: bytes, all_tga: list[str], all_assets: list[
                 elif m2a and not a2m:
                     buf[ao:ao + 4] = mb
                     log.append((ao, ab, mb, f"anim[{ai}]({anm_str}).pos[{ax}]<-mat={mv:.2f}"))
+                elif a2m and m2a:
+                    if abs(mv) < 2.0 and abs(av) > 10.0:
+                        buf[mo:mo + 4] = ab
+                        log.append((mo, mb, ab, f"{nd['label']}({anm_str}).t[{ax}]<-anim_mut={av:.2f}"))
+                    elif abs(av) < 2.0 and abs(mv) > 10.0:
+                        buf[ao:ao + 4] = mb
+                        log.append((ao, ab, mb, f"anim[{ai}]({anm_str}).pos[{ax}]<-mat_mut={mv:.2f}"))
         cur_p = nxt_p
 
     valid_durs = Counter()
