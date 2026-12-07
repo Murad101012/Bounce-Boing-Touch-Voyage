@@ -141,12 +141,12 @@ static int nga_tty_kd_set = 0;
 static void nga_fbdev_restore_tty(void) {
     if (nga_tty_fd >= 0) {
         if (nga_tty_kd_set) ioctl(nga_tty_fd, KDSETMODE, KD_TEXT);
+        const char *show_cur = "\033[?25h\033[0m";
+        (void)!write(nga_tty_fd, show_cur, strlen(show_cur));
         close(nga_tty_fd);
         nga_tty_fd = -1;
         nga_tty_kd_set = 0;
     }
-    const char *show_cur = "\033[?25h\033[0m";
-    (void)!write(STDOUT_FILENO, show_cur, strlen(show_cur));
 }
 
 static int nga_ev_fds[16];
@@ -230,12 +230,19 @@ static SDL_Window *SDL_CreateWindow(const char *title, int w, int h, SDL_WindowF
     nga_fb_stage_h = nga_fb_vinfo.yres ? nga_fb_vinfo.yres : 320u;
     nga_fb_stage = (uint32_t *)calloc((size_t)nga_fb_stage_w * nga_fb_stage_h, sizeof(uint32_t));
     {
-        const char *hide_cur = "\033[2J\033[H\033[?25l";
-        (void)!write(STDOUT_FILENO, hide_cur, strlen(hide_cur));
-        nga_tty_fd = open("/dev/tty", O_RDWR);
-        if (nga_tty_fd < 0) nga_tty_fd = open("/dev/tty0", O_RDWR);
-        if (nga_tty_fd >= 0 && ioctl(nga_tty_fd, KDSETMODE, KD_GRAPHICS) == 0) {
-            nga_tty_kd_set = 1;
+        static const char *const ttys[] = { "/dev/tty", "/dev/tty1", "/dev/tty0" };
+        for (int ti = 0; ti < 3; ti++) {
+            int fd = open(ttys[ti], O_RDWR);
+            if (fd < 0) continue;
+            if (ioctl(fd, KDSETMODE, KD_GRAPHICS) == 0) {
+                nga_tty_fd = fd;
+                nga_tty_kd_set = 1;
+                const char *hide_cur = "\033[2J\033[H\033[?25l";
+                (void)!write(fd, hide_cur, strlen(hide_cur));
+                fprintf(stderr, "fbdev: set KD_GRAPHICS on %s\n", ttys[ti]);
+                break;
+            }
+            close(fd);
         }
         atexit(nga_fbdev_restore_tty);
     }
