@@ -10,6 +10,7 @@
 #include <linux/fb.h>
 #include <linux/input.h>
 #include <linux/kd.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -133,12 +134,73 @@ static size_t nga_fb_map_sz = 0;
 static struct fb_var_screeninfo nga_fb_vinfo;
 static struct fb_fix_screeninfo nga_fb_finfo;
 static uint32_t *nga_fb_stage = NULL;
+static uint32_t *nga_fb_front = NULL;
 static uint32_t nga_fb_stage_w = 0, nga_fb_stage_h = 0;
 static int nga_fb_dummy_win = 1;
 static int nga_tty_fd = -1;
 static int nga_tty_kd_set = 0;
+static pthread_mutex_t nga_fb_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t nga_fb_cv = PTHREAD_COND_INITIALIZER;
+static int nga_fb_dirty = 0;
+static int nga_fb_stop = 0;
+static int nga_fb_thread_started = 0;
+static pthread_t nga_fb_thread;
+
+static void *nga_fbdev_present_worker(void *arg) {
+    (void)arg;
+    uint32_t stride = nga_fb_finfo.line_length;
+    uint32_t bpp = nga_fb_vinfo.bits_per_pixel;
+    uint32_t w = nga_fb_stage_w, h = nga_fb_stage_h;
+    uint32_t *local = (uint32_t *)malloc((size_t)w * h * sizeof(uint32_t));
+    if (!local) return NULL;
+    for (;;) {
+        pthread_mutex_lock(&nga_fb_mtx);
+        while (!nga_fb_dirty && !nga_fb_stop) {
+            pthread_cond_wait(&nga_fb_cv, &nga_fb_mtx);
+        }
+        if (nga_fb_stop) {
+            pthread_mutex_unlock(&nga_fb_mtx);
+            break;
+        }
+        memcpy(local, nga_fb_front, (size_t)w * h * sizeof(uint32_t));
+        nga_fb_dirty = 0;
+        pthread_mutex_unlock(&nga_fb_mtx);
+
+        if (bpp == 32u) {
+            if (stride == w * 4u) {
+                memcpy(nga_fb_map, local, (size_t)w * h * 4u);
+            } else {
+                for (uint32_t y = 0; y < h; y++) {
+                    memcpy(nga_fb_map + y * stride, local + y * w, (size_t)w * 4u);
+                }
+            }
+        } else if (bpp == 16u) {
+            for (uint32_t y = 0; y < h; y++) {
+                uint16_t *dst = (uint16_t *)(nga_fb_map + y * stride);
+                const uint32_t *src = local + y * w;
+                for (uint32_t x = 0; x < w; x++) {
+                    uint32_t c = src[x];
+                    dst[x] = (uint16_t)((((c >> 16) & 0xF8u) << 8) |
+                                        (((c >> 8) & 0xFCu) << 3) |
+                                        ((c & 0xF8u) >> 3));
+                }
+            }
+        }
+        nga_fb_vinfo.activate = FB_ACTIVATE_NOW;
+        ioctl(nga_fb_fd, FBIOPAN_DISPLAY, &nga_fb_vinfo);
+    }
+    free(local);
+    return NULL;
+}
 
 static void nga_fbdev_restore_tty(void) {
+    if (nga_fb_thread_started) {
+        pthread_mutex_lock(&nga_fb_mtx);
+        nga_fb_stop = 1;
+        pthread_cond_signal(&nga_fb_cv);
+        pthread_mutex_unlock(&nga_fb_mtx);
+        nga_fb_thread_started = 0;
+    }
     if (nga_tty_fd >= 0) {
         if (nga_tty_kd_set) ioctl(nga_tty_fd, KDSETMODE, KD_TEXT);
         const char *show_cur = "\033[?25h\033[0m";
@@ -229,6 +291,11 @@ static SDL_Window *SDL_CreateWindow(const char *title, int w, int h, SDL_WindowF
     nga_fb_stage_w = nga_fb_vinfo.xres ? nga_fb_vinfo.xres : 240u;
     nga_fb_stage_h = nga_fb_vinfo.yres ? nga_fb_vinfo.yres : 320u;
     nga_fb_stage = (uint32_t *)calloc((size_t)nga_fb_stage_w * nga_fb_stage_h, sizeof(uint32_t));
+    nga_fb_front = (uint32_t *)calloc((size_t)nga_fb_stage_w * nga_fb_stage_h, sizeof(uint32_t));
+    if (nga_fb_front && pthread_create(&nga_fb_thread, NULL, nga_fbdev_present_worker, NULL) == 0) {
+        pthread_detach(nga_fb_thread);
+        nga_fb_thread_started = 1;
+    }
     {
         static const char *const ttys[] = { "/dev/tty", "/dev/tty1", "/dev/tty0" };
         for (int ti = 0; ti < 3; ti++) {
@@ -371,6 +438,16 @@ static int SDL_PollEvent(SDL_Event *ev) {
 static void SDL_GL_SwapWindow(SDL_Window *w) {
     (void)w;
     if (!nga_fb_map || !nga_fb_stage) return;
+    if (nga_fb_thread_started && nga_fb_front) {
+        pthread_mutex_lock(&nga_fb_mtx);
+        uint32_t *tmp = nga_fb_front;
+        nga_fb_front = nga_fb_stage;
+        nga_fb_stage = tmp;
+        nga_fb_dirty = 1;
+        pthread_cond_signal(&nga_fb_cv);
+        pthread_mutex_unlock(&nga_fb_mtx);
+        return;
+    }
     uint32_t stride = nga_fb_finfo.line_length;
     uint32_t bpp = nga_fb_vinfo.bits_per_pixel;
     if (bpp == 32u) {
