@@ -6,7 +6,7 @@
 #include "recomp.h"
 
 #include <errno.h>
-#ifndef __ANDROID__
+#ifdef __GLIBC__
 #include <execinfo.h>
 #endif
 #include <fcntl.h>
@@ -19,9 +19,13 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef NGA_FBDEV
+#include "nga_fbdev_shim.h"
+#else
 #include <SDL3/SDL.h>
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>
+#endif
 #endif
 #include <math.h>
 
@@ -232,7 +236,7 @@ static void nga_signal_handler(int sig, siginfo_t *info, void *ucontext) {
     fprintf(stderr, "\n!!! FATAL SIGNAL %d (%s) si_addr=%p !!!\n",
             sig, name ? name : "?", info ? info->si_addr : NULL);
     nga_dump_trace_state(stderr, "signal", active_context);
-#ifndef __ANDROID__
+#ifdef __GLIBC__
     void *bt[48];
     int nbt = backtrace(bt, 48);
     if (nga_log_fd >= 0) backtrace_symbols_fd(bt, nbt, nga_log_fd);
@@ -3000,7 +3004,12 @@ static void import_stub(Context *ctx) {
     import_return(ctx);
 }
 
+#ifdef NGA_FBDEV
+#define NGA_FBDEV_RENDER
+#include "nga_fbdev_shim.h"
+#else
 #include "gles_renderer.h"
+#endif
 
 static SDL_Window *nga_window;
 static SDL_Gamepad *nga_gamepad;
@@ -3622,6 +3631,10 @@ static int gles_is_nr_tri_fn(uint32_t addr) {
     }
 }
 static void dump_gles_screen_png(SDL_Window *win, const char *path) {
+#ifdef NGA_FBDEV
+    (void)win; (void)path;
+    return;
+#else
     int ww = 0, wh = 0;
     SDL_GetWindowSizeInPixels(win, &ww, &wh);
     if (ww <= 0 || wh <= 0) return;
@@ -3684,6 +3697,7 @@ static void dump_gles_screen_png(SDL_Window *win, const char *path) {
     fclose(f);
     free(rawbuf); free(z); free(pix);
     fprintf(stderr, "gles dump: %s (%ux%u)\n", path, w, h);
+#endif
 }
 /* Called at 2D-blit completion (quiescent buffer). Presents to the SDL
    window when due and optionally dumps the frame sequence for verification
