@@ -6,6 +6,7 @@
 #define NGA_FBDEV_SHIM_H
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/fb.h>
 #include <linux/input.h>
@@ -211,15 +212,75 @@ static void nga_fbdev_restore_tty(void) {
     }
 }
 
-static int nga_ev_fds[16];
+typedef struct {
+    int fd;
+    int is_gamepad;
+    int abs_min[64];
+    int abs_max[64];
+    int hat_x, hat_y;
+    char name[64];
+} NgaEvDev;
+
+static NgaEvDev nga_ev_devs[16];
 static int nga_ev_nfds = 0;
-static int nga_ev_inited = 0;
+static uint32_t nga_ev_last_scan_ms = 0;
 static int nga_ev_debug = -1;
+static SDL_Event nga_ev_q[32];
+static int nga_ev_qh = 0, nga_ev_qt = 0;
+
+/* PulseAudio simple playback via dlopen("libpulse-simple.so.0") */
+typedef struct { int format; uint32_t rate; uint8_t channels; } nga_pa_sample_spec;
+typedef struct { uint32_t maxlength, tlength, prebuf, minreq, fragsize; } nga_pa_buffer_attr;
+typedef void *(*nga_pa_new_fn)(const char *, const char *, int, const char *, const char *,
+                               const nga_pa_sample_spec *, const void *, const nga_pa_buffer_attr *, int *);
+typedef int (*nga_pa_write_fn)(void *, const void *, size_t, int *);
+typedef void (*nga_pa_free_fn)(void *);
+
+#define NGA_PA_RING_SZ 32768u
+static void *nga_pa_dl = NULL;
+static void *nga_pa_handle = NULL;
+static nga_pa_write_fn nga_pa_write_sym = NULL;
+static nga_pa_free_fn nga_pa_free_sym = NULL;
+static uint8_t nga_pa_ring[NGA_PA_RING_SZ];
+static uint32_t nga_pa_r = 0, nga_pa_w = 0;
+static int nga_pa_paused = 1, nga_pa_stop = 0, nga_pa_dummy = 1;
+static pthread_mutex_t nga_pa_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t nga_pa_cv = PTHREAD_COND_INITIALIZER;
+
+static void *nga_pa_worker(void *arg) {
+    (void)arg;
+    uint8_t chunk[1024];
+    for (;;) {
+        pthread_mutex_lock(&nga_pa_mtx);
+        while (!nga_pa_stop && (nga_pa_paused || nga_pa_r == nga_pa_w)) {
+            pthread_cond_wait(&nga_pa_cv, &nga_pa_mtx);
+        }
+        if (nga_pa_stop) {
+            pthread_mutex_unlock(&nga_pa_mtx);
+            break;
+        }
+        uint32_t avail = nga_pa_w - nga_pa_r;
+        if (avail > sizeof(chunk)) avail = sizeof(chunk);
+        for (uint32_t i = 0; i < avail; i++) {
+            chunk[i] = nga_pa_ring[(nga_pa_r + i) & (NGA_PA_RING_SZ - 1u)];
+        }
+        nga_pa_r += avail;
+        pthread_mutex_unlock(&nga_pa_mtx);
+        if (nga_pa_handle && nga_pa_write_sym) {
+            int err = 0;
+            nga_pa_write_sym(nga_pa_handle, chunk, avail, &err);
+        }
+    }
+    return NULL;
+}
 
 static inline const char *SDL_GetError(void) { return "fbdev/evdev"; }
 static inline void SDL_free(void *p) { free(p); }
 static inline int SDL_Init(uint32_t flags) { (void)flags; return 1; }
-static inline int SDL_InitSubSystem(uint32_t flags) { (void)flags; return 0; }
+static inline int SDL_InitSubSystem(uint32_t flags) {
+    if (flags & SDL_INIT_AUDIO) return 1;
+    return 0;
+}
 static inline int SDL_GL_SetAttribute(int a, int v) { (void)a; (void)v; return 1; }
 static inline int SDL_GL_SetSwapInterval(int v) { (void)v; return 1; }
 static inline void SDL_SetWindowTitle(SDL_Window *w, const char *t) { (void)w; (void)t; }
@@ -234,13 +295,68 @@ static inline void SDL_CloseGamepad(SDL_Gamepad *g) { (void)g; }
 static inline SDL_JoystickID SDL_GetGamepadID(SDL_Gamepad *g) { (void)g; return 0; }
 static inline const char *SDL_GetGamepadName(SDL_Gamepad *g) { (void)g; return ""; }
 
-static inline SDL_AudioStream *SDL_OpenAudioDeviceStream(uint32_t dev, const SDL_AudioSpec *sp, void *cb, void *ud) {
-    (void)dev; (void)sp; (void)cb; (void)ud; return NULL;
+static SDL_AudioStream *SDL_OpenAudioDeviceStream(uint32_t dev, const SDL_AudioSpec *sp, void *cb, void *ud) {
+    (void)dev; (void)cb; (void)ud;
+    if (!sp) return NULL;
+    if (!nga_pa_dl) nga_pa_dl = dlopen("libpulse-simple.so.0", RTLD_LAZY);
+    if (!nga_pa_dl) return NULL;
+    nga_pa_new_fn pa_new = (nga_pa_new_fn)dlsym(nga_pa_dl, "pa_simple_new");
+    nga_pa_write_sym = (nga_pa_write_fn)dlsym(nga_pa_dl, "pa_simple_write");
+    nga_pa_free_sym = (nga_pa_free_fn)dlsym(nga_pa_dl, "pa_simple_free");
+    if (!pa_new || !nga_pa_write_sym) return NULL;
+    nga_pa_sample_spec ss;
+    ss.format = 3; /* PA_SAMPLE_S16LE */
+    ss.rate = (uint32_t)(sp->freq > 0 ? sp->freq : 8000);
+    ss.channels = (uint8_t)(sp->channels > 0 ? sp->channels : 1);
+    nga_pa_buffer_attr ba;
+    ba.maxlength = (uint32_t)-1;
+    ba.tlength = ss.rate * ss.channels * 2u / 12u; /* ~80ms for BT A2DP smoothness */
+    ba.prebuf = (uint32_t)-1;
+    ba.minreq = (uint32_t)-1;
+    ba.fragsize = (uint32_t)-1;
+    int err = 0;
+    nga_pa_handle = pa_new(NULL, "BounceBoingVoyage", 1, NULL, "game", &ss, NULL, &ba, &err);
+    if (!nga_pa_handle) return NULL;
+    pthread_t th;
+    if (pthread_create(&th, NULL, nga_pa_worker, NULL) == 0) pthread_detach(th);
+    return &nga_pa_dummy;
 }
-static inline void SDL_PauseAudioStreamDevice(SDL_AudioStream *s) { (void)s; }
-static inline void SDL_ResumeAudioStreamDevice(SDL_AudioStream *s) { (void)s; }
-static inline int SDL_GetAudioStreamQueued(SDL_AudioStream *s) { (void)s; return 0; }
-static inline int SDL_PutAudioStreamData(SDL_AudioStream *s, const void *b, int l) { (void)s; (void)b; (void)l; return 1; }
+static inline void SDL_PauseAudioStreamDevice(SDL_AudioStream *s) {
+    (void)s;
+    pthread_mutex_lock(&nga_pa_mtx);
+    nga_pa_paused = 1;
+    pthread_mutex_unlock(&nga_pa_mtx);
+}
+static inline void SDL_ResumeAudioStreamDevice(SDL_AudioStream *s) {
+    (void)s;
+    pthread_mutex_lock(&nga_pa_mtx);
+    nga_pa_paused = 0;
+    pthread_cond_signal(&nga_pa_cv);
+    pthread_mutex_unlock(&nga_pa_mtx);
+}
+static inline int SDL_GetAudioStreamQueued(SDL_AudioStream *s) {
+    (void)s;
+    pthread_mutex_lock(&nga_pa_mtx);
+    int q = (int)(nga_pa_w - nga_pa_r);
+    pthread_mutex_unlock(&nga_pa_mtx);
+    return q;
+}
+static inline int SDL_PutAudioStreamData(SDL_AudioStream *s, const void *b, int l) {
+    (void)s;
+    if (!b || l <= 0) return 1;
+    const uint8_t *src = (const uint8_t *)b;
+    pthread_mutex_lock(&nga_pa_mtx);
+    uint32_t space = NGA_PA_RING_SZ - (nga_pa_w - nga_pa_r);
+    uint32_t n = (uint32_t)l;
+    if (n > space) n = space;
+    for (uint32_t i = 0; i < n; i++) {
+        nga_pa_ring[(nga_pa_w + i) & (NGA_PA_RING_SZ - 1u)] = src[i];
+    }
+    nga_pa_w += n;
+    pthread_cond_signal(&nga_pa_cv);
+    pthread_mutex_unlock(&nga_pa_mtx);
+    return 1;
+}
 
 static inline uint32_t SDL_GetTicks(void) {
     struct timespec ts;
@@ -327,10 +443,18 @@ static inline void SDL_GetWindowSize(SDL_Window *w, int *ww, int *wh) {
     SDL_GetWindowSizeInPixels(w, ww, wh);
 }
 
-static void nga_evdev_init(void) {
-    if (nga_ev_inited) return;
-    nga_ev_inited = 1;
-    nga_ev_debug = getenv("NGA_EVDEV_DEBUG") != NULL;
+static void nga_ev_push(const SDL_Event *e) {
+    int next = (nga_ev_qt + 1) & 31;
+    if (next == nga_ev_qh) return;
+    nga_ev_q[nga_ev_qt] = *e;
+    nga_ev_qt = next;
+}
+
+static void nga_evdev_scan(void) {
+    uint32_t now = SDL_GetTicks();
+    if (nga_ev_last_scan_ms != 0 && (now - nga_ev_last_scan_ms) < 2000u) return;
+    nga_ev_last_scan_ms = now;
+    if (nga_ev_debug < 0) nga_ev_debug = getenv("NGA_EVDEV_DEBUG") != NULL;
     DIR *d = opendir("/dev/input");
     if (!d) return;
     struct dirent *de;
@@ -338,14 +462,35 @@ static void nga_evdev_init(void) {
         if (strncmp(de->d_name, "event", 5) != 0) continue;
         char path[128];
         snprintf(path, sizeof(path), "/dev/input/%s", de->d_name);
+        /* Skip if we already opened this device name */
         int fd = open(path, O_RDONLY | O_NONBLOCK);
-        if (fd >= 0) {
-            char name[64] = {0};
-            ioctl(fd, EVIOCGNAME(sizeof(name)), name);
-            if (!strstr(name, "pwrkey")) {
-                ioctl(fd, EVIOCGRAB, (void *)1);
+        if (fd < 0) continue;
+        char name[64] = {0};
+        ioctl(fd, EVIOCGNAME(sizeof(name)), name);
+        int dup = 0;
+        for (int k = 0; k < nga_ev_nfds; k++) {
+            if (!strcmp(nga_ev_devs[k].name, name) && name[0]) { dup = 1; break; }
+        }
+        if (dup) { close(fd); continue; }
+        NgaEvDev *dev = &nga_ev_devs[nga_ev_nfds++];
+        memset(dev, 0, sizeof(*dev));
+        dev->fd = fd;
+        snprintf(dev->name, sizeof(dev->name), "%s", name);
+        unsigned long evbits[4] = {0};
+        ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits);
+        if ((evbits[0] & (1ul << EV_ABS)) || strstr(name, "Xbox") || strstr(name, "Controller") || strstr(name, "Gamepad")) {
+            dev->is_gamepad = 1;
+            for (int a = 0; a < 64; a++) {
+                struct input_absinfo ai;
+                if (ioctl(fd, EVIOCGABS(a), &ai) == 0 && ai.maximum > ai.minimum) {
+                    dev->abs_min[a] = ai.minimum;
+                    dev->abs_max[a] = ai.maximum;
+                }
             }
-            nga_ev_fds[nga_ev_nfds++] = fd;
+            fprintf(stderr, "evdev: gamepad attached: %s (%s)\n", name, path);
+        }
+        if (!strstr(name, "pwrkey") && !strstr(name, "AVRCP")) {
+            ioctl(fd, EVIOCGRAB, (void *)1);
         }
     }
     closedir(d);
@@ -408,29 +553,109 @@ static SDL_Scancode nga_evdev_map_key(uint16_t code) {
     }
 }
 
+static int nga_evdev_map_gamepad_btn(uint16_t code) {
+    switch (code) {
+    case BTN_SOUTH:      return SDL_GAMEPAD_BUTTON_SOUTH;
+    case BTN_EAST:       return SDL_GAMEPAD_BUTTON_EAST;
+    case BTN_WEST:       return SDL_GAMEPAD_BUTTON_WEST;
+    case BTN_NORTH:      return SDL_GAMEPAD_BUTTON_NORTH;
+    case BTN_TL:         return SDL_GAMEPAD_BUTTON_LEFT_SHOULDER;
+    case BTN_TR:         return SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER;
+    case BTN_SELECT:
+    case KEY_BACK:
+    case BTN_MODE:       return SDL_GAMEPAD_BUTTON_BACK;
+    case BTN_START:      return SDL_GAMEPAD_BUTTON_START;
+    case BTN_THUMBL:     return SDL_GAMEPAD_BUTTON_LEFT_STICK;
+    case BTN_THUMBR:     return SDL_GAMEPAD_BUTTON_RIGHT_STICK;
+    case BTN_DPAD_UP:    return SDL_GAMEPAD_BUTTON_DPAD_UP;
+    case BTN_DPAD_DOWN:  return SDL_GAMEPAD_BUTTON_DPAD_DOWN;
+    case BTN_DPAD_LEFT:  return SDL_GAMEPAD_BUTTON_DPAD_LEFT;
+    case BTN_DPAD_RIGHT: return SDL_GAMEPAD_BUTTON_DPAD_RIGHT;
+    default:             return -1;
+    }
+}
+
 static int SDL_PollEvent(SDL_Event *ev) {
-    nga_evdev_init();
+    if (nga_ev_qh != nga_ev_qt) {
+        *ev = nga_ev_q[nga_ev_qh];
+        nga_ev_qh = (nga_ev_qh + 1) & 31;
+        return 1;
+    }
+    nga_evdev_scan();
     for (int i = 0; i < nga_ev_nfds; i++) {
+        NgaEvDev *dev = &nga_ev_devs[i];
         struct input_event ie;
-        while (read(nga_ev_fds[i], &ie, sizeof(ie)) == (ssize_t)sizeof(ie)) {
-            if (ie.type != EV_KEY) continue;
-            if (nga_ev_debug) {
-                fprintf(stderr, "evdev: code=%u val=%d\n", ie.code, ie.value);
+        ssize_t n;
+        while ((n = read(dev->fd, &ie, sizeof(ie))) == (ssize_t)sizeof(ie)) {
+            if (nga_ev_debug && (ie.type == EV_KEY || ie.type == EV_ABS)) {
+                fprintf(stderr, "evdev[%s]: type=%u code=%u val=%d\n", dev->name, ie.type, ie.code, ie.value);
             }
-            if (ie.value == 2) continue; /* repeat */
-            if (ie.code == 446 && ie.value == 1) { /* Nokia 8000 Red Hangup key -> clean quit */
-                memset(ev, 0, sizeof(*ev));
-                ev->type = SDL_EVENT_QUIT;
-                return 1;
+            if (ie.type == EV_KEY) {
+                if (ie.value == 2) continue;
+                if (dev->is_gamepad) {
+                    int gbtn = nga_evdev_map_gamepad_btn(ie.code);
+                    if (gbtn >= 0) {
+                        SDL_Event e; memset(&e, 0, sizeof(e));
+                        e.type = ie.value ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+                        e.gbutton.button = (uint8_t)gbtn;
+                        nga_ev_push(&e);
+                        continue;
+                    }
+                }
+                if (ie.code == 446 && ie.value == 1) {
+                    SDL_Event e; memset(&e, 0, sizeof(e));
+                    e.type = SDL_EVENT_QUIT;
+                    nga_ev_push(&e);
+                    continue;
+                }
+                SDL_Scancode sc = nga_evdev_map_key(ie.code);
+                if (sc == SDL_SCANCODE_UNKNOWN) continue;
+                SDL_Event e; memset(&e, 0, sizeof(e));
+                e.type = ie.value ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+                e.key.scancode = sc;
+                nga_ev_push(&e);
+            } else if (ie.type == EV_ABS && dev->is_gamepad) {
+                if (ie.code == ABS_HAT0X) {
+                    int prev = dev->hat_x, cur = ie.value;
+                    dev->hat_x = cur;
+                    if (prev < 0 && cur >= 0) { SDL_Event e = {0}; e.type = SDL_EVENT_GAMEPAD_BUTTON_UP; e.gbutton.button = SDL_GAMEPAD_BUTTON_DPAD_LEFT; nga_ev_push(&e); }
+                    if (prev > 0 && cur <= 0) { SDL_Event e = {0}; e.type = SDL_EVENT_GAMEPAD_BUTTON_UP; e.gbutton.button = SDL_GAMEPAD_BUTTON_DPAD_RIGHT; nga_ev_push(&e); }
+                    if (cur < 0 && prev >= 0) { SDL_Event e = {0}; e.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN; e.gbutton.button = SDL_GAMEPAD_BUTTON_DPAD_LEFT; nga_ev_push(&e); }
+                    if (cur > 0 && prev <= 0) { SDL_Event e = {0}; e.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN; e.gbutton.button = SDL_GAMEPAD_BUTTON_DPAD_RIGHT; nga_ev_push(&e); }
+                } else if (ie.code == ABS_HAT0Y) {
+                    int prev = dev->hat_y, cur = ie.value;
+                    dev->hat_y = cur;
+                    if (prev < 0 && cur >= 0) { SDL_Event e = {0}; e.type = SDL_EVENT_GAMEPAD_BUTTON_UP; e.gbutton.button = SDL_GAMEPAD_BUTTON_DPAD_UP; nga_ev_push(&e); }
+                    if (prev > 0 && cur <= 0) { SDL_Event e = {0}; e.type = SDL_EVENT_GAMEPAD_BUTTON_UP; e.gbutton.button = SDL_GAMEPAD_BUTTON_DPAD_DOWN; nga_ev_push(&e); }
+                    if (cur < 0 && prev >= 0) { SDL_Event e = {0}; e.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN; e.gbutton.button = SDL_GAMEPAD_BUTTON_DPAD_UP; nga_ev_push(&e); }
+                    if (cur > 0 && prev <= 0) { SDL_Event e = {0}; e.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN; e.gbutton.button = SDL_GAMEPAD_BUTTON_DPAD_DOWN; nga_ev_push(&e); }
+                } else if (ie.code == ABS_X || ie.code == ABS_Y || ie.code == ABS_RX || ie.code == ABS_Z) {
+                    int mn = dev->abs_min[ie.code], mx = dev->abs_max[ie.code];
+                    int32_t norm = ie.value;
+                    if (mx > mn) {
+                        norm = (int32_t)(((int64_t)(ie.value - mn) * 65535ll) / (int64_t)(mx - mn) - 32768ll);
+                    }
+                    if (norm < -32768) norm = -32768;
+                    if (norm > 32767) norm = 32767;
+                    SDL_Event e; memset(&e, 0, sizeof(e));
+                    e.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+                    e.gaxis.axis = (ie.code == ABS_X) ? SDL_GAMEPAD_AXIS_LEFTX :
+                                   (ie.code == ABS_Y) ? SDL_GAMEPAD_AXIS_LEFTY : SDL_GAMEPAD_AXIS_RIGHTX;
+                    e.gaxis.value = (int16_t)norm;
+                    nga_ev_push(&e);
+                }
             }
-            SDL_Scancode sc = nga_evdev_map_key(ie.code);
-            if (sc == SDL_SCANCODE_UNKNOWN) continue;
-            memset(ev, 0, sizeof(*ev));
-            ev->type = ie.value ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
-            ev->key.scancode = sc;
-            ev->key.repeat = 0;
-            return 1;
         }
+        if (n < 0 && errno == ENODEV) {
+            close(dev->fd);
+            nga_ev_devs[i] = nga_ev_devs[--nga_ev_nfds];
+            i--;
+        }
+    }
+    if (nga_ev_qh != nga_ev_qt) {
+        *ev = nga_ev_q[nga_ev_qh];
+        nga_ev_qh = (nga_ev_qh + 1) & 31;
+        return 1;
     }
     return 0;
 }
