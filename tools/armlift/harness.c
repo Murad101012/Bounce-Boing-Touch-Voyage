@@ -242,6 +242,9 @@ static void nga_signal_handler(int sig, siginfo_t *info, void *ucontext) {
     if (nga_log_fd >= 0) backtrace_symbols_fd(bt, nbt, nga_log_fd);
     backtrace_symbols_fd(bt, nbt, STDERR_FILENO);
 #endif
+#ifdef NGA_FBDEV
+    nga_fbdev_restore_tty();
+#endif
     nga_clean_exit = 1;
     _exit(128 + sig);
 }

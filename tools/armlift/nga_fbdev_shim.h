@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <linux/fb.h>
 #include <linux/input.h>
+#include <linux/kd.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -134,6 +135,19 @@ static struct fb_fix_screeninfo nga_fb_finfo;
 static uint32_t *nga_fb_stage = NULL;
 static uint32_t nga_fb_stage_w = 0, nga_fb_stage_h = 0;
 static int nga_fb_dummy_win = 1;
+static int nga_tty_fd = -1;
+static int nga_tty_kd_set = 0;
+
+static void nga_fbdev_restore_tty(void) {
+    if (nga_tty_fd >= 0) {
+        if (nga_tty_kd_set) ioctl(nga_tty_fd, KDSETMODE, KD_TEXT);
+        close(nga_tty_fd);
+        nga_tty_fd = -1;
+        nga_tty_kd_set = 0;
+    }
+    const char *show_cur = "\033[?25h\033[0m";
+    (void)!write(STDOUT_FILENO, show_cur, strlen(show_cur));
+}
 
 static int nga_ev_fds[16];
 static int nga_ev_nfds = 0;
@@ -215,6 +229,16 @@ static SDL_Window *SDL_CreateWindow(const char *title, int w, int h, SDL_WindowF
     nga_fb_stage_w = nga_fb_vinfo.xres ? nga_fb_vinfo.xres : 240u;
     nga_fb_stage_h = nga_fb_vinfo.yres ? nga_fb_vinfo.yres : 320u;
     nga_fb_stage = (uint32_t *)calloc((size_t)nga_fb_stage_w * nga_fb_stage_h, sizeof(uint32_t));
+    {
+        const char *hide_cur = "\033[2J\033[H\033[?25l";
+        (void)!write(STDOUT_FILENO, hide_cur, strlen(hide_cur));
+        nga_tty_fd = open("/dev/tty", O_RDWR);
+        if (nga_tty_fd < 0) nga_tty_fd = open("/dev/tty0", O_RDWR);
+        if (nga_tty_fd >= 0 && ioctl(nga_tty_fd, KDSETMODE, KD_GRAPHICS) == 0) {
+            nga_tty_kd_set = 1;
+        }
+        atexit(nga_fbdev_restore_tty);
+    }
     fprintf(stderr, "fbdev: opened %s (%ux%u %ubpp stride=%u)\n",
             fbdev, nga_fb_stage_w, nga_fb_stage_h, nga_fb_vinfo.bits_per_pixel, nga_fb_finfo.line_length);
     return &nga_fb_dummy_win;
@@ -350,6 +374,8 @@ static void SDL_GL_SwapWindow(SDL_Window *w) {
             }
         }
     }
+    nga_fb_vinfo.activate = FB_ACTIVATE_NOW;
+    ioctl(nga_fb_fd, FBIOPAN_DISPLAY, &nga_fb_vinfo);
 }
 
 /* Minimal GLES renderer stub interface for fbdev 240x320 native software mode */
