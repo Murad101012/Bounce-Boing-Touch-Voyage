@@ -292,29 +292,25 @@ static SDL_Scancode nga_evdev_map_key(uint16_t code) {
     case KEY_OK:
     case KEY_SELECT:
     case KEY_REPLY:      return SDL_SCANCODE_RETURN;
+    case 697:            return SDL_SCANCODE_Z;         /* Nokia 8000 Left Softkey (LSK / Ok / Pause) */
+    case 696:            return SDL_SCANCODE_X;         /* Nokia 8000 Right Softkey (RSK / Back) */
     case KEY_SPACE:
     case KEY_NUMERIC_POUND:
-    case KEY_F2:
-    case KEY_RIGHTBRACE:
-    case KEY_MENU:
-    case KEY_OPTION:
-    case KEY_PROG2:
+    case 445:            /* Nokia 8000 Green Call key -> Jump */
     case KEY_CAMERA:
     case KEY_5:
     case KEY_NUMERIC_5:  return SDL_SCANCODE_SPACE;
     case KEY_LEFTSHIFT:
     case KEY_RIGHTSHIFT:
     case KEY_NUMERIC_STAR:
-    case KEY_F1:
-    case KEY_LEFTBRACE:
-    case KEY_PROG1:
+    case KEY_MENU:       /* Nokia 8000 Menu/Assistant key -> Change Form */
     case KEY_1:
     case KEY_NUMERIC_1:  return SDL_SCANCODE_LSHIFT;
     case KEY_ESC:
     case KEY_BACK:
     case KEY_BACKSPACE:
     case KEY_CANCEL:
-    case KEY_EXIT:       return SDL_SCANCODE_ESCAPE;
+    case KEY_EXIT:       return SDL_SCANCODE_BACKSPACE;
     case KEY_TAB:
     case KEY_0:
     case KEY_NUMERIC_0:  return SDL_SCANCODE_TAB;
@@ -348,6 +344,11 @@ static int SDL_PollEvent(SDL_Event *ev) {
                 fprintf(stderr, "evdev: code=%u val=%d\n", ie.code, ie.value);
             }
             if (ie.value == 2) continue; /* repeat */
+            if (ie.code == 446 && ie.value == 1) { /* Nokia 8000 Red Hangup key -> clean quit */
+                memset(ev, 0, sizeof(*ev));
+                ev->type = SDL_EVENT_QUIT;
+                return 1;
+            }
             SDL_Scancode sc = nga_evdev_map_key(ie.code);
             if (sc == SDL_SCANCODE_UNKNOWN) continue;
             memset(ev, 0, sizeof(*ev));
@@ -435,11 +436,45 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
     (void)win; (void)upload_2d;
     gles_enabled = 0;
     if (!nga_fb_stage || !fb_addr || !lw || !lh) return;
+    static uint32_t lut565[65536];
+    static int lut_ready = 0;
+    if (!lut_ready) {
+        lut_ready = 1;
+        for (uint32_t px = 0; px < 65536u; px++) {
+            uint32_t r = (px >> 11) & 0x1Fu;
+            uint32_t g = (px >> 5) & 0x3Fu;
+            uint32_t b = px & 0x1Fu;
+            r = (r << 3) | (r >> 2);
+            g = (g << 2) | (g >> 4);
+            b = (b << 3) | (b >> 2);
+            lut565[px] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+    }
     uint32_t dw = nga_fb_stage_w, dh = nga_fb_stage_h;
     uint32_t ox = (dw > lw) ? (dw - lw) / 2u : 0u;
     uint32_t oy = (dh > lh) ? (dh - lh) / 2u : 0u;
     uint32_t cw = (lw < dw) ? lw : dw;
     uint32_t ch = (lh < dh) ? lh : dh;
+    if (ox == 0u && oy == 0u && lw == dw && lh == dh) {
+        uint32_t npix = lw * lh, i = 0;
+        while (i < npix) {
+            uint32_t a = fb_addr + i * 2u;
+            uint32_t off = a & 4095u;
+            uint8_t *rp = read_pages[a >> 12];
+            if (rp && (off & 1u) == 0u) {
+                uint32_t chunk = (4096u - off) >> 1;
+                if (chunk > npix - i) chunk = npix - i;
+                const uint16_t *src = (const uint16_t *)(rp + off);
+                uint32_t *dst = nga_fb_stage + i;
+                for (uint32_t k = 0; k < chunk; k++) dst[k] = lut565[src[k]];
+                i += chunk;
+            } else {
+                uint16_t px = (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));
+                nga_fb_stage[i++] = lut565[px];
+            }
+        }
+        return;
+    }
     for (uint32_t y = 0; y < ch; y++) {
         uint32_t *dst = nga_fb_stage + (oy + y) * dw + ox;
         for (uint32_t x = 0; x < cw; x++) {
@@ -447,13 +482,7 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
             uint8_t *rp = read_pages[a >> 12];
             uint16_t px = rp ? *(const uint16_t *)(rp + (a & 4095u))
                              : (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));
-            uint32_t r = (px >> 11) & 0x1Fu;
-            uint32_t g = (px >> 5) & 0x3Fu;
-            uint32_t b = px & 0x1Fu;
-            r = (r << 3) | (r >> 2);
-            g = (g << 2) | (g >> 4);
-            b = (b << 3) | (b >> 2);
-            dst[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            dst[x] = lut565[px];
         }
     }
 }
