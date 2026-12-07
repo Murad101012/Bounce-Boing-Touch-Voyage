@@ -272,7 +272,14 @@ static void nga_evdev_init(void) {
         char path[128];
         snprintf(path, sizeof(path), "/dev/input/%s", de->d_name);
         int fd = open(path, O_RDONLY | O_NONBLOCK);
-        if (fd >= 0) nga_ev_fds[nga_ev_nfds++] = fd;
+        if (fd >= 0) {
+            char name[64] = {0};
+            ioctl(fd, EVIOCGNAME(sizeof(name)), name);
+            if (!strstr(name, "pwrkey")) {
+                ioctl(fd, EVIOCGRAB, (void *)1);
+            }
+            nga_ev_fds[nga_ev_nfds++] = fd;
+        }
     }
     closedir(d);
 }
