@@ -2532,6 +2532,29 @@ def repair_hgr_file(name: str, raw: bytes, all_tga: list[str], all_assets: list[
         p += np * 4
         nb = struct.unpack_from(">i", buf, p)[0]; p += 4 + nb * 52
 
+    # Repair corrupted parent_idx on alternating sibling mesh pairs (e.g. spikewall / icespikes_COL):
+    for mi in range(2, len(mesh_prim_links) - 2):
+        nd_cur = mesh_prim_links[mi][0]
+        nd_p2 = mesh_prim_links[mi - 2][0]
+        nd_n2 = mesh_prim_links[mi + 2][0]
+        if nd_p2["name"] != nd_cur["name"] or nd_n2["name"] != nd_cur["name"]:
+            continue
+        p2, cur_par, n2 = nd_p2["par"], nd_cur["par"], nd_n2["par"]
+        if not (p2 < n2 and not (p2 <= cur_par <= n2)):
+            continue
+        partner_pars = [mesh_prim_links[mi - 1][0]["par"], mesh_prim_links[mi + 1][0]["par"]]
+        exp_par = None
+        if n2 - p2 == 2 and (p2 + 1) in partner_pars:
+            exp_par = p2 + 1
+        elif partner_pars[0] == partner_pars[1] and p2 <= partner_pars[0] <= n2:
+            exp_par = partner_pars[0]
+        if exp_par is not None:
+            exp_b = struct.pack(">i", exp_par)
+            raw_b = bytes(buf[nd_cur["par_off"]:nd_cur["par_off"] + 4])
+            if bytes_can_corrupt_to(exp_b, raw_b) and not bytes_can_corrupt_to(struct.pack(">i", cur_par), exp_b):
+                patch_bytes(buf, nd_cur["par_off"], exp_b, log, f"{nd_cur['label']}.par={exp_par}")
+                nd_cur["par"] = exp_par
+
     p = spos[3] + 4
     ncam = struct.unpack_from(">i", buf, p)[0]; p += 4
     for ci in range(ncam):
