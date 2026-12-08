@@ -239,7 +239,13 @@ def build_worldmap(bbv_wm: bytes, bt_wm: bytes) -> bytes:
 
     bbv_texs, bbv_mat_off = parse_textures(bbv_wm)
     bt_texs, bt_mat_off = parse_textures(bt_wm)
-    dst_tex_idx = {nm: i for i, (nm, _) in enumerate(bbv_texs)}
+    new_texs = list(bbv_texs) + [
+        ("bt_worldmap_sheet_02.tga", 0),
+        ("bt_worldmap_sheet_03.tga", 0),
+    ]
+    dst_tex_idx = {nm: i for i, (nm, _) in enumerate(new_texs)}
+    dst_tex_idx["worldmap_sheet_02.tga"] = dst_tex_idx["bt_worldmap_sheet_02.tga"]
+    dst_tex_idx["worldmap_sheet_03.tga"] = dst_tex_idx["bt_worldmap_sheet_03.tga"]
 
     bbv_mats = parse_materials(bbv_wm, bbv_mat_off, bbv_spos[1])
     bt_mats = parse_materials(bt_wm, bt_mat_off, bt_spos[1])
@@ -381,7 +387,11 @@ def build_worldmap(bbv_wm: bytes, bt_wm: bytes) -> bytes:
 
     # Assemble final HGR
     out = bytearray()
-    out += bbv_wm[:bbv_mat_off]
+    out += bbv_wm[:0x27]
+    out += struct.pack(">i", len(new_texs))
+    for nm, tt in new_texs:
+        nb = nm.encode("latin1")
+        out += struct.pack(">H", len(nb)) + nb + struct.pack(">i", tt)
     out += struct.pack(">i", len(new_mats))
     for mb in new_mats:
         out += mb
@@ -419,12 +429,68 @@ def build_worldmap(bbv_wm: bytes, bt_wm: bytes) -> bytes:
     return bytes(out)
 
 
+def strip_showtext_from_hgr(buf: bytes) -> bytes:
+    """Remove showtext actions (and their pacing delay) from level userprops."""
+    spos = find_sentinels(buf)
+    props = parse_userprops(buf, spos[9] + 4)
+    new_props = []
+    for k, v in props:
+        if "showtext" in v:
+            lines = v.split("\r\n")
+            kept = []
+            i = 0
+            while i < len(lines):
+                ln = lines[i]
+                # Drop delay immediately before showtext, and drop showtext itself
+                if "=showtext," in ln:
+                    if kept and "=delay," in kept[-1]:
+                        kept.pop()
+                    i += 1
+                    continue
+                kept.append(ln)
+                i += 1
+            # Renumber aNN= actions sequentially
+            renum = []
+            act_idx = 1
+            for ln in kept:
+                if len(ln) >= 4 and ln[0] == "a" and ln[1:3].isdigit() and ln[3] == "=":
+                    renum.append(f"a{act_idx:02d}{ln[3:]}")
+                    act_idx += 1
+                else:
+                    renum.append(ln)
+            v = "\r\n".join(renum)
+        new_props.append((k, v))
+    out = bytearray(buf[:spos[9] + 4])
+    out += struct.pack(">i", len(new_props))
+    for k, v in new_props:
+        kb = k.encode("latin1")
+        vb = v.encode("latin1")
+        out += struct.pack(">H", len(kb)) + kb + struct.pack(">H", len(vb)) + vb
+    return bytes(out)
+
+
 def main():
     sis_path = "tmp/bounce_touch/Bounce Touch (S60 5th)(Misc).sis"
     sis = sisparse.parse_sis(sis_path)
     files = sis["controller"]["files"]
     payloads = sis["data_units"][sis["controller"].get("data_index", 0)]
     bt = {f["target"].replace("\\", "/").split("/")[-1]: payloads[f["file_index"]] for f in files}
+
+    # Extract BT worldmap sprite sheets under non-colliding names
+    for sheet in ("worldmap_sheet_02.ntx", "worldmap_sheet_03.ntx"):
+        open(f"build/sis-game/bt_{sheet}", "wb").write(bt[sheet])
+
+    # Write the 5 exclusive BT levels with blank showtext popups removed
+    bt_level_map = {
+        "skybean_level05.hgr": "skybean_level05.hgr",
+        "skybean_level07.hgr": "skybean_level07.hgr",
+        "skybean_level06.hgr": "skybean_level06.hgr",
+        "skybean_level04.hgr": "bt_skybean_level04.hgr",
+        "skybean_level08.hgr": "skybean_level08.hgr",
+    }
+    for src_name, dst_name in bt_level_map.items():
+        cleaned = strip_showtext_from_hgr(bt[src_name])
+        open(f"build/sis-game/{dst_name}", "wb").write(cleaned)
 
     bbv_wm = open("tmp/bbv_worldmap_orig.hgr", "rb").read()
     merged_wm = build_worldmap(bbv_wm, bt["worldmap.hgr"])
