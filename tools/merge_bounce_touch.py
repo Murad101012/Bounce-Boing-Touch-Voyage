@@ -175,14 +175,18 @@ def parse_nodes_and_anims(buf: bytes, spos: list[int]):
     return meshes, cams, lights, dums, anims
 
 
-def make_static_anim(name: str, pos: tuple[float, float, float]) -> bytes:
-    """Create a 1-keyframe comp=1 animation at `pos` with identity rot and scale=1."""
+def make_static_anim(
+    name: str,
+    pos: tuple[float, float, float],
+    rot_quat: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0),
+) -> bytes:
+    """Create a 1-keyframe comp=1 animation at `pos` with `rot_quat` and scale=1."""
     nb = name.encode("latin1")
     out = bytearray()
     out += struct.pack(">H", len(nb)) + nb
     out += bytes([0x1E, 0x1E, 0x1E, 0x00, 0x01])
     out += struct.pack(">i4f", 1, pos[0], pos[1], pos[2], 0.0)
-    out += struct.pack(">ii4f", 1, 4, 0.0, 0.0, 0.0, 1.0)
+    out += struct.pack(">ii4f", 1, 4, *rot_quat)
     out += struct.pack(">i4f", 1, 1.0, 1.0, 1.0, 0.0)
     out += struct.pack(">i", 0)
     return bytes(out)
@@ -209,8 +213,8 @@ def make_dummy_node(name: str, pos: tuple[float, float, float], par: int = -1) -
     nb = name.encode("latin1")
     mat12 = (
         1.0, 0.0, 0.0, pos[0],
-        0.0, 1.0, 0.0, pos[1],
-        0.0, 0.0, 1.0, pos[2],
+        0.0, 0.0, -1.0, pos[1],
+        0.0, 1.0, 0.0, pos[2],
     )
     out = bytearray()
     out += struct.pack(">H", len(nb)) + nb
@@ -344,10 +348,11 @@ def build_worldmap(bbv_wm: bytes, bt_wm: bytes) -> bytes:
 
     new_dums = list(bbv_dums)
     new_dum_anims = list(bbv_anims[old_dum_start:])
+    dum_rot_quat = (0.7071067690849304, 0.0, 0.0, 0.7071067690849304)
     for di, pos in enumerate(bt_positions):
         dname = f"D_bt0{di + 1}"
         new_dums.append((dname, bytearray(make_dummy_node(dname, pos, -1))))
-        new_dum_anims.append(bytearray(make_static_anim(dname, pos)))
+        new_dum_anims.append(bytearray(make_static_anim(dname, pos, dum_rot_quat)))
 
     all_anims = (
         new_mesh_anims
