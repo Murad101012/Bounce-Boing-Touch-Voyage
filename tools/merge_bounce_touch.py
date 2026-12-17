@@ -474,6 +474,39 @@ def strip_showtext_from_hgr(buf: bytes) -> bytes:
     return bytes(out)
 
 
+def fix_skybean_level05_ramps(buf: bytes) -> bytes:
+    """Widen pinched -Z ramp edges and drop cliff-drape triangles on col_hill03/col_hill04."""
+    spos = find_sentinels(buf)
+    prims = parse_prims(buf, spos[1] + 4, spos[2])
+    patches = {
+        69: ([12, 18], (20, 23, 28, 29)),  # col_hill03
+        49: ([15, 18], (17,)),             # col_hill04
+    }
+    for pi, (vlist, drop_tris) in patches.items():
+        pb = bytearray(prims[pi])
+        vtx, idx = struct.unpack_from(">ii", pb, 0)
+        pos = 9
+        for _ in range(pb[8]):
+            l1 = struct.unpack_from(">H", pb, pos)[0]; pos += 2 + l1
+            l2 = struct.unpack_from(">H", pb, pos)[0]; pos += 2 + l2
+        pos += 4
+        posSB = struct.unpack_from(">4f", pb, pos); pos += 32
+        new_ly = int(round((-240.0 - posSB[2]) / posSB[0]))
+        for vi in vlist:
+            struct.pack_into("<h", pb, pos + vi * 10 + 2, new_ly)
+        idx_off = pos + vtx * 10
+        for ti in drop_tris:
+            a = struct.unpack_from("<H", pb, idx_off + ti * 6)[0]
+            struct.pack_into("<HHH", pb, idx_off + ti * 6, a, a, a)
+        prims[pi] = bytes(pb)
+    out = bytearray(buf[:spos[1] + 4])
+    out += struct.pack(">i", len(prims))
+    for pb in prims:
+        out += pb
+    out += buf[spos[2]:]
+    return bytes(out)
+
+
 def main():
     sis_path = "tmp/bounce_touch/Bounce Touch (S60 5th)(Misc).sis"
     sis = sisparse.parse_sis(sis_path)
@@ -495,6 +528,8 @@ def main():
     }
     for src_name, dst_name in bt_level_map.items():
         cleaned = strip_showtext_from_hgr(bt[src_name])
+        if dst_name == "skybean_level05.hgr":
+            cleaned = fix_skybean_level05_ramps(cleaned)
         open(f"build/sis-game/{dst_name}", "wb").write(cleaned)
 
     bbv_wm = open("tmp/bbv_worldmap_orig.hgr", "rb").read()
