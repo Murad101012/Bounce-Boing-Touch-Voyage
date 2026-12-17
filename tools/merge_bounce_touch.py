@@ -474,31 +474,117 @@ def strip_showtext_from_hgr(buf: bytes) -> bytes:
     return bytes(out)
 
 
+def _make_flat_ramp_prim(mat_idx: int, world_tx: tuple[float, float, float],
+                         stations: list[tuple[float, float]],
+                         z_left: float = -10320.0, z_right: float = -9760.0) -> bytes:
+    """Build a clean, flat-in-Z ramp collision prim from (world_x, world_y) stations."""
+    wx, wy, wz = world_tx
+    ly_l = z_left - wz
+    ly_r = z_right - wz
+    lverts = []
+    for xw, yw in stations:
+        lx = xw - wx
+        lz = -(yw - wy)
+        lverts.append((lx, ly_l, lz))
+        lverts.append((lx, ly_r, lz))
+
+    bx = min(v[0] for v in lverts)
+    by = min(v[1] for v in lverts)
+    bz = min(v[2] for v in lverts)
+    span = max(
+        max(v[0] for v in lverts) - bx,
+        max(v[1] for v in lverts) - by,
+        max(v[2] for v in lverts) - bz,
+        1.0,
+    )
+    scale = span / 30000.0
+
+    tris = []
+    for i in range(len(stations) - 1):
+        a, b, c, d = 2 * i, 2 * i + 1, 2 * (i + 1), 2 * (i + 1) + 1
+        tris.append((a, c, b))
+        tris.append((b, c, d))
+
+    out = bytearray()
+    out += struct.pack(">ii", len(lverts), len(tris) * 3)
+    out += bytes([2])
+    for dt, df in (("DT_POSITION", "V3_16"), ("DT_TEX0", "V2_16")):
+        dt_b, df_b = dt.encode("latin1"), df.encode("latin1")
+        out += struct.pack(">H", len(dt_b)) + dt_b
+        out += struct.pack(">H", len(df_b)) + df_b
+    out += struct.pack(">HH", mat_idx, 3)
+    out += struct.pack(">4f", scale, bx, by, bz)
+    out += struct.pack(">4f", 1.0 / 4096.0, 0.0, 0.0, 0.0)
+    for lx, ly, lz in lverts:
+        px = int(round((lx - bx) / scale))
+        py = int(round((ly - by) / scale))
+        pz = int(round((lz - bz) / scale))
+        out += struct.pack("<hhhHH", px, py, pz, 0, 0)
+    for a, b, c in tris:
+        out += struct.pack("<HHH", a, b, c)
+    out += bytes([0])  # nbones = 0
+    return bytes(out)
+
+
 def fix_skybean_level05_ramps(buf: bytes) -> bytes:
-    """Widen pinched -Z ramp edges and drop cliff-drape triangles on col_hill03/col_hill04."""
+    """Replace pinched col_hill03/col_hill04 collision meshes with clean flat-in-Z ramps."""
     spos = find_sentinels(buf)
     prims = parse_prims(buf, spos[1] + 4, spos[2])
-    patches = {
-        69: ([12, 18], (20, 23, 28, 29)),  # col_hill03
-        49: ([15, 18], (17,)),             # col_hill04
+    meshes, cams, lights, dums, _ = parse_nodes_and_anims(buf, spos)
+    all_nodes = meshes + cams + lights + dums
+
+    def world_tx(idx: int) -> tuple[float, float, float]:
+        tx, ty, tz = 0.0, 0.0, 0.0
+        cur = idx
+        while 0 <= cur < len(all_nodes):
+            b = all_nodes[cur][1]
+            nl = struct.unpack_from(">H", b, 0)[0]
+            m = struct.unpack_from(">12f", b, 2 + nl)
+            # Only root N_02 etc. has -90 deg X rot; accumulate rotated offset cleanly
+            # Actually compute full 3x4 chain:
+            cur = struct.unpack_from(">i", b, 2 + nl + 56)[0]
+        # Full 3x4 chain
+        chain = []
+        cur = idx
+        while 0 <= cur < len(all_nodes):
+            chain.append(cur)
+            b = all_nodes[cur][1]
+            nl = struct.unpack_from(">H", b, 0)[0]
+            cur = struct.unpack_from(">i", b, 2 + nl + 56)[0]
+        mat = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        for ci in reversed(chain):
+            b = all_nodes[ci][1]
+            nl = struct.unpack_from(">H", b, 0)[0]
+            lm = list(struct.unpack_from(">12f", b, 2 + nl))
+            nxt = [0.0] * 12
+            for r in range(3):
+                for c in range(4):
+                    nxt[r * 4 + c] = (
+                        mat[r * 4 + 0] * lm[0 * 4 + c]
+                        + mat[r * 4 + 1] * lm[1 * 4 + c]
+                        + mat[r * 4 + 2] * lm[2 * 4 + c]
+                        + (mat[r * 4 + 3] if c == 3 else 0.0)
+                    )
+            mat = nxt
+        return (mat[3], mat[7], mat[11])
+
+    ramp_specs = {
+        9: (69, [
+            (5400.0, -5917.0), (5700.0, -6184.0), (6000.0, -6423.0),
+            (6300.0, -6676.0), (6600.0, -6882.0), (6900.0, -7088.0),
+            (7200.0, -7480.0), (7500.0, -7713.0), (7800.0, -7635.0),
+            (8100.0, -7600.0),
+        ]),
+        18: (49, [
+            (11010.0, -7953.0), (11300.0, -8186.0), (11600.0, -8520.0),
+            (11900.0, -8853.0), (12200.0, -9187.0), (12500.0, -9363.0),
+            (12800.0, -9477.0), (13100.0, -9750.0), (13400.0, -9709.0),
+            (13756.0, -9654.0),
+        ]),
     }
-    for pi, (vlist, drop_tris) in patches.items():
-        pb = bytearray(prims[pi])
-        vtx, idx = struct.unpack_from(">ii", pb, 0)
-        pos = 9
-        for _ in range(pb[8]):
-            l1 = struct.unpack_from(">H", pb, pos)[0]; pos += 2 + l1
-            l2 = struct.unpack_from(">H", pb, pos)[0]; pos += 2 + l2
-        pos += 4
-        posSB = struct.unpack_from(">4f", pb, pos); pos += 32
-        new_ly = int(round((-240.0 - posSB[2]) / posSB[0]))
-        for vi in vlist:
-            struct.pack_into("<h", pb, pos + vi * 10 + 2, new_ly)
-        idx_off = pos + vtx * 10
-        for ti in drop_tris:
-            a = struct.unpack_from("<H", pb, idx_off + ti * 6)[0]
-            struct.pack_into("<HHH", pb, idx_off + ti * 6, a, a, a)
-        prims[pi] = bytes(pb)
+    for mi, (pi, stations) in ramp_specs.items():
+        prims[pi] = _make_flat_ramp_prim(2, world_tx(mi), stations)
+
     out = bytearray(buf[:spos[1] + 4])
     out += struct.pack(">i", len(prims))
     for pb in prims:
