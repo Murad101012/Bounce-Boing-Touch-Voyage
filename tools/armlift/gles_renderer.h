@@ -829,7 +829,7 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
             gles_recreate_2d_tex(lw, lh);
             glBindTexture(GL_TEXTURE_2D, gles_tex_2d);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)lw, (GLsizei)lh, GL_RGBA, GL_UNSIGNED_BYTE, bg_rgba);
-            if (gles_bg_zoom_cover) {
+            if (gles_bg_zoom_cover == 1) {
                 /* Zoom ONLY this backdrop quad (into the FBO, before 3D);
                    the 3D scene and HUD keep their normal scale. Y uses the
                    uniform zoom; X stretches further to close the side gaps. */
@@ -1604,11 +1604,17 @@ static void gles_draw_2d_sprites(void) {
            only, biased toward the bottom; HUD/UI sprites keep scale.
            Note sprite NDC y0 is the TOP (+y) and y1 the bottom, so the
            height is (y0 - y1), positive. */
-        if (gles_bg_zoom_cover && (y0 - y1) >= 1.8f) {
+        if (gles_bg_zoom_cover == 1 && (y0 - y1) >= 1.8f) {
             float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
             float hw = (x1 - x0) * 0.5f * gles_bg_sx_for(bgz, nga_fb_w), hh = (y1 - y0) * 0.5f * bgz;
             float oy = (y0 - y1) * 0.5f * (bgz - 1.0f) * (2.0f * bgcrop - 1.0f);
             x0 = cx - hw; x1 = cx + hw; y0 = cy - hh + oy; y1 = cy + hh + oy;
+        } else if (gles_bg_zoom_cover == 2 && (x1 - x0) >= 1.0f && (y0 - y1) <= 0.8f && y1 <= -0.85f) {
+            /* Menu bottom hills strip: wide, short, bottom-aligned.
+               Stretch X only to fill the width; Y untouched. */
+            float cx = (x0 + x1) * 0.5f;
+            float hw = (x1 - x0) * 0.5f * gles_bg_sx_for(1.0f, nga_fb_w);
+            x0 = cx - hw; x1 = cx + hw;
         }
         GlesVert *q = &spr_verts[i * 6];
         q[0] = (GlesVert){ x0, y1, 0, 1, s->u0, s->v1, 1, 1, 1, s->alpha };

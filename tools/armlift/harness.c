@@ -4093,14 +4093,14 @@ static int nga_in_gameplay(void) {
     return (top != 0u && top == game_sc);
 }
 
-/* Helper: returns 1 when the active top scene is WorldMap or
-   LoadingScreenScene -- the two scenes whose BACKGROUND image is
-   zoomed to fill landscape windows (backdrop quad/sprites only;
-   3D scene and HUD keep normal scale). Vptr values are
-   vtable_base+8 (first virtual-function slot; WorldMap ctor assigns
-   &PTR_WorldMap__vfunc_0_000f0844, base 0xF083C). Both forms accepted
-   defensively. (The PopupScene check in nga_enter_should_press_lsk
-   compares against the base 0xEFDC8 only and is likewise off by 8.) */
+/* Helper: bg-zoom kind for the active top scene:
+   1 = WorldMap / LoadingScreenScene (backdrop image zoom+stretch),
+   2 = Menu (stretch only the bottom hills-strip sprite in X),
+   0 = none. Vptr values are vtable_base+8 (first virtual-function
+   slot; WorldMap ctor assigns &PTR_WorldMap__vfunc_0_000f0844, base
+   0xF083C). Both forms accepted defensively. (The PopupScene check in
+   nga_enter_should_press_lsk compares against the base 0xEFDC8 only
+   and is likewise off by 8.) */
 static int nga_is_bg_zoom_scene(void) {
     uint32_t app = guest_read32(0x00400058u);
     if (app < HEAP_BASE || app >= HEAP_BASE + HEAP_SIZE) return 0;
@@ -4112,8 +4112,12 @@ static int nga_is_bg_zoom_scene(void) {
     uint32_t top = guest_read32(sarr + (nsc - 1u) * 4u);
     if (!top || top < HEAP_BASE || top >= HEAP_BASE + HEAP_SIZE) return 0;
     uint32_t vt = guest_read32(top);
-    return vt == 0x000F0844u || vt == 0x000F083Cu ||   /* WorldMap */
-           vt == 0x000F0460u || vt == 0x000F0458u;     /* LoadingScreenScene */
+    if (vt == 0x000F0844u || vt == 0x000F083Cu ||   /* WorldMap */
+        vt == 0x000F0460u || vt == 0x000F0458u)     /* LoadingScreenScene */
+        return 1;
+    if (vt == 0x000F0698u || vt == 0x000F0690u)     /* Menu */
+        return 2;
+    return 0;
 }
 
 /* On softkey-only Menu screens (e.g. Level Complete, Game Over) or PopupScene
