@@ -83,6 +83,26 @@ static uint32_t gles_2d_tex_tick;
 static int gles_frame_tris;
 static float gles_frame_max_y = -2.0f;
 static int gles_death_scene_active;
+/* WorldMap / LoadingScreen: zoom ONLY the backdrop image (the sky quad
+   drawn into the FBO before 3D, and full-frame 2D sprites), not the
+   whole composite. Set per frame by the harness. gles_bg_crop_top:
+   fraction of the vertical overflow cropped from the TOP of the
+   picture (0.5 = centered; >0.5 shows more of the bottom). Envs:
+   NGA_BG_ZOOM (default 1.6), NGA_BG_CROP_TOP (default 0.70). */
+static int gles_bg_zoom_cover;
+static float gles_bg_crop_top = 0.70f;
+static float gles_bg_zoom = 1.6f;
+static void gles_bg_zoom_params(float *z, float *crop) {
+    static int checked = 0;
+    if (!checked) {
+        checked = 1;
+        const char *e = getenv("NGA_BG_CROP_TOP");
+        if (e) { float v = (float)atof(e); if (v >= 0.0f && v <= 1.0f) gles_bg_crop_top = v; }
+        e = getenv("NGA_BG_ZOOM");
+        if (e) { float v = (float)atof(e); if (v >= 1.0f && v <= 3.0f) gles_bg_zoom = v; }
+    }
+    *z = gles_bg_zoom; *crop = gles_bg_crop_top;
+}
 static int gles_had_3d_scene;
 static int gles_pending_clear;
 static uint32_t gles_clear_argb = 0xFF000000u;
@@ -649,7 +669,11 @@ static GLuint gles_get_texture(Context *ctx, uint32_t tex_data, uint32_t palette
 }
 
 /* Draw a fullscreen 2D textured quad into the currently bound framebuffer. */
+static void gles_draw_quad_2d_tint_ex(GLuint tex, int flip_y, int blend, float tint, float sx, float sy, float oy);
 static void gles_draw_quad_2d_tint(GLuint tex, int flip_y, int blend, float tint) {
+    gles_draw_quad_2d_tint_ex(tex, flip_y, blend, tint, 1.0f, 1.0f, 0.0f);
+}
+static void gles_draw_quad_2d_tint_ex(GLuint tex, int flip_y, int blend, float tint, float sx, float sy, float oy) {
     glUseProgram(gles_prog_2d);
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
@@ -668,13 +692,14 @@ static void gles_draw_quad_2d_tint(GLuint tex, int flip_y, int blend, float tint
 
     float v0 = flip_y ? 0.0f : 1.0f;
     float v1 = flip_y ? 1.0f : 0.0f;
+    float qx0 = -sx, qx1 = sx, qy0 = -sy + oy, qy1 = sy + oy;
     GlesVert q[6] = {
-        { -1.0f, -1.0f, 0.0f, 1.0f, 0.0f, v0, tint, tint, tint, 1 },
-        {  1.0f, -1.0f, 0.0f, 1.0f, 1.0f, v0, tint, tint, tint, 1 },
-        {  1.0f,  1.0f, 0.0f, 1.0f, 1.0f, v1, tint, tint, tint, 1 },
-        { -1.0f, -1.0f, 0.0f, 1.0f, 0.0f, v0, tint, tint, tint, 1 },
-        {  1.0f,  1.0f, 0.0f, 1.0f, 1.0f, v1, tint, tint, tint, 1 },
-        { -1.0f,  1.0f, 0.0f, 1.0f, 0.0f, v1, tint, tint, tint, 1 },
+        { qx0, qy0, 0.0f, 1.0f, 0.0f, v0, tint, tint, tint, 1 },
+        { qx1, qy0, 0.0f, 1.0f, 1.0f, v0, tint, tint, tint, 1 },
+        { qx1, qy1, 0.0f, 1.0f, 1.0f, v1, tint, tint, tint, 1 },
+        { qx0, qy0, 0.0f, 1.0f, 0.0f, v0, tint, tint, tint, 1 },
+        { qx1, qy1, 0.0f, 1.0f, 1.0f, v1, tint, tint, tint, 1 },
+        { qx0, qy1, 0.0f, 1.0f, 0.0f, v1, tint, tint, tint, 1 },
     };
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
@@ -789,7 +814,15 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
             gles_recreate_2d_tex(lw, lh);
             glBindTexture(GL_TEXTURE_2D, gles_tex_2d);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)lw, (GLsizei)lh, GL_RGBA, GL_UNSIGNED_BYTE, bg_rgba);
-            gles_draw_quad_2d(gles_tex_2d, 0, 1);
+            if (gles_bg_zoom_cover) {
+                /* Zoom ONLY this backdrop quad (into the FBO, before 3D);
+                   the 3D scene and HUD keep their normal scale. */
+                float z, crop;
+                gles_bg_zoom_params(&z, &crop);
+                gles_draw_quad_2d_tint_ex(gles_tex_2d, 0, 1, 1.0f, z, z, (z - 1.0f) * (2.0f * crop - 1.0f));
+            } else {
+                gles_draw_quad_2d(gles_tex_2d, 0, 1);
+            }
         }
     }
     gles_pending_clear = 0;
@@ -1534,15 +1567,26 @@ static void gles_submit_2d_sprite(Context *ctx, uint32_t fb_addr, uint32_t fb_w,
 static void gles_draw_2d_sprites(void) {
     if (gles_2d_sprite_count == 0) return;
     static GlesVert spr_verts[GLES_MAX_2D_SPRITES * 6];
+    float bgz = 1.0f, bgcrop = 0.5f;
+    if (gles_bg_zoom_cover) gles_bg_zoom_params(&bgz, &bgcrop);
     for (int i = 0; i < gles_2d_sprite_count; i++) {
         Gles2DSprite *s = &gles_2d_sprites[i];
+        float x0 = s->x0, y0 = s->y0, x1 = s->x1, y1 = s->y1;
+        /* Backdrop sprites (cover ~whole frame): zoom image only, biased
+           toward the bottom; HUD/UI sprites keep their scale. */
+        if (gles_bg_zoom_cover && x0 <= -0.9f && x1 >= 0.9f && y0 <= -0.9f && y1 >= 0.9f) {
+            float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+            float hw = (x1 - x0) * 0.5f * bgz, hh = (y1 - y0) * 0.5f * bgz;
+            float oy = (y1 - y0) * 0.5f * (bgz - 1.0f) * (2.0f * bgcrop - 1.0f);
+            x0 = cx - hw; x1 = cx + hw; y0 = cy - hh + oy; y1 = cy + hh + oy;
+        }
         GlesVert *q = &spr_verts[i * 6];
-        q[0] = (GlesVert){ s->x0, s->y1, 0, 1, s->u0, s->v1, 1, 1, 1, s->alpha };
-        q[1] = (GlesVert){ s->x1, s->y1, 0, 1, s->u1, s->v1, 1, 1, 1, s->alpha };
-        q[2] = (GlesVert){ s->x1, s->y0, 0, 1, s->u1, s->v0, 1, 1, 1, s->alpha };
-        q[3] = (GlesVert){ s->x0, s->y1, 0, 1, s->u0, s->v1, 1, 1, 1, s->alpha };
-        q[4] = (GlesVert){ s->x1, s->y0, 0, 1, s->u1, s->v0, 1, 1, 1, s->alpha };
-        q[5] = (GlesVert){ s->x0, s->y0, 0, 1, s->u0, s->v0, 1, 1, 1, s->alpha };
+        q[0] = (GlesVert){ x0, y1, 0, 1, s->u0, s->v1, 1, 1, 1, s->alpha };
+        q[1] = (GlesVert){ x1, y1, 0, 1, s->u1, s->v1, 1, 1, 1, s->alpha };
+        q[2] = (GlesVert){ x1, y0, 0, 1, s->u1, s->v0, 1, 1, 1, s->alpha };
+        q[3] = (GlesVert){ x0, y1, 0, 1, s->u0, s->v1, 1, 1, 1, s->alpha };
+        q[4] = (GlesVert){ x1, y0, 0, 1, s->u1, s->v0, 1, 1, 1, s->alpha };
+        q[5] = (GlesVert){ x0, y0, 0, 1, s->u0, s->v0, 1, 1, 1, s->alpha };
     }
 
     glUseProgram(gles_prog_2d);
