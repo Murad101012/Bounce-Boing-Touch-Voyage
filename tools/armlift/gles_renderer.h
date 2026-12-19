@@ -1588,9 +1588,10 @@ static void gles_draw_2d_sprites(void) {
     for (int i = 0; i < gles_2d_sprite_count; i++) {
         Gles2DSprite *s = &gles_2d_sprites[i];
         float x0 = s->x0, y0 = s->y0, x1 = s->x1, y1 = s->y1;
-        /* Backdrop sprites (cover ~whole frame): zoom image only, biased
-           toward the bottom; HUD/UI sprites keep their scale. */
-        if (gles_bg_zoom_cover && x0 <= -0.9f && x1 >= 0.9f && y0 <= -0.9f && y1 >= 0.9f) {
+        /* Backdrop sprites (cover ~whole frame height; in a wide logical
+           fb a portrait backdrop is only ~half the NDC width): zoom image
+           only, biased toward the bottom; HUD/UI sprites keep scale. */
+        if (gles_bg_zoom_cover && (x1 - x0) >= 1.0f && (y1 - y0) >= 1.8f) {
             float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
             float hw = (x1 - x0) * 0.5f * gles_bg_sx_for(bgz, nga_fb_w), hh = (y1 - y0) * 0.5f * bgz;
             float oy = (y1 - y0) * 0.5f * (bgz - 1.0f) * (2.0f * bgcrop - 1.0f);
@@ -1791,6 +1792,11 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
         } else if (has_2d_overlay) {
             gles_draw_quad_2d(gles_tex_2d, 0, 1);
         }
+    } else if (gles_bg_zoom_cover && gles_2d_sprite_count > 0) {
+        /* Loading screen (pure 2D, sprites captured): draw sprites only —
+           backdrop sprite scaled, bar/text sprites at normal scale.
+           The flattened fb quad is skipped (scaling it would zoom all). */
+        gles_draw_2d_sprites();
     } else if (has_2d_overlay) {
         gles_draw_quad_2d(gles_tex_2d, 0, 0);
     }
