@@ -511,13 +511,16 @@ def _rebuild_ramp_prim(pb: bytes, stations_idx: list[list[int]], skirt_idx: list
     the hill at the bottom of the steep face:
     * U-trough banking: outer columns sit ~25-30 units higher than inner ones
       at every station (lz of outer = inner), twisting every quad.
-    * The bottom corner (station 3, where the -52deg steep face meets the
-      runout) and station 4 are sharp 16-21deg kinks. At the speed reached
-      down the face the discrete sphere solver digs into the corner and
-      ejects the ball sideways off the ribbon. Both corners are filleted
-      with quadratic-Bezier insert stations (tangent length 110 local units,
-      deviation from the authored corner <= ~10 units, well under a ball
-      radius and invisible against the separate visual hill mesh).
+    * Stations 3-6 are sharp 16-22deg concave kinks (bottom corner where the
+      -52deg steep face meets the runout, then the lip stations where the
+      slope reverses and steepens to the launch lip). At the speed reached
+      down the face the discrete sphere solver digs into each kink and
+      ejects the ball sideways off the ribbon -- reported first at station
+      3, then (after filleting 3/4) at the lip stations 5/6. All four
+      corners are filleted with quadratic-Bezier insert stations (tangent
+      length 110 local units, deviation from the authored corner <= ~10
+      units, well under a ball radius and invisible against the separate
+      visual hill mesh).
     """
     fmts, mat, ptype, posSB, uvSB, verts, uvs = _decode_ramp_prim(pb)
     scale, bx, by, bz = posSB
@@ -557,7 +560,12 @@ def _rebuild_ramp_prim(pb: bytes, stations_idx: list[list[int]], skirt_idx: list
         # transpose: 5 stations x 4 columns
         return [[out[c][j] for c in range(4)] for j in range(5)]
 
-    new_stations = stations[0:3] + fillet(3) + fillet(4) + stations[5:8]
+    new_stations = []
+    for k in range(8):
+        if k in (3, 4, 5, 6):
+            new_stations += fillet(k)
+        else:
+            new_stations.append(stations[k])
 
     verts_new, uvs_new = [], []
     for grp in new_stations:
@@ -600,12 +608,37 @@ def _rebuild_ramp_prim(pb: bytes, stations_idx: list[list[int]], skirt_idx: list
     return bytes(out)
 
 
+def _add_speedmul_executetype(buf: bytes) -> bytes:
+    """Add executetype=0 to T_speedmul01/02 userprops (if missing).
+
+    Every OBB trigger in the native BBV levels carries executetype=0; the BT
+    speedmul triggers on both hill runouts lack it. Whatever the BBV engine
+    defaults to without the key, aligning these two triggers with every
+    other passable OBB trigger in the game is the safe reading. Their
+    actions (greater,speed01,850 / speedmul,100) are unchanged."""
+    spos = find_sentinels(buf)
+    props = parse_userprops(buf, spos[9] + 4)
+    new_props = []
+    for k, v in props:
+        if k in ("T_speedmul01", "T_speedmul02") and "executetype" not in v:
+            v = v.replace("collisiontype=OBB\r\n", "collisiontype=OBB\r\nexecutetype=0\r\n", 1)
+        new_props.append((k, v))
+    out = bytearray(buf[:spos[9] + 4])
+    out += struct.pack(">i", len(new_props))
+    for k, v in new_props:
+        kb = k.encode("latin1")
+        vb = v.encode("latin1")
+        out += struct.pack(">H", len(kb)) + kb + struct.pack(">H", len(vb)) + vb
+    return bytes(out)
+
+
 def fix_skybean_level05_ramps(buf: bytes) -> bytes:
     """Rebuild col_hill03 (prim 69) / col_hill04 (prim 49) collision ribbons:
-    flatten U-trough banking and fillet the bottom-corner kinks (stations 3,4)
+    flatten U-trough banking and fillet the runout kinks (stations 3,4,5,6)
     so the ball no longer digs in and bounces sideways off the hill. See
     _rebuild_ramp_prim. Vertex indices below are the authored BT layout
     (first two stations interleaved, seam duplicates in prim 69)."""
+    buf = _add_speedmul_executetype(buf)
     spos = find_sentinels(buf)
     prims = parse_prims(buf, spos[1] + 4, spos[2])
     # prim 69: stations as authored; verts 22-25 duplicate station 0 (seam),
