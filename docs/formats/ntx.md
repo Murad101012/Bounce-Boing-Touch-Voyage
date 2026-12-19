@@ -20,7 +20,7 @@ All scalars are little endian.
 | 0x00 | u16 | format version, always `0x0104` |
 | 0x02 | u16 | width in pixels |
 | 0x04 | u16 | height in pixels |
-| 0x06 | u16 | 7 or 15 - the bit depth the texture was authored at |
+| 0x06 | u16 | 7, 15 or 16 - the source bit depth the texture was authored at |
 | 0x08 | u16 | palette entry count; zero means the image is not paletted |
 | 0x0A | u32 | flags (0 or 1) |
 | 0x0E | u16[] | the palette, `count` entries, only when the count is not zero |
@@ -30,12 +30,13 @@ The pixel data is:
 
 * **paletted** (`count != 0`): one byte per pixel, an index into the
   palette.  `width * height` bytes.
-* **direct** (`count == 0`): two bytes per pixel, RGB565.
-  `width * height * 2` bytes.
+* **direct** (`count == 0`): two bytes per pixel, packed **ARGB4444**
+  (the same packed format as a palette entry). `width * height * 2`
+  bytes.
 
-## The palette
+## The palette and direct pixels
 
-Each entry is **ARGB4444**:
+Each palette entry, and each direct pixel, is **ARGB4444**:
 
 ```
   bits 15..12  alpha   (0..15)

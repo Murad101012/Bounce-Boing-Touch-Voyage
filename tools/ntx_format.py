@@ -17,7 +17,7 @@ Layout (all scalars little endian):
     ...   bytes  the pixels
 
 A texture with a palette is 8 bit indexed (one byte per pixel); a
-texture without one is 16 bit direct (two bytes per pixel).
+texture without one is 16 bit direct ARGB4444 (two bytes per pixel).
 
 Usage:
     tools/ntx_format.py <file.ntx> [...]
@@ -43,15 +43,13 @@ def parse(data, path="?"):
     if npal:
         palette = list(struct.unpack_from("<%dH" % npal, data, pos))
         pos += 2 * npal
-    else:
-        width = height = 0
 
     if npal:
         pixels = data[pos:pos + width * height]
         fmt = "indexed"
     else:
         pixels = data[pos:pos + width * height * 2]
-        fmt = "rgb565"
+        fmt = "argb4444"
 
     return {
         "path": path,
@@ -100,11 +98,12 @@ def to_rgba(info):
         px = info["pixels"]
         for i in range(w * h):
             v = struct.unpack_from("<H", px, i * 2)[0] if (i * 2 + 1) < len(px) else 0
+            r, g, b, a = palette_rgba(v)
             o = i * 4
-            out[o] = (v >> 11) & 0x1F
-            out[o + 1] = (v >> 5) & 0x3F
-            out[o + 2] = v & 0x1F
-            out[o + 3] = 255
+            out[o] = r
+            out[o + 1] = g
+            out[o + 2] = b
+            out[o + 3] = a
     return bytes(out)
 
 
