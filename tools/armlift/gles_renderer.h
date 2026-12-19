@@ -1588,10 +1588,9 @@ static void gles_draw_2d_sprites(void) {
     for (int i = 0; i < gles_2d_sprite_count; i++) {
         Gles2DSprite *s = &gles_2d_sprites[i];
         float x0 = s->x0, y0 = s->y0, x1 = s->x1, y1 = s->y1;
-        /* Backdrop sprites (cover ~whole frame height; in a wide logical
-           fb a portrait backdrop is only ~half the NDC width): zoom image
-           only, biased toward the bottom; HUD/UI sprites keep scale. */
-        if (gles_bg_zoom_cover && (x1 - x0) >= 1.0f && (y1 - y0) >= 1.8f) {
+        /* Backdrop sprites (cover ~whole frame): zoom image only, biased
+           toward the bottom; HUD/UI sprites keep their scale. */
+        if (gles_bg_zoom_cover && x0 <= -0.9f && x1 >= 0.9f && y0 <= -0.9f && y1 >= 0.9f) {
             float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
             float hw = (x1 - x0) * 0.5f * gles_bg_sx_for(bgz, nga_fb_w), hh = (y1 - y0) * 0.5f * bgz;
             float oy = (y1 - y0) * 0.5f * (bgz - 1.0f) * (2.0f * bgcrop - 1.0f);
@@ -1793,15 +1792,7 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
             gles_draw_quad_2d(gles_tex_2d, 0, 1);
         }
     } else if (has_2d_overlay) {
-        if (gles_bg_zoom_cover) {
-            /* Loading screen (pure 2D): the framebuffer texture IS the
-               backdrop picture (+ bar) — zoom+stretch it the same way. */
-            float z, crop;
-            gles_bg_zoom_params(&z, &crop);
-            gles_draw_quad_2d_tint_ex(gles_tex_2d, 0, 0, 1.0f, gles_bg_sx_for(z, lw), z, (z - 1.0f) * (2.0f * crop - 1.0f));
-        } else {
-            gles_draw_quad_2d(gles_tex_2d, 0, 0);
-        }
+        gles_draw_quad_2d(gles_tex_2d, 0, 0);
     }
 
     glViewport(0, 0, ww, wh);
