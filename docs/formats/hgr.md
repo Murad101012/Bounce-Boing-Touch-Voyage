@@ -127,6 +127,20 @@ and lets the game's own loader run unchanged.
   heuristically (`hypno_level01.hgr`, `mushroom_level03.hgr`).
 * `skybean_level04.hgr` uses a different 0x24 value; treated as per-scene.
 
+## Prim vertex layout (planar)
+
+A prim header is: `vtx:i32be, idx:i32be, nfmt:u8`, then per format two
+BE-length-prefixed strings (`DT_*`, `DF_*`), then `mat:u16be, ptype:u16be`,
+`posSB:4xf32be` (scale, bx, by, bz), `uvSB:4xf32be`. Vertex data is
+**planar, not interleaved**: the DT_POSITION block first (`vtx` × 6 bytes
+of `<hhh` for V3_16; local float = base + scale·raw), then the DT_TEX0
+block (`vtx` × 4 bytes `<HH` for V2_16, 0..16383-ish), then `idx` u16le
+indices, then a bone-count byte. `tools/repair_hgr.py` is the reference
+decoder (`repair_prim_uvs`: UVs at `data_off + vtx*6`). World transform:
+node 12-float matrices (BE) composed root→leaf; in `skybean_level05`
+worldX~localX, worldY~-localZ (height), worldZ~localY (lateral).
+`tools/check_skybean_ramps.py` decodes `col_hill03/04` as a worked example.
+
 ## Next
 
 Decode the body by cross-referencing the loader's read order against the

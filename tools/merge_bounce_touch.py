@@ -2,6 +2,7 @@
 """Merge the 5 exclusive Bounce Touch levels into BBV's build/sis-game/ and
 extend worldmap.hgr with a left-hand staircase branch from D_skybean02.
 """
+import math
 import os
 import struct
 import sys
@@ -474,44 +475,153 @@ def strip_showtext_from_hgr(buf: bytes) -> bytes:
     return bytes(out)
 
 
+def _decode_ramp_prim(pb: bytes):
+    """Decode a planar POS(V3_16)+TEX0(V2_16) prim: position block (vtx*6) then
+    UV block (vtx*4) then indices. (Vertex data is planar, NOT interleaved --
+    see repair_prim_uvs in repair_hgr.py: UVs live at data_off + vtx*6.)"""
+    vtx, idx = struct.unpack_from(">ii", pb, 0)
+    pos = 8
+    nfmt = pb[pos]; pos += 1
+    fmts = []
+    for _ in range(nfmt):
+        l1 = struct.unpack_from(">H", pb, pos)[0]; dt = pb[pos + 2:pos + 2 + l1].decode("latin1"); pos += 2 + l1
+        l2 = struct.unpack_from(">H", pb, pos)[0]; df = pb[pos + 2:pos + 2 + l2].decode("latin1"); pos += 2 + l2
+        fmts.append((dt, df))
+    assert fmts == [("DT_POSITION", "V3_16"), ("DT_TEX0", "V2_16")], fmts
+    mat, ptype = struct.unpack_from(">HH", pb, pos); pos += 4
+    posSB = struct.unpack_from(">4f", pb, pos); pos += 16
+    uvSB = struct.unpack_from(">4f", pb, pos); pos += 16
+    scale, bx, by, bz = posSB
+    verts = []
+    for i in range(vtx):
+        px, py, pz = struct.unpack_from("<hhh", pb, pos + i * 6)
+        verts.append((bx + scale * px, by + scale * py, bz + scale * pz))
+    uvs = [struct.unpack_from("<HH", pb, pos + vtx * 6 + i * 4) for i in range(vtx)]
+    return fmts, mat, ptype, posSB, uvSB, verts, uvs
+
+
+def _rebuild_ramp_prim(pb: bytes, stations_idx: list[list[int]], skirt_idx: list[int]) -> bytes:
+    """Rebuild a col_hill ramp prim as a clean planar ribbon.
+
+    stations_idx: 8 stations x 4 vertex indices (outer_l, inner_l, inner_r, outer_r).
+    Work is done in prim-local floats (lx, ly, lz); world = node_mat * local with
+    worldX~lx, worldY~-lz (height), worldZ~ly (lateral).
+
+    Two defects are repaired, both reported as the ball bouncing sideways off
+    the hill at the bottom of the steep face:
+    * U-trough banking: outer columns sit ~25-30 units higher than inner ones
+      at every station (lz of outer = inner), twisting every quad.
+    * The bottom corner (station 3, where the -52deg steep face meets the
+      runout) and station 4 are sharp 16-21deg kinks. At the speed reached
+      down the face the discrete sphere solver digs into the corner and
+      ejects the ball sideways off the ribbon. Both corners are filleted
+      with quadratic-Bezier insert stations (tangent length 110 local units,
+      deviation from the authored corner <= ~10 units, well under a ball
+      radius and invisible against the separate visual hill mesh).
+    """
+    fmts, mat, ptype, posSB, uvSB, verts, uvs = _decode_ramp_prim(pb)
+    scale, bx, by, bz = posSB
+
+    # Original stations as (pos, uv) per column, with banking flattened:
+    # every column takes the inner-left column's lz (height).
+    stations = []
+    for grp in stations_idx:
+        gz = verts[grp[1]][2]
+        stations.append([( (verts[vi][0], verts[vi][1], gz), uvs[vi]) for vi in grp])
+
+    def dist(p, q):
+        return math.dist(p, q)
+
+    def lerp_pt(a, b, t):
+        return tuple(a[i] + (b[i] - a[i]) * t for i in range(3))
+
+    def lerp_uv(a, b, t):
+        return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+
+    def fillet(k, tangent=110.0):
+        """5 stations replacing corner station k: tangent pts + 3 Bezier pts."""
+        out = []
+        for c in range(4):
+            (pa, ua), (pb_, ub), (pc, uc) = stations[k - 1][c], stations[k][c], stations[k + 1][c]
+            dab, dbc = dist(pa, pb_), dist(pb_, pc)
+            t1 = lerp_pt(pb_, pa, tangent / dab); u1 = lerp_uv(ub, ua, tangent / dab)
+            t2 = lerp_pt(pb_, pc, tangent / dbc); u2 = lerp_uv(ub, uc, tangent / dbc)
+            pts = []
+            for t in (0.0, 0.25, 0.5, 0.75, 1.0):
+                mt = 1.0 - t
+                p = tuple(mt * mt * t1[i] + 2 * mt * t * pb_[i] + t * t * t2[i] for i in range(3))
+                uv = (mt * mt * u1[0] + 2 * mt * t * ub[0] + t * t * u2[0],
+                      mt * mt * u1[1] + 2 * mt * t * ub[1] + t * t * u2[1])
+                pts.append((p, uv))
+            out.append(pts)
+        # transpose: 5 stations x 4 columns
+        return [[out[c][j] for c in range(4)] for j in range(5)]
+
+    new_stations = stations[0:3] + fillet(3) + fillet(4) + stations[5:8]
+
+    verts_new, uvs_new = [], []
+    for grp in new_stations:
+        for p, uv in grp:
+            verts_new.append(p); uvs_new.append(uv)
+    skirt_pos = []
+    for vi in skirt_idx:
+        skirt_pos.append((verts[vi], uvs[vi]))
+    for p, uv in skirt_pos:
+        verts_new.append(p); uvs_new.append(uv)
+
+    tris = []
+    for si in range(len(new_stations) - 1):
+        a, b = si * 4, (si + 1) * 4
+        for c in range(3):
+            tris.append((a + c, a + c + 1, b + c + 1))
+            tris.append((b + c + 1, b + c, a + c))
+    if skirt_pos:
+        sk0, sk1 = len(new_stations) * 4, len(new_stations) * 4 + 1
+        tris += [(sk0, 1, 0), (sk1, 3, 2), (sk0, sk1, 2), (2, 1, sk0)]
+
+    out = bytearray()
+    out += struct.pack(">ii", len(verts_new), len(tris) * 3)
+    out += bytes([len(fmts)])
+    for dt, df in fmts:
+        dtb, dfb = dt.encode("latin1"), df.encode("latin1")
+        out += struct.pack(">H", len(dtb)) + dtb + struct.pack(">H", len(dfb)) + dfb
+    out += struct.pack(">HH", mat, ptype)
+    out += struct.pack(">4f", *posSB)
+    out += struct.pack(">4f", *uvSB)
+    for (lx, ly, lz) in verts_new:
+        q = [max(-32768, min(32767, int(round((v - b) / scale))))
+             for v, b in ((lx, bx), (ly, by), (lz, bz))]
+        out += struct.pack("<hhh", *q)
+    for (u, v) in uvs_new:
+        out += struct.pack("<HH", max(0, min(65535, int(round(u)))), max(0, min(65535, int(round(v)))))
+    for a, b, c in tris:
+        out += struct.pack("<HHH", a, b, c)
+    out += bytes([0])  # nbones
+    return bytes(out)
+
+
 def fix_skybean_level05_ramps(buf: bytes) -> bytes:
-    """Flatten the U-trough banking on col_hill03 (prim 69) and col_hill04 (prim 49)
-    in planar V3_16 layout so high-speed runs do not bank sideways into T_speedmul01/02."""
+    """Rebuild col_hill03 (prim 69) / col_hill04 (prim 49) collision ribbons:
+    flatten U-trough banking and fillet the bottom-corner kinks (stations 3,4)
+    so the ball no longer digs in and bounces sideways off the hill. See
+    _rebuild_ramp_prim. Vertex indices below are the authored BT layout
+    (first two stations interleaved, seam duplicates in prim 69)."""
     spos = find_sentinels(buf)
     prims = parse_prims(buf, spos[1] + 4, spos[2])
-    station_groups = {
-        69: [  # col_hill03: (outer_l, inner_l, inner_r, outer_r)
-            (1, 2, 4, 6),
-            (8, 9, 10, 11),
-            (12, 13, 14, 15),
-            (16, 17, 18, 19),
-            (20, 21, 26, 27),
-            (28, 29, 30, 31),
-            (32, 33, 34, 35),
-        ],
-        49: [  # col_hill04
-            (1, 2, 4, 6),
-            (8, 9, 10, 11),
-            (12, 13, 14, 15),
-            (16, 17, 18, 19),
-            (20, 21, 22, 23),
-            (24, 25, 26, 27),
-            (28, 29, 30, 31),
-        ],
-    }
-    for pi, groups in station_groups.items():
-        pb = bytearray(prims[pi])
-        pos = 9
-        for _ in range(pb[8]):
-            l1 = struct.unpack_from(">H", pb, pos)[0]; pos += 2 + l1
-            l2 = struct.unpack_from(">H", pb, pos)[0]; pos += 2 + l2
-        pos += 4 + 32  # mat(2)+ptype(2)+posSB(16)+uvSB(16)
-        for ol, il, ir, or_ in groups:
-            # Planar V3_16 positions: 6 bytes per vertex at pos + vi*6; pz is -world_y.
-            _, _, pz_in = struct.unpack_from("<hhh", pb, pos + il * 6)
-            struct.pack_into("<h", pb, pos + ol * 6 + 4, pz_in)
-            struct.pack_into("<h", pb, pos + or_ * 6 + 4, pz_in)
-        prims[pi] = bytes(pb)
+    # prim 69: stations as authored; verts 22-25 duplicate station 0 (seam),
+    # 36/37 are the start-skirt drop verts.
+    prims[69] = _rebuild_ramp_prim(
+        prims[69],
+        [[0, 3, 5, 7], [1, 2, 4, 6], [8, 9, 10, 11], [12, 13, 14, 15],
+         [16, 17, 18, 19], [20, 21, 26, 27], [28, 29, 30, 31], [32, 33, 34, 35]],
+        [36, 37],
+    )
+    prims[49] = _rebuild_ramp_prim(
+        prims[49],
+        [[0, 3, 5, 7], [1, 2, 4, 6], [8, 9, 10, 11], [12, 13, 14, 15],
+         [16, 17, 18, 19], [20, 21, 22, 23], [24, 25, 26, 27], [28, 29, 30, 31]],
+        [],
+    )
     out = bytearray(buf[:spos[1] + 4])
     out += struct.pack(">i", len(prims))
     for pb in prims:
