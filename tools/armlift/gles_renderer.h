@@ -83,6 +83,14 @@ static uint32_t gles_2d_tex_tick;
 static int gles_frame_tris;
 static float gles_frame_max_y = -2.0f;
 static int gles_death_scene_active;
+/* WorldMap / LoadingScreen present cover-fit (fill window width, crop
+   vertically) instead of centered letterbox-fit, so the portrait Nokia
+   backgrounds fill landscape windows. Set per frame by the harness.
+   gles_bg_crop_top: fraction of the vertical overflow cropped from the
+   TOP of the picture (0.5 = centered; >0.5 shows more of the bottom).
+   Override with NGA_BG_CROP_TOP=0..1. */
+static int gles_bg_zoom_cover;
+static float gles_bg_crop_top = 0.70f;
 static int gles_had_3d_scene;
 static int gles_pending_clear;
 static uint32_t gles_clear_argb = 0xFF000000u;
@@ -1625,6 +1633,26 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
             vh = (int)((double)ww / fb_asp + 0.5);
             if (vh > wh) vh = wh;
             vy = (wh - vh) / 2;
+        }
+        /* WorldMap / LoadingScreen backgrounds: cover-zoom on wide windows.
+           Fill the window width and crop the vertical overflow, biased so
+           more of the bottom of the picture shows (gles_bg_crop_top of the
+           overflow is cropped from the top; 0.5 would be centered). */
+        if (gles_bg_zoom_cover && win_asp > fb_asp * 1.005) {
+            static int bg_env_checked = 0;
+            if (!bg_env_checked) {
+                bg_env_checked = 1;
+                const char *e = getenv("NGA_BG_CROP_TOP");
+                if (e) { float v = (float)atof(e); if (v >= 0.0f && v <= 1.0f) gles_bg_crop_top = v; }
+            }
+            vw = ww; vx = 0;
+            vh = (int)((double)ww / fb_asp + 0.5);
+            if (vh > wh) {
+                int overflow = vh - wh;
+                vy = -(int)((double)overflow * (1.0 - (double)gles_bg_crop_top) + 0.5);
+            } else {
+                vy = (wh - vh) / 2;
+            }
         }
     }
     glViewport(vx, vy, vw, vh);
