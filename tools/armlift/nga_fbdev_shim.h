@@ -705,10 +705,6 @@ static char gles_renderer_short[64] = "FBDEV CPU";
 static char gles_vendor_name[64] = "Linux";
 static int gles_frame_tris = 0;
 static int gles_death_scene_active = 0;
-/* Mirrors gles_renderer.h (harness sets these per frame); fbdev panels are
-   portrait, so cover-zoom is not applied here. */
-static int gles_bg_zoom_cover;
-static float gles_bg_crop_top = 0.70f;
 static int gles_had_3d_scene = 0;
 static int gles_pending_clear = 0;
 static uint32_t gles_clear_argb = 0xFF000000u;
