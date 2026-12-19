@@ -92,6 +92,7 @@ static int gles_death_scene_active;
 static int gles_bg_zoom_cover;
 static float gles_bg_crop_top = 0.70f;
 static float gles_bg_zoom = 1.6f;
+static float gles_bg_stretch = 0.0f; /* 0 = auto from fb width */
 static void gles_bg_zoom_params(float *z, float *crop) {
     static int checked = 0;
     if (!checked) {
@@ -100,8 +101,22 @@ static void gles_bg_zoom_params(float *z, float *crop) {
         if (e) { float v = (float)atof(e); if (v >= 0.0f && v <= 1.0f) gles_bg_crop_top = v; }
         e = getenv("NGA_BG_ZOOM");
         if (e) { float v = (float)atof(e); if (v >= 1.0f && v <= 3.0f) gles_bg_zoom = v; }
+        e = getenv("NGA_BG_STRETCH");
+        if (e) { float v = (float)atof(e); if (v >= 1.0f && v <= 3.0f) gles_bg_stretch = v; }
     }
     *z = gles_bg_zoom; *crop = gles_bg_crop_top;
+}
+/* Horizontal scale for the backdrop: the uniform zoom (sy) alone closes
+   ~70% of the side gaps; stretch X beyond it so the portrait content
+   (240 logical px wide inside a wider fb) fills the width completely.
+   Auto: sx = max(sy, fb_w/240 * 1.02). NGA_BG_STRETCH overrides as a
+   multiplier on sy. */
+static float gles_bg_sx_for(float sy, uint32_t fb_w) {
+    float z, crop;
+    gles_bg_zoom_params(&z, &crop);
+    if (gles_bg_stretch > 0.0f) return sy * gles_bg_stretch;
+    float need = (float)fb_w / 240.0f * 1.02f;
+    return need > sy ? need : sy;
 }
 static int gles_had_3d_scene;
 static int gles_pending_clear;
@@ -816,10 +831,11 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)lw, (GLsizei)lh, GL_RGBA, GL_UNSIGNED_BYTE, bg_rgba);
             if (gles_bg_zoom_cover) {
                 /* Zoom ONLY this backdrop quad (into the FBO, before 3D);
-                   the 3D scene and HUD keep their normal scale. */
+                   the 3D scene and HUD keep their normal scale. Y uses the
+                   uniform zoom; X stretches further to close the side gaps. */
                 float z, crop;
                 gles_bg_zoom_params(&z, &crop);
-                gles_draw_quad_2d_tint_ex(gles_tex_2d, 0, 1, 1.0f, z, z, (z - 1.0f) * (2.0f * crop - 1.0f));
+                gles_draw_quad_2d_tint_ex(gles_tex_2d, 0, 1, 1.0f, gles_bg_sx_for(z, lw), z, (z - 1.0f) * (2.0f * crop - 1.0f));
             } else {
                 gles_draw_quad_2d(gles_tex_2d, 0, 1);
             }
@@ -1576,7 +1592,7 @@ static void gles_draw_2d_sprites(void) {
            toward the bottom; HUD/UI sprites keep their scale. */
         if (gles_bg_zoom_cover && x0 <= -0.9f && x1 >= 0.9f && y0 <= -0.9f && y1 >= 0.9f) {
             float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
-            float hw = (x1 - x0) * 0.5f * bgz, hh = (y1 - y0) * 0.5f * bgz;
+            float hw = (x1 - x0) * 0.5f * gles_bg_sx_for(bgz, nga_fb_w), hh = (y1 - y0) * 0.5f * bgz;
             float oy = (y1 - y0) * 0.5f * (bgz - 1.0f) * (2.0f * bgcrop - 1.0f);
             x0 = cx - hw; x1 = cx + hw; y0 = cy - hh + oy; y1 = cy + hh + oy;
         }

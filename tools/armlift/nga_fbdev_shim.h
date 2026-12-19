@@ -710,7 +710,9 @@ static int gles_death_scene_active = 0;
 static int gles_bg_zoom_cover;
 static float gles_bg_crop_top = 0.70f;
 static float gles_bg_zoom = 1.6f;
+static float gles_bg_stretch = 0.0f;
 static void gles_bg_zoom_params(float *z, float *crop) { *z = gles_bg_zoom; *crop = gles_bg_crop_top; }
+static float gles_bg_sx_for(float sy, uint32_t fb_w) { (void)fb_w; return sy; }
 static int gles_had_3d_scene = 0;
 static int gles_pending_clear = 0;
 static uint32_t gles_clear_argb = 0xFF000000u;
