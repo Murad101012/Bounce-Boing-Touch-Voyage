@@ -4080,16 +4080,28 @@ static int nga_in_gameplay(void) {
    defensively. (The PopupScene check in nga_enter_should_press_lsk
    compares against the base 0xEFDC8 only and is likewise off by 8.) */
 static int nga_is_bg_zoom_scene(void) {
+    static int dbg = -1;
+    if (dbg < 0) dbg = getenv("NGA_BG_DEBUG") ? 1 : 0;
+    static uint32_t last_vt = 0xFFFFFFFFu;
     uint32_t app = guest_read32(0x00400058u);
-    if (app < HEAP_BASE || app >= HEAP_BASE + HEAP_SIZE) return 0;
-    uint32_t gfm = guest_read32(app + 0x270u);
-    if (gfm < HEAP_BASE || gfm >= HEAP_BASE + HEAP_SIZE) return 0;
-    uint32_t nsc = guest_read32(gfm + 0x128u);
-    uint32_t sarr = guest_read32(gfm + 0x124u);
-    if (nsc == 0 || sarr < HEAP_BASE || sarr >= HEAP_BASE + HEAP_SIZE) return 0;
-    uint32_t top = guest_read32(sarr + (nsc - 1u) * 4u);
-    if (!top || top < HEAP_BASE || top >= HEAP_BASE + HEAP_SIZE) return 0;
-    uint32_t vt = guest_read32(top);
+    uint32_t gfm = (app >= HEAP_BASE && app < HEAP_BASE + HEAP_SIZE) ? guest_read32(app + 0x270u) : 0u;
+    uint32_t nsc = (gfm >= HEAP_BASE && gfm < HEAP_BASE + HEAP_SIZE) ? guest_read32(gfm + 0x128u) : 0u;
+    uint32_t sarr = (gfm >= HEAP_BASE && gfm < HEAP_BASE + HEAP_SIZE) ? guest_read32(gfm + 0x124u) : 0u;
+    uint32_t top = (nsc && sarr >= HEAP_BASE && sarr < HEAP_BASE + HEAP_SIZE) ? guest_read32(sarr + (nsc - 1u) * 4u) : 0u;
+    uint32_t vt = (top >= HEAP_BASE && top < HEAP_BASE + HEAP_SIZE) ? guest_read32(top) : 0u;
+    if (dbg && vt != last_vt) {
+        last_vt = vt;
+        fprintf(stderr, "BGDEBUG app=%08X gfm=%08X nsc=%u top=%08X vt=%08X stack=[", app, gfm, nsc, top, vt);
+        if (sarr >= HEAP_BASE && sarr < HEAP_BASE + HEAP_SIZE)
+            for (uint32_t i = 0; i < nsc && i < 8u; i++) {
+                uint32_t o = guest_read32(sarr + i * 4u);
+                uint32_t ov = (o >= HEAP_BASE && o < HEAP_BASE + HEAP_SIZE) ? guest_read32(o) : 0u;
+                fprintf(stderr, "%s%08X", i ? " " : "", ov);
+            }
+        fprintf(stderr, "] frame=%llu\n", (unsigned long long)nga_frame_count);
+        fflush(stderr);
+    }
+    if (!top || top < HEAP_BASE || top >= HEAP_SIZE + HEAP_BASE) return 0;
     return vt == 0x000F0844u || vt == 0x000F083Cu ||   /* WorldMap */
            vt == 0x000F0460u || vt == 0x000F0458u;     /* LoadingScreenScene */
 }
@@ -5688,6 +5700,11 @@ static void nga_draw_ctrl_picker(void) {
 
 static void nga_present(Context *ctx) {
     if (!hle_framebuffer) return;
+    {   /* Debug: scene-stack trace even when GL/window init failed. */
+        static int bgdbg = -1;
+        if (bgdbg < 0) bgdbg = getenv("NGA_BG_DEBUG") ? 1 : 0;
+        if (bgdbg) (void)nga_is_bg_zoom_scene();
+    }
     /* Repair legacy settings.sav where both Jump (keys[5]) and Change Form (keys[6])
        were saved as 0x50 (GameA) due to uninitialized hle_sys+0x2C/+0x3C. */
     {

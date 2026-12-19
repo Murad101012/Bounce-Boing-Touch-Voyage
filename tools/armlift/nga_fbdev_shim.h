@@ -709,6 +709,7 @@ static int gles_death_scene_active = 0;
    portrait, so cover-zoom is not applied here. */
 static int gles_bg_zoom_cover;
 static float gles_bg_crop_top = 0.70f;
+static float gles_bg_zoom = 1.5f;
 static int gles_had_3d_scene = 0;
 static int gles_pending_clear = 0;
 static uint32_t gles_clear_argb = 0xFF000000u;
