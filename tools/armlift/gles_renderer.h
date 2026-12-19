@@ -1543,6 +1543,17 @@ static void gles_submit_2d_sprite(Context *ctx, uint32_t fb_addr, uint32_t fb_w,
     if (taf.f < 0.0f) taf.f = 0.0f;
     if (taf.f > 1.0f) taf.f = 1.0f;
 
+    if (getenv("NGA_BG_DEBUG")) {
+        static int spr_log_left = 80;
+        if (spr_log_left > 0) {
+            spr_log_left--;
+            fprintf(stderr, "BGSPR flag=%d dst=(%d,%d)-(%d,%d) dw=%u dh=%u src=(%d,%d %dx%d) srcwh=%ux%u a=%.2f ndcw=%.2f ndch=%.2f\n",
+                    gles_bg_zoom_cover, cx0, cy0, cx1, cy1, dst_w, dst_h, sx, sy, sw, sh, src_w, src_h, af.f,
+                    2.0f * (float)(cx1 - cx0) / (float)dst_w, 2.0f * (float)(cy1 - cy0) / (float)dst_h);
+            fflush(stderr);
+        }
+    }
+
     GLuint gl_tex = gles_get_2d_texture(ctx, src_px, src_w, src_h);
     if (!gl_tex) return;
 
@@ -1590,11 +1601,13 @@ static void gles_draw_2d_sprites(void) {
         float x0 = s->x0, y0 = s->y0, x1 = s->x1, y1 = s->y1;
         /* Backdrop sprites (cover ~whole frame height; in a wide logical
            fb a portrait backdrop is only ~half the NDC width): zoom image
-           only, biased toward the bottom; HUD/UI sprites keep scale. */
-        if (gles_bg_zoom_cover && (x1 - x0) >= 1.0f && (y1 - y0) >= 1.8f) {
+           only, biased toward the bottom; HUD/UI sprites keep scale.
+           Note sprite NDC y0 is the TOP (+y) and y1 the bottom, so the
+           height is (y0 - y1), positive. */
+        if (gles_bg_zoom_cover && (y0 - y1) >= 1.8f) {
             float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
             float hw = (x1 - x0) * 0.5f * gles_bg_sx_for(bgz, nga_fb_w), hh = (y1 - y0) * 0.5f * bgz;
-            float oy = (y1 - y0) * 0.5f * (bgz - 1.0f) * (2.0f * bgcrop - 1.0f);
+            float oy = (y0 - y1) * 0.5f * (bgz - 1.0f) * (2.0f * bgcrop - 1.0f);
             x0 = cx - hw; x1 = cx + hw; y0 = cy - hh + oy; y1 = cy + hh + oy;
         }
         GlesVert *q = &spr_verts[i * 6];

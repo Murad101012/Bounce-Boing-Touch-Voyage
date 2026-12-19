@@ -2683,6 +2683,28 @@ static void hle_import(Context *ctx, const ImportInfo *import) {
             return;
         }
         case 25:
+            if (getenv("NGA_BG_DEBUG") && ctx->r[14] == 0x0003DB3Cu) {
+                static int spr_dbg_left2 = 300;
+                uint32_t app2 = guest_read32(0x00400058u);
+                uint32_t gfm2 = (app2 >= HEAP_BASE && app2 < HEAP_BASE + HEAP_SIZE) ? guest_read32(app2 + 0x270u) : 0u;
+                uint32_t nsc2 = (gfm2 >= HEAP_BASE && gfm2 < HEAP_BASE + HEAP_SIZE) ? guest_read32(gfm2 + 0x128u) : 0u;
+                uint32_t sarr2 = (gfm2 >= HEAP_BASE && gfm2 < HEAP_BASE + HEAP_SIZE) ? guest_read32(gfm2 + 0x124u) : 0u;
+                uint32_t top2 = (nsc2 && sarr2 >= HEAP_BASE && sarr2 < HEAP_BASE + HEAP_SIZE) ? guest_read32(sarr2 + (nsc2 - 1u) * 4u) : 0u;
+                uint32_t vt2 = (top2 >= HEAP_BASE && top2 < HEAP_BASE + HEAP_SIZE) ? guest_read32(top2) : 0u;
+                if (spr_dbg_left2 > 0 && (vt2 == 0x000F0844u || vt2 == 0x000F0460u)) {
+                    uint32_t sp = ctx->r[13];
+                    int32_t cx0 = (int32_t)guest_read32(sp + 0x4Cu), cy0 = (int32_t)guest_read32(sp + 0x48u);
+                    int32_t cx1 = (int32_t)guest_read32(sp + 0x44u), cy1 = (int32_t)guest_read32(sp + 0x40u);
+                    int32_t dx0 = (int32_t)guest_read32(sp + 0x60u), dy0 = (int32_t)guest_read32(sp + 0x64u);
+                    int32_t dx1 = (int32_t)guest_read32(sp + 0x68u), dy1 = (int32_t)guest_read32(sp + 0x6Cu);
+                    spr_dbg_left2--;
+                    fprintf(stderr, "BGSPR2 vt=%08X ready=%d clip=(%d,%d)-(%d,%d) dst=(%d,%d)-(%d,%d) fb=%ux%u ndcw=%.2f ndch=%.2f\n",
+                            vt2, gles_ready, cx0, cy0, cx1, cy1, dx0, dy0, dx1, dy1, nga_fb_w, nga_fb_h,
+                            nga_fb_w ? 2.0f * (float)(cx1 - cx0) / (float)nga_fb_w : 0.0f,
+                            nga_fb_h ? 2.0f * (float)(cy1 - cy0) / (float)nga_fb_h : 0.0f);
+                    fflush(stderr);
+                }
+            }
             if (gles_ready && gles_enabled && ctx->r[14] == 0x0003DB3Cu) {
                 gles_submit_2d_sprite(ctx, hle_framebuffer, nga_fb_w, nga_fb_h);
             }
