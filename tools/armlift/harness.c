@@ -4071,24 +4071,6 @@ static int nga_in_gameplay(void) {
     return (top != 0u && top == game_sc);
 }
 
-/* Helper: returns 1 when the active top scene is WorldMap (vtable
-   0x000F083C) or LoadingScreenScene (vtable 0x000F0458) -- the two
-   portrait-background scenes presented cover-zoomed (fill width, crop
-   biased to the bottom) instead of centered letterbox-fit. */
-static int nga_is_bg_zoom_scene(void) {
-    uint32_t app = guest_read32(0x00400058u);
-    if (app < HEAP_BASE || app >= HEAP_BASE + HEAP_SIZE) return 0;
-    uint32_t gfm = guest_read32(app + 0x270u);
-    if (gfm < HEAP_BASE || gfm >= HEAP_BASE + HEAP_SIZE) return 0;
-    uint32_t nsc = guest_read32(gfm + 0x128u);
-    uint32_t sarr = guest_read32(gfm + 0x124u);
-    if (nsc == 0 || sarr < HEAP_BASE || sarr >= HEAP_BASE + HEAP_SIZE) return 0;
-    uint32_t top = guest_read32(sarr + (nsc - 1u) * 4u);
-    if (!top || top < HEAP_BASE || top >= HEAP_BASE + HEAP_SIZE) return 0;
-    uint32_t vt = guest_read32(top);
-    return vt == 0x000F083Cu || vt == 0x000F0458u;
-}
-
 /* On softkey-only Menu screens (e.g. Level Complete, Game Over) or PopupScene
    tutorials where there are no selectable list items and a Left Softkey ("Ok")
    is present, map Enter / Gamepad A directly to LSK (0x00001000) so it confirms. */
@@ -5732,7 +5714,6 @@ static void nga_present(Context *ctx) {
     nga_last_present = SDL_GetTicks();
 
     gles_death_scene_active = (nga_death_scene_frame > 0u && nga_frame_count <= nga_death_scene_frame + 2u);
-    gles_bg_zoom_cover = nga_is_bg_zoom_scene();
     gles_composite_to_screen(ctx, nga_window, hle_framebuffer, nga_fb_w, nga_fb_h, 1);
 #ifdef __ANDROID__
     nga_draw_touch_hud();
