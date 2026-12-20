@@ -48,7 +48,7 @@ jobs:
           python3 tools/e32_uncompress.py build/sis-game/NRenderer16_2000afc0.dll build/nrenderer-uncompressed.dll
           python3 tools/armlift/rebase_e32.py build/nrenderer-uncompressed.dll 0x11000000 build/nrenderer-rebased.dll
           "$ARMLIFT" build/nrenderer-rebased.dll --scan-thumb --out build/recomp/nrenderer
-          sed -i 's/recomp_/nr_recomp_/g' build/recomp/nrenderer/code*.c build/recomp/nrenderer/functions.h
+          sed -i -E 's/recomp_(starts|stale)/nr_recomp_\1/g' build/recomp/nrenderer/code*.c build/recomp/nrenderer/functions.h
           sed 's/recomp_/nr_recomp_/g' build/recomp/nrenderer/entries.c > build/recomp/nrenderer/entries-nr.c
 
           "$ARMLIFT" build/sis-game/Bounce3D.exe --seed 0x5a240 --scan-thumb --seed-file build/extra-seeds.txt --out build/recomp/game
@@ -97,7 +97,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build pkg-config \
             libgles2-mesa-dev libegl1-mesa-dev \
-            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
             libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev \
             libasound2-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev libudev-dev
 
@@ -107,7 +107,7 @@ jobs:
           cmake -S /tmp/sdl3 -B /tmp/sdl3-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/tmp/sdl3-inst \
-            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_X11_XTEST=OFF
           cmake --build /tmp/sdl3-build
           cmake --install /tmp/sdl3-build
 
@@ -222,7 +222,6 @@ jobs:
             "libxi-dev:${{ matrix.deb_arch }}" \
             "libxss-dev:${{ matrix.deb_arch }}" \
             "libasound2-dev:${{ matrix.deb_arch }}" \
-            "libpulse-dev:${{ matrix.deb_arch }}" \
             "libdrm-dev:${{ matrix.deb_arch }}" \
             "libgbm-dev:${{ matrix.deb_arch }}"
 
@@ -239,7 +238,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/tmp/sdl3-inst \
             -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF \
-            -DSDL_WAYLAND=OFF -DSDL_PIPEWIRE=OFF -DSDL_DBUS=OFF -DSDL_LIBUDEV=OFF
+            -DSDL_WAYLAND=OFF -DSDL_PIPEWIRE=OFF -DSDL_PULSEAUDIO=OFF -DSDL_DBUS=OFF -DSDL_LIBUDEV=OFF -DSDL_X11_XTEST=OFF
           cmake --build /tmp/sdl3-build
           cmake --install /tmp/sdl3-build
 
@@ -297,11 +296,11 @@ jobs:
           - arch: x64
             msystem: MINGW64
             pkg_prefix: mingw-w64-x86_64
-            sysroot: /mingw64
+            mingw_triple: x86_64-w64-mingw32
           - arch: x86
             msystem: MINGW32
             pkg_prefix: mingw-w64-i686
-            sysroot: /mingw32
+            mingw_triple: i686-w64-mingw32
     runs-on: windows-latest
     defaults:
       run:
@@ -320,8 +319,16 @@ jobs:
           update: true
           install: >-
             ${{ matrix.pkg_prefix }}-gcc
-            ${{ matrix.pkg_prefix }}-sdl3
+            curl
+            tar
             zip
+
+      - name: Download official SDL3 MinGW SDK (${{ env.SDL3_TAG }})
+        run: |
+          SDL_VER="${SDL3_TAG#release-}"
+          curl -sSL "https://github.com/libsdl-org/SDL/releases/download/${SDL3_TAG}/SDL3-devel-${SDL_VER}-mingw.tar.gz" -o /tmp/sdl3-mingw.tar.gz
+          mkdir -p /tmp/sdl3-mingw
+          tar -xzf /tmp/sdl3-mingw.tar.gz -C /tmp/sdl3-mingw --strip-components=1
 
       - name: Compile and package BounceBoingTouchVoyage (Windows ${{ matrix.arch }})
         run: |
@@ -338,15 +345,16 @@ jobs:
             xargs -0 -n1 -P"$JOBS" sh -c 'gcc $CFLAGS -Ibuild/recomp/game -c "$1" -o "/tmp/obj-game/$(basename "${1%.c}").o"' sh
           gcc $CFLAGS -Ibuild/recomp/game -c build/recomp/game/entries.c -o /tmp/obj-game/entries.o
 
-          gcc -O2 -w -Ibuild/recomp/game tools/armlift/harness.c \
+          SDL_ROOT="/tmp/sdl3-mingw/${{ matrix.mingw_triple }}"
+          gcc -O2 -w -Ibuild/recomp/game -I"$SDL_ROOT/include" tools/armlift/harness.c \
             /tmp/obj-game/*.o /tmp/obj-nr/*.o \
-            -mwindows -static-libgcc -lSDL3 -lopengl32 -lm \
+            -L"$SDL_ROOT/lib" -mwindows -static-libgcc -lSDL3 -lopengl32 -lm \
             -o /tmp/BounceBoingTouchVoyage.exe
 
           STAGE="BounceBoingTouchVoyage-windows-${{ matrix.arch }}"
           mkdir -p "$STAGE/build/recomp/game" "$STAGE/build/recomp/nrenderer"
           cp /tmp/BounceBoingTouchVoyage.exe "$STAGE/"
-          cp "${{ matrix.sysroot }}/bin/SDL3.dll" "$STAGE/"
+          cp "$SDL_ROOT/bin/SDL3.dll" "$STAGE/"
           cp -a build/sis-game "$STAGE/build/"
           cp -a build/nrenderer-rebased.dll "$STAGE/build/"
           for f in image.txt text.bin data.bin imports.tsv; do

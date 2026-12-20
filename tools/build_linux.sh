@@ -35,7 +35,7 @@ python3 tools/armlift/rebase_e32.py build/nrenderer-uncompressed.dll 0x11000000 
 rm -rf build/recomp/nrenderer build/recomp/obj-nr
 mkdir -p build/recomp/nrenderer build/recomp/obj-nr
 "$ARMLIFT" build/nrenderer-rebased.dll --scan-thumb --out build/recomp/nrenderer
-sed -i 's/recomp_/nr_recomp_/g' build/recomp/nrenderer/code*.c build/recomp/nrenderer/functions.h
+sed -i -E 's/recomp_(starts|stale)/nr_recomp_\1/g' build/recomp/nrenderer/code*.c build/recomp/nrenderer/functions.h
 sed 's/recomp_/nr_recomp_/g' build/recomp/nrenderer/entries.c > build/recomp/nrenderer/entries-nr.c
 
 export CC CFLAGS ROOT
