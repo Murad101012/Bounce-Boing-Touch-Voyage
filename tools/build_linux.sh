@@ -37,7 +37,6 @@ mkdir -p build/recomp/nrenderer build/recomp/obj-nr
 "$ARMLIFT" build/nrenderer-rebased.dll --scan-thumb --out build/recomp/nrenderer
 sed -i 's/recomp_/nr_recomp_/g' build/recomp/nrenderer/code*.c build/recomp/nrenderer/functions.h
 sed 's/recomp_/nr_recomp_/g' build/recomp/nrenderer/entries.c > build/recomp/nrenderer/entries-nr.c
-python3 tools/armlift/strip_validation.py --generated build/recomp/nrenderer
 
 export CC CFLAGS ROOT
 find build/recomp/nrenderer -maxdepth 1 -name 'code*.c' -print0 | \

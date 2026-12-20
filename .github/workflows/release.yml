@@ -50,7 +50,6 @@ jobs:
           "$ARMLIFT" build/nrenderer-rebased.dll --scan-thumb --out build/recomp/nrenderer
           sed -i 's/recomp_/nr_recomp_/g' build/recomp/nrenderer/code*.c build/recomp/nrenderer/functions.h
           sed 's/recomp_/nr_recomp_/g' build/recomp/nrenderer/entries.c > build/recomp/nrenderer/entries-nr.c
-          python3 tools/armlift/strip_validation.py --generated build/recomp/nrenderer
 
           "$ARMLIFT" build/sis-game/Bounce3D.exe --seed 0x5a240 --scan-thumb --seed-file build/extra-seeds.txt --out build/recomp/game
           python3 tools/armlift/strip_validation.py --generated build/recomp/game
