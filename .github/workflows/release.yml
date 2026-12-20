@@ -157,6 +157,66 @@ jobs:
           path: BounceBoingTouchVoyage-linux-${{ matrix.arch }}.tar.gz
 
   # ---------------------------------------------------------------------------
+  # 3B. Linux ARM32 Framebuffer / No-GPU Build (musl — postmarketOS / Nokia 8000)
+  # ---------------------------------------------------------------------------
+  linux-arm32-fbdev:
+    name: Linux (arm32-fbdev-musl)
+    needs: prepare
+    if: ${{ (github.event.inputs.targets || 'all') == 'all' || github.event.inputs.targets == 'linux-arm32-fbdev' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: recomp-bundle
+          path: build
+
+      - name: Download armv7l-linux-musleabihf cross-toolchain
+        run: |
+          mkdir -p /tmp/musl-armv7
+          curl -sSL "https://more.musl.cc/10/x86_64-linux-musl/armv7l-linux-musleabihf-cross.tgz" | tar -xz -C /tmp/musl-armv7
+
+      - name: Cross-compile and package BounceBoingTouchVoyage (ARM32 fbdev musl)
+        run: |
+          CC="/tmp/musl-armv7/armv7l-linux-musleabihf-cross/bin/armv7l-linux-musleabihf-gcc"
+          JOBS=$(nproc)
+          CFLAGS="-O2 -w -march=armv7-a -mfpu=neon -mfloat-abi=hard -ffp-contract=off -fno-math-errno -fno-strict-aliasing"
+          mkdir -p /tmp/obj-game /tmp/obj-nr
+          export CC CFLAGS
+
+          find build/recomp/nrenderer -maxdepth 1 -name 'code*.c' -print0 | \
+            xargs -0 -n1 -P"$JOBS" sh -c '"$CC" $CFLAGS -Ibuild/recomp/nrenderer -c "$1" -o "/tmp/obj-nr/$(basename "${1%.c}").o"' sh
+          "$CC" $CFLAGS -Ibuild/recomp/nrenderer -c build/recomp/nrenderer/entries-nr.c -o /tmp/obj-nr/entries-nr.o
+
+          find build/recomp/game -maxdepth 1 -name 'code*.c' -print0 | \
+            xargs -0 -n1 -P"$JOBS" sh -c '"$CC" $CFLAGS -Ibuild/recomp/game -c "$1" -o "/tmp/obj-game/$(basename "${1%.c}").o"' sh
+          "$CC" $CFLAGS -Ibuild/recomp/game -c build/recomp/game/entries.c -o /tmp/obj-game/entries.o
+
+          "$CC" -O2 -w -DNGA_FBDEV -march=armv7-a -mfpu=neon -mfloat-abi=hard \
+            -Ibuild/recomp/game tools/armlift/harness.c \
+            /tmp/obj-game/*.o /tmp/obj-nr/*.o \
+            -Wl,--gc-sections -lm -lpthread -ldl \
+            -o /tmp/BounceBoingTouchVoyage
+
+          STAGE="BounceBoingTouchVoyage-linux-arm32-fbdev-musl"
+          mkdir -p "$STAGE/build/recomp/game" "$STAGE/build/recomp/nrenderer"
+          cp /tmp/BounceBoingTouchVoyage "$STAGE/"
+          cp -a build/sis-game "$STAGE/build/"
+          cp -a build/nrenderer-rebased.dll "$STAGE/build/"
+          for f in image.txt text.bin data.bin imports.tsv; do
+            cp -a "build/recomp/game/$f" "$STAGE/build/recomp/game/"
+          done
+          cp -a build/recomp/nrenderer/imports.tsv "$STAGE/build/recomp/nrenderer/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          ls -lh "${STAGE}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-arm32-fbdev-musl
+          path: BounceBoingTouchVoyage-linux-arm32-fbdev-musl.tar.gz
+
+  # ---------------------------------------------------------------------------
   # 3. Linux Cross-Architecture Builds (x86 32-bit, ARM32 armhf, RISC-V 64)
   # ---------------------------------------------------------------------------
   linux-cross:
@@ -288,6 +348,66 @@ jobs:
         with:
           name: release-linux-${{ matrix.arch }}
           path: BounceBoingTouchVoyage-linux-${{ matrix.arch }}.tar.gz
+
+  # ---------------------------------------------------------------------------
+  # 3B. Linux ARM32 Framebuffer / No-GPU Build (musl — postmarketOS / Nokia 8000)
+  # ---------------------------------------------------------------------------
+  linux-arm32-fbdev:
+    name: Linux (arm32-fbdev-musl)
+    needs: prepare
+    if: ${{ (github.event.inputs.targets || 'all') == 'all' || github.event.inputs.targets == 'linux-arm32-fbdev' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: recomp-bundle
+          path: build
+
+      - name: Download armv7l-linux-musleabihf cross-toolchain
+        run: |
+          mkdir -p /tmp/musl-armv7
+          curl -sSL "https://more.musl.cc/10/x86_64-linux-musl/armv7l-linux-musleabihf-cross.tgz" | tar -xz -C /tmp/musl-armv7
+
+      - name: Cross-compile and package BounceBoingTouchVoyage (ARM32 fbdev musl)
+        run: |
+          CC="/tmp/musl-armv7/armv7l-linux-musleabihf-cross/bin/armv7l-linux-musleabihf-gcc"
+          JOBS=$(nproc)
+          CFLAGS="-O2 -w -march=armv7-a -mfpu=neon -mfloat-abi=hard -ffp-contract=off -fno-math-errno -fno-strict-aliasing"
+          mkdir -p /tmp/obj-game /tmp/obj-nr
+          export CC CFLAGS
+
+          find build/recomp/nrenderer -maxdepth 1 -name 'code*.c' -print0 | \
+            xargs -0 -n1 -P"$JOBS" sh -c '"$CC" $CFLAGS -Ibuild/recomp/nrenderer -c "$1" -o "/tmp/obj-nr/$(basename "${1%.c}").o"' sh
+          "$CC" $CFLAGS -Ibuild/recomp/nrenderer -c build/recomp/nrenderer/entries-nr.c -o /tmp/obj-nr/entries-nr.o
+
+          find build/recomp/game -maxdepth 1 -name 'code*.c' -print0 | \
+            xargs -0 -n1 -P"$JOBS" sh -c '"$CC" $CFLAGS -Ibuild/recomp/game -c "$1" -o "/tmp/obj-game/$(basename "${1%.c}").o"' sh
+          "$CC" $CFLAGS -Ibuild/recomp/game -c build/recomp/game/entries.c -o /tmp/obj-game/entries.o
+
+          "$CC" -O2 -w -DNGA_FBDEV -march=armv7-a -mfpu=neon -mfloat-abi=hard \
+            -Ibuild/recomp/game tools/armlift/harness.c \
+            /tmp/obj-game/*.o /tmp/obj-nr/*.o \
+            -Wl,--gc-sections -lm -lpthread -ldl \
+            -o /tmp/BounceBoingTouchVoyage
+
+          STAGE="BounceBoingTouchVoyage-linux-arm32-fbdev-musl"
+          mkdir -p "$STAGE/build/recomp/game" "$STAGE/build/recomp/nrenderer"
+          cp /tmp/BounceBoingTouchVoyage "$STAGE/"
+          cp -a build/sis-game "$STAGE/build/"
+          cp -a build/nrenderer-rebased.dll "$STAGE/build/"
+          for f in image.txt text.bin data.bin imports.tsv; do
+            cp -a "build/recomp/game/$f" "$STAGE/build/recomp/game/"
+          done
+          cp -a build/recomp/nrenderer/imports.tsv "$STAGE/build/recomp/nrenderer/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          ls -lh "${STAGE}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-arm32-fbdev-musl
+          path: BounceBoingTouchVoyage-linux-arm32-fbdev-musl.tar.gz
 
   # ---------------------------------------------------------------------------
   # 4. Windows Builds (64-bit x64 & 32-bit x86) via MSYS2 MinGW-w64
@@ -428,8 +548,8 @@ jobs:
   # ---------------------------------------------------------------------------
   release:
     name: Publish GitHub Release
-    needs: [linux-native, linux-cross, windows, android]
-    if: always() && (needs.linux-native.result == 'success' || needs.windows.result == 'success' || needs.android.result == 'success')
+    needs: [linux-native, linux-cross, linux-arm32-fbdev, windows, android]
+    if: always() && (needs.linux-native.result == 'success' || needs.linux-arm32-fbdev.result == 'success' || needs.windows.result == 'success' || needs.android.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

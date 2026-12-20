@@ -96,7 +96,8 @@ Grab the ready-to-play build for your device from the [**Latest GitHub Release**
 
 | Platform | Architectures | Package |
 | --- | --- | --- |
-| **Linux** | x86_64 (64-bit), x86 (32-bit), ARM64, ARM32 (armv7hf), RISC-V 64 | Ready-to-run `.tar.gz` — extract and launch `./BounceBoingTouchVoyage` |
+| **Linux (Desktop / GPU)** | x86_64 (64-bit), x86 (32-bit), ARM64, ARM32 (`armhf`), RISC-V 64 | Ready-to-run `.tar.gz` — extract and launch `./BounceBoingTouchVoyage` |
+| **Linux (No-GPU / Terminal `fbdev`)** | ARM32 (`musl`, e.g. postmarketOS / Nokia 8000) | `BounceBoingTouchVoyage-linux-arm32-fbdev-musl.tar.gz` — zero GPU/SDL dependencies, renders straight to `/dev/fb0` |
 | **Windows** | 64-bit (`x64`) & 32-bit (`x86`) | Ready-to-run `.zip` — extract and double-click `BounceBoingTouchVoyage.exe` |
 | **Android** | **Universal APK** (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` — Android 7.0+) | Install `BounceBoingTouchVoyage-android-universal.apk` |
 

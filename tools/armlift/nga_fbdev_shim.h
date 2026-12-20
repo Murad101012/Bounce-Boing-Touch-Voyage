@@ -726,6 +726,9 @@ static float gles_cam_R_flt[9], gles_cam_T_flt[3], gles_cam_err[3], gles_obj_err
 static int32_t gles_cam_R_fix[9], gles_cam_T_fix[3];
 static int gles_cam_err_valid = 0;
 static int gles_ready = 0;
+static int gles_trans_type = 0;
+static float gles_trans_cx = 0.0f, gles_trans_cy = 0.0f;
+static float gles_trans_t = 0.0f, gles_trans_dur = 0.0f;
 
 static inline int gles_init_gl(SDL_Window *win, uint32_t lw, uint32_t lh) {
     (void)win; (void)lw; (void)lh;

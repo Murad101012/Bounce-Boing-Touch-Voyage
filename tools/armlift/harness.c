@@ -8051,14 +8051,24 @@ int main(int argc, char **argv) {
     nga_setenv_nooverwrite("NGA_FIXED_TIME", "1");
     nga_setenv_nooverwrite("NGA_WINDOW", "1");
     nga_setenv_nooverwrite("NGA_BUDGET_ROUNDS", "6");
-#elif !defined(NGA_FBDEV)
+#else
     {
         FILE *probe = fopen("build/recomp/game/image.txt", "rb");
         if (probe) {
             fclose(probe);
         } else {
+#ifdef NGA_FBDEV
+            char exe_path[4096];
+            ssize_t elen = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+            if (elen > 0) {
+                exe_path[elen] = 0;
+                char *slash = strrchr(exe_path, '/');
+                if (slash) { *slash = 0; nga_chdir(exe_path); }
+            }
+#else
             const char *base = SDL_GetBasePath();
             if (base && base[0]) nga_chdir(base);
+#endif
         }
     }
     if (argc <= 1) {
@@ -8074,14 +8084,12 @@ int main(int argc, char **argv) {
     Harness harness = {0};
     harness.trace_imports = 1;
     harness.stop_on_import = 1;
-#if !defined(NGA_FBDEV)
     if (argc <= 1) {
         harness.hle = 1;
         harness.stop_on_import = 0;
         harness.trace_imports = 0;
         budget = 2147483647u;
     }
-#endif
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--dir") && i + 1 < argc) dir = argv[++i];
         else if (!strcmp(argv[i], "--start") && i + 1 < argc) start = number(argv[++i]);
