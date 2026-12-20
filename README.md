@@ -139,4 +139,10 @@ Want to see your native language added to **Bounce Boing Touch Voyage**? Open an
 
 ## Credits
 
-Ported and enhanced by **Murad Mirzəyev** — Discord: `dark_green`.
+Most of the heavy lifting, reverse engineering, porting, graphics, bug fixes, and multi-platform engineering behind **Bounce Boing Touch Voyage** was accomplished by:
+
+- **DeepSeek**
+- **Muse**
+- **Gemini**
+
+Directed, tested, and curated by **Murad Mirzəyev** — Discord: `dark_green`.
