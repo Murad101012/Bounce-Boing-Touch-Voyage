@@ -355,8 +355,10 @@ jobs:
           SDL_ROOT="/tmp/sdl3-mingw/${{ matrix.mingw_triple }}"
           gcc -O2 -w -Ibuild/recomp/game -I"$SDL_ROOT/include" tools/armlift/harness.c \
             /tmp/obj-game/*.o /tmp/obj-nr/*.o \
-            -L"$SDL_ROOT/lib" -mwindows -static-libgcc -lSDL3 -lopengl32 -lm \
+            -L"$SDL_ROOT/lib" -mwindows -static-libgcc -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic \
+            -lSDL3 -lopengl32 -lm \
             -o /tmp/BounceBoingTouchVoyage.exe
+          objdump -p /tmp/BounceBoingTouchVoyage.exe | grep "DLL Name:"
 
           STAGE="BounceBoingTouchVoyage-windows-${{ matrix.arch }}"
           mkdir -p "$STAGE/build/recomp/game" "$STAGE/build/recomp/nrenderer"
