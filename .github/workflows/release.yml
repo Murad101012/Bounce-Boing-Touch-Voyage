@@ -10,6 +10,10 @@ on:
         description: 'Release tag name (e.g. v1.0.0)'
         required: true
         default: 'v1.0.0'
+      targets:
+        description: 'Targets to build (all or linux-x86_64)'
+        required: false
+        default: 'all'
 
 permissions:
   contents: write
@@ -75,6 +79,7 @@ jobs:
   linux-native:
     name: Linux (${{ matrix.arch }})
     needs: prepare
+    if: ${{ (github.event.inputs.targets || 'all') == 'all' || (github.event.inputs.targets == 'linux-x86_64' && matrix.arch == 'x86_64') }}
     strategy:
       fail-fast: false
       matrix:
@@ -104,12 +109,12 @@ jobs:
       - name: Build SDL3 (${{ env.SDL3_TAG }})
         run: |
           git clone --depth 1 --branch "${SDL3_TAG}" https://github.com/libsdl-org/SDL.git /tmp/sdl3
-          cmake -S /tmp/sdl3 -B /tmp/sdl3-build -G Ninja \
+          cmake -S /tmp/sdl3 -B /tmp/sdl3/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/tmp/sdl3-inst \
             -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_X11_XTEST=OFF
-          cmake --build /tmp/sdl3-build
-          cmake --install /tmp/sdl3-build
+          cmake --build /tmp/sdl3/build
+          cmake --install /tmp/sdl3/build
 
       - name: Compile and package BounceBoingTouchVoyage (Linux ${{ matrix.arch }})
         run: |
@@ -157,6 +162,7 @@ jobs:
   linux-cross:
     name: Linux (${{ matrix.arch }})
     needs: prepare
+    if: ${{ (github.event.inputs.targets || 'all') == 'all' }}
     strategy:
       fail-fast: false
       matrix:
@@ -230,7 +236,7 @@ jobs:
           git clone --depth 1 --branch "${SDL3_TAG}" https://github.com/libsdl-org/SDL.git /tmp/sdl3
           export PKG_CONFIG_LIBDIR="/usr/lib/${{ matrix.triple }}/pkgconfig:/usr/share/pkgconfig"
           export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
-          cmake -S /tmp/sdl3 -B /tmp/sdl3-build -G Ninja \
+          cmake -S /tmp/sdl3 -B /tmp/sdl3/build -G Ninja \
             -DCMAKE_SYSTEM_NAME=Linux \
             -DCMAKE_SYSTEM_PROCESSOR="${{ matrix.cmake_proc }}" \
             -DCMAKE_C_COMPILER="${{ matrix.triple }}-gcc" \
@@ -239,8 +245,8 @@ jobs:
             -DCMAKE_INSTALL_PREFIX=/tmp/sdl3-inst \
             -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF \
             -DSDL_WAYLAND=OFF -DSDL_PIPEWIRE=OFF -DSDL_PULSEAUDIO=OFF -DSDL_DBUS=OFF -DSDL_LIBUDEV=OFF -DSDL_X11_XTEST=OFF
-          cmake --build /tmp/sdl3-build
-          cmake --install /tmp/sdl3-build
+          cmake --build /tmp/sdl3/build
+          cmake --install /tmp/sdl3/build
 
       - name: Cross-compile and package BounceBoingTouchVoyage (Linux ${{ matrix.arch }})
         run: |
@@ -289,6 +295,7 @@ jobs:
   windows:
     name: Windows (${{ matrix.arch }})
     needs: prepare
+    if: ${{ (github.event.inputs.targets || 'all') == 'all' }}
     strategy:
       fail-fast: false
       matrix:
@@ -375,6 +382,7 @@ jobs:
   android:
     name: Android (Universal APK)
     needs: prepare
+    if: ${{ (github.event.inputs.targets || 'all') == 'all' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -424,6 +432,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: dist
           merge-multiple: true
 
