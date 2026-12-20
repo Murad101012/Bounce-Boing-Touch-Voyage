@@ -457,10 +457,11 @@ jobs:
             '*(Note: 32-bit RISC-V Linux is omitted as standard Linux distributions do not ship a 32-bit RISC-V graphics/Mesa userspace.)*' \
             > /tmp/release_notes.md
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+          REPO="${{ github.repository }}"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$REPO" dist/* --clobber
           else
-            gh release create "$TAG" dist/* \
+            gh release create "$TAG" --repo "$REPO" dist/* \
               --title "Bounce Boing Touch Voyage $TAG" \
               --notes-file /tmp/release_notes.md
           fi
