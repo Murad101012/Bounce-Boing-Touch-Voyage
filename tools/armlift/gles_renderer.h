@@ -6,7 +6,11 @@
 #ifndef NGA_GLES_RENDERER_H
 #define NGA_GLES_RENDERER_H
 
+#ifdef _WIN32
+#include "gl_win32_loader.h"
+#else
 #include <GLES2/gl2.h>
+#endif
 #include <stddef.h>
 #include <SDL3/SDL.h>
 #include <math.h>
@@ -345,6 +349,12 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
         return 0;
     }
     SDL_GL_MakeCurrent(win, gles_ctx);
+#ifdef _WIN32
+    if (!nga_load_win32_gl()) {
+        fprintf(stderr, "gles: failed to load OpenGL 2.0 functions\n");
+        return 0;
+    }
+#endif
     SDL_GL_SetSwapInterval(0);
 
     const char *vsrc_3d =
@@ -360,7 +370,9 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
         "}\n";
 
     const char *fsrc_3d =
+        "#ifdef GL_ES\n"
         "precision mediump float;\n"
+        "#endif\n"
         "uniform sampler2D uTex;\n"
         "uniform float uTexScale;\n"
         "uniform float uTexAdd;\n"
@@ -374,7 +386,9 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
         "}\n";
 
     const char *fsrc_3d_ck =
+        "#ifdef GL_ES\n"
         "precision mediump float;\n"
+        "#endif\n"
         "uniform sampler2D uTex;\n"
         "uniform float uTexScale;\n"
         "uniform float uTexAdd;\n"
@@ -401,7 +415,9 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
         "}\n";
 
     const char *fsrc_2d =
+        "#ifdef GL_ES\n"
         "precision mediump float;\n"
+        "#endif\n"
         "uniform sampler2D uTex;\n"
         "uniform int uUseTex;\n"
         "uniform vec3 uTint;\n"

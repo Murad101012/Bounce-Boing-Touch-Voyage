@@ -1,0 +1,450 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+env:
+  SDL3_TAG: release-3.4.20
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Extract game data & lift ARM32 binaries to portable C once for all targets
+  # ---------------------------------------------------------------------------
+  prepare:
+    name: Prepare Assets & Lift C
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ zlib1g-dev python3
+
+      - name: Extract assets, merge Bounce Touch, and lift ARM32 binaries
+        run: |
+          mkdir -p build/ngage-parts build/sis-game build/recomp/nrenderer build/recomp/game
+          python3 tools/ngage_extract.py game.n-gage build/ngage-parts
+          python3 tools/sisparse.py build/ngage-parts/part3_Game.sis build/sis-game
+          python3 tools/repair_hgr.py --sis build/ngage-parts/part3_Game.sis --write build/sis-game
+          python3 tools/merge_bounce_touch.py --sis bounce_touch.sisx --out build/sis-game
+          cp -a assets/overrides/* build/sis-game/
+          python3 tools/add_azerbaijani.py
+
+          cargo build --manifest-path tools/armlift/Cargo.toml --release
+          ARMLIFT="$PWD/tools/armlift/target/release/armlift"
+
+          python3 tools/e32_uncompress.py build/sis-game/NRenderer16_2000afc0.dll build/nrenderer-uncompressed.dll
+          python3 tools/armlift/rebase_e32.py build/nrenderer-uncompressed.dll 0x11000000 build/nrenderer-rebased.dll
+          "$ARMLIFT" build/nrenderer-rebased.dll --scan-thumb --out build/recomp/nrenderer
+          sed -i 's/recomp_/nr_recomp_/g' build/recomp/nrenderer/code*.c build/recomp/nrenderer/functions.h
+          sed 's/recomp_/nr_recomp_/g' build/recomp/nrenderer/entries.c > build/recomp/nrenderer/entries-nr.c
+          python3 tools/armlift/strip_validation.py --generated build/recomp/nrenderer
+
+          "$ARMLIFT" build/sis-game/Bounce3D.exe --seed 0x5a240 --scan-thumb --seed-file build/extra-seeds.txt --out build/recomp/game
+          python3 tools/armlift/strip_validation.py --generated build/recomp/game
+
+          # Strip non-runtime binaries from sis-game to keep release packages lean
+          rm -f build/sis-game/*.exe build/sis-game/*.dll
+          rm -rf build/sis-game/.orig_lang
+
+      - name: Upload lifted C & runtime data
+        uses: actions/upload-artifact@v4
+        with:
+          name: recomp-bundle
+          path: |
+            build/sis-game
+            build/nrenderer-rebased.dll
+            build/recomp/game
+            build/recomp/nrenderer
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # 2. Linux Native Builds (x86_64 & ARM64)
+  # ---------------------------------------------------------------------------
+  linux-native:
+    name: Linux (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: recomp-bundle
+          path: build
+
+      - name: Install SDL3 & GLES2 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config \
+            libgles2-mesa-dev libegl1-mesa-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev \
+            libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev libudev-dev
+
+      - name: Build SDL3 (${{ env.SDL3_TAG }})
+        run: |
+          git clone --depth 1 --branch "${SDL3_TAG}" https://github.com/libsdl-org/SDL.git /tmp/sdl3
+          cmake -S /tmp/sdl3 -B /tmp/sdl3-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/tmp/sdl3-inst \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF
+          cmake --build /tmp/sdl3-build
+          cmake --install /tmp/sdl3-build
+
+      - name: Compile and package BounceBoingTouchVoyage (Linux ${{ matrix.arch }})
+        run: |
+          JOBS=$(nproc)
+          CFLAGS="-O2 -w -ffp-contract=off -fno-math-errno -fno-strict-aliasing -fPIC"
+          mkdir -p /tmp/obj-game /tmp/obj-nr
+          export CFLAGS
+
+          find build/recomp/nrenderer -maxdepth 1 -name 'code*.c' -print0 | \
+            xargs -0 -n1 -P"$JOBS" sh -c 'gcc $CFLAGS -Ibuild/recomp/nrenderer -c "$1" -o "/tmp/obj-nr/$(basename "${1%.c}").o"' sh
+          gcc $CFLAGS -Ibuild/recomp/nrenderer -c build/recomp/nrenderer/entries-nr.c -o /tmp/obj-nr/entries-nr.o
+
+          find build/recomp/game -maxdepth 1 -name 'code*.c' -print0 | \
+            xargs -0 -n1 -P"$JOBS" sh -c 'gcc $CFLAGS -Ibuild/recomp/game -c "$1" -o "/tmp/obj-game/$(basename "${1%.c}").o"' sh
+          gcc $CFLAGS -Ibuild/recomp/game -c build/recomp/game/entries.c -o /tmp/obj-game/entries.o
+
+          SDL_INC="/tmp/sdl3-inst/include"
+          SDL_LIB=$(dirname "$(find /tmp/sdl3-inst -name 'libSDL3.so.0*' | head -n 1)")
+          gcc -O2 -w -Ibuild/recomp/game -I"$SDL_INC" tools/armlift/harness.c \
+            /tmp/obj-game/*.o /tmp/obj-nr/*.o \
+            -L"$SDL_LIB" -Wl,-rpath,'$ORIGIN' -lSDL3 -lGLESv2 -lm \
+            -o /tmp/BounceBoingTouchVoyage
+
+          STAGE="BounceBoingTouchVoyage-linux-${{ matrix.arch }}"
+          mkdir -p "$STAGE/build/recomp/game" "$STAGE/build/recomp/nrenderer"
+          cp /tmp/BounceBoingTouchVoyage "$STAGE/"
+          cp -a "$SDL_LIB"/libSDL3.so* "$STAGE/"
+          cp -a build/sis-game "$STAGE/build/"
+          cp -a build/nrenderer-rebased.dll "$STAGE/build/"
+          for f in image.txt text.bin data.bin imports.tsv; do
+            cp -a "build/recomp/game/$f" "$STAGE/build/recomp/game/"
+          done
+          cp -a build/recomp/nrenderer/imports.tsv "$STAGE/build/recomp/nrenderer/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          ls -lh "${STAGE}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: BounceBoingTouchVoyage-linux-${{ matrix.arch }}.tar.gz
+
+  # ---------------------------------------------------------------------------
+  # 3. Linux Cross-Architecture Builds (x86 32-bit, ARM32 armhf, RISC-V 64)
+  # ---------------------------------------------------------------------------
+  linux-cross:
+    name: Linux (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-32bit
+            deb_arch: i386
+            triple: i686-linux-gnu
+            gcc_pkg: gcc-i686-linux-gnu
+            gxx_pkg: g++-i686-linux-gnu
+            cmake_proc: i686
+            ports: false
+          - arch: arm32-armhf
+            deb_arch: armhf
+            triple: arm-linux-gnueabihf
+            gcc_pkg: gcc-arm-linux-gnueabihf
+            gxx_pkg: g++-arm-linux-gnueabihf
+            cmake_proc: arm
+            ports: true
+          - arch: riscv64
+            deb_arch: riscv64
+            triple: riscv64-linux-gnu
+            gcc_pkg: gcc-riscv64-linux-gnu
+            gxx_pkg: g++-riscv64-linux-gnu
+            cmake_proc: riscv64
+            ports: true
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: recomp-bundle
+          path: build
+
+      - name: Configure multiarch apt & install cross-toolchain + sysroot libs
+        run: |
+          sudo dpkg --add-architecture "${{ matrix.deb_arch }}"
+          if [ "${{ matrix.ports }}" = "true" ]; then
+            # Pin default Ubuntu archive to amd64, add ports.ubuntu.com for armhf/riscv64
+            if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+              grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources || \
+                sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+            fi
+            cat <<EOF | sudo tee /etc/apt/sources.list.d/ubuntu-ports.sources
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports/
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: ${{ matrix.deb_arch }}
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          fi
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config \
+            "${{ matrix.gcc_pkg }}" "${{ matrix.gxx_pkg }}" \
+            "libgles2-mesa-dev:${{ matrix.deb_arch }}" \
+            "libegl1-mesa-dev:${{ matrix.deb_arch }}" \
+            "libx11-dev:${{ matrix.deb_arch }}" \
+            "libxext-dev:${{ matrix.deb_arch }}" \
+            "libxrandr-dev:${{ matrix.deb_arch }}" \
+            "libxcursor-dev:${{ matrix.deb_arch }}" \
+            "libxfixes-dev:${{ matrix.deb_arch }}" \
+            "libxi-dev:${{ matrix.deb_arch }}" \
+            "libxss-dev:${{ matrix.deb_arch }}" \
+            "libasound2-dev:${{ matrix.deb_arch }}" \
+            "libpulse-dev:${{ matrix.deb_arch }}" \
+            "libdrm-dev:${{ matrix.deb_arch }}" \
+            "libgbm-dev:${{ matrix.deb_arch }}"
+
+      - name: Cross-compile SDL3 (${{ env.SDL3_TAG }})
+        run: |
+          git clone --depth 1 --branch "${SDL3_TAG}" https://github.com/libsdl-org/SDL.git /tmp/sdl3
+          export PKG_CONFIG_LIBDIR="/usr/lib/${{ matrix.triple }}/pkgconfig:/usr/share/pkgconfig"
+          export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
+          cmake -S /tmp/sdl3 -B /tmp/sdl3-build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR="${{ matrix.cmake_proc }}" \
+            -DCMAKE_C_COMPILER="${{ matrix.triple }}-gcc" \
+            -DCMAKE_CXX_COMPILER="${{ matrix.triple }}-g++" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/tmp/sdl3-inst \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF \
+            -DSDL_WAYLAND=OFF -DSDL_PIPEWIRE=OFF -DSDL_DBUS=OFF -DSDL_LIBUDEV=OFF
+          cmake --build /tmp/sdl3-build
+          cmake --install /tmp/sdl3-build
+
+      - name: Cross-compile and package BounceBoingTouchVoyage (Linux ${{ matrix.arch }})
+        run: |
+          JOBS=$(nproc)
+          CC="${{ matrix.triple }}-gcc"
+          CFLAGS="-O2 -w -ffp-contract=off -fno-math-errno -fno-strict-aliasing -fPIC"
+          mkdir -p /tmp/obj-game /tmp/obj-nr
+          export CC CFLAGS
+
+          find build/recomp/nrenderer -maxdepth 1 -name 'code*.c' -print0 | \
+            xargs -0 -n1 -P"$JOBS" sh -c '"$CC" $CFLAGS -Ibuild/recomp/nrenderer -c "$1" -o "/tmp/obj-nr/$(basename "${1%.c}").o"' sh
+          "$CC" $CFLAGS -Ibuild/recomp/nrenderer -c build/recomp/nrenderer/entries-nr.c -o /tmp/obj-nr/entries-nr.o
+
+          find build/recomp/game -maxdepth 1 -name 'code*.c' -print0 | \
+            xargs -0 -n1 -P"$JOBS" sh -c '"$CC" $CFLAGS -Ibuild/recomp/game -c "$1" -o "/tmp/obj-game/$(basename "${1%.c}").o"' sh
+          "$CC" $CFLAGS -Ibuild/recomp/game -c build/recomp/game/entries.c -o /tmp/obj-game/entries.o
+
+          SDL_INC="/tmp/sdl3-inst/include"
+          SDL_LIB=$(dirname "$(find /tmp/sdl3-inst -name 'libSDL3.so.0*' | head -n 1)")
+          "$CC" -O2 -w -Ibuild/recomp/game -I"$SDL_INC" tools/armlift/harness.c \
+            /tmp/obj-game/*.o /tmp/obj-nr/*.o \
+            -L"$SDL_LIB" -Wl,-rpath,'$ORIGIN' -lSDL3 -lGLESv2 -lm \
+            -o /tmp/BounceBoingTouchVoyage
+
+          STAGE="BounceBoingTouchVoyage-linux-${{ matrix.arch }}"
+          mkdir -p "$STAGE/build/recomp/game" "$STAGE/build/recomp/nrenderer"
+          cp /tmp/BounceBoingTouchVoyage "$STAGE/"
+          cp -a "$SDL_LIB"/libSDL3.so* "$STAGE/"
+          cp -a build/sis-game "$STAGE/build/"
+          cp -a build/nrenderer-rebased.dll "$STAGE/build/"
+          for f in image.txt text.bin data.bin imports.tsv; do
+            cp -a "build/recomp/game/$f" "$STAGE/build/recomp/game/"
+          done
+          cp -a build/recomp/nrenderer/imports.tsv "$STAGE/build/recomp/nrenderer/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          ls -lh "${STAGE}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: BounceBoingTouchVoyage-linux-${{ matrix.arch }}.tar.gz
+
+  # ---------------------------------------------------------------------------
+  # 4. Windows Builds (64-bit x64 & 32-bit x86) via MSYS2 MinGW-w64
+  # ---------------------------------------------------------------------------
+  windows:
+    name: Windows (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            msystem: MINGW64
+            pkg_prefix: mingw-w64-x86_64
+            sysroot: /mingw64
+          - arch: x86
+            msystem: MINGW32
+            pkg_prefix: mingw-w64-i686
+            sysroot: /mingw32
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: recomp-bundle
+          path: build
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: >-
+            ${{ matrix.pkg_prefix }}-gcc
+            ${{ matrix.pkg_prefix }}-sdl3
+            zip
+
+      - name: Compile and package BounceBoingTouchVoyage (Windows ${{ matrix.arch }})
+        run: |
+          JOBS=$(nproc)
+          CFLAGS="-O2 -w -ffp-contract=off -fno-math-errno -fno-strict-aliasing"
+          mkdir -p /tmp/obj-game /tmp/obj-nr
+          export CFLAGS
+
+          find build/recomp/nrenderer -maxdepth 1 -name 'code*.c' -print0 | \
+            xargs -0 -n1 -P"$JOBS" sh -c 'gcc $CFLAGS -Ibuild/recomp/nrenderer -c "$1" -o "/tmp/obj-nr/$(basename "${1%.c}").o"' sh
+          gcc $CFLAGS -Ibuild/recomp/nrenderer -c build/recomp/nrenderer/entries-nr.c -o /tmp/obj-nr/entries-nr.o
+
+          find build/recomp/game -maxdepth 1 -name 'code*.c' -print0 | \
+            xargs -0 -n1 -P"$JOBS" sh -c 'gcc $CFLAGS -Ibuild/recomp/game -c "$1" -o "/tmp/obj-game/$(basename "${1%.c}").o"' sh
+          gcc $CFLAGS -Ibuild/recomp/game -c build/recomp/game/entries.c -o /tmp/obj-game/entries.o
+
+          gcc -O2 -w -Ibuild/recomp/game tools/armlift/harness.c \
+            /tmp/obj-game/*.o /tmp/obj-nr/*.o \
+            -mwindows -static-libgcc -lSDL3 -lopengl32 -lm \
+            -o /tmp/BounceBoingTouchVoyage.exe
+
+          STAGE="BounceBoingTouchVoyage-windows-${{ matrix.arch }}"
+          mkdir -p "$STAGE/build/recomp/game" "$STAGE/build/recomp/nrenderer"
+          cp /tmp/BounceBoingTouchVoyage.exe "$STAGE/"
+          cp "${{ matrix.sysroot }}/bin/SDL3.dll" "$STAGE/"
+          cp -a build/sis-game "$STAGE/build/"
+          cp -a build/nrenderer-rebased.dll "$STAGE/build/"
+          for f in image.txt text.bin data.bin imports.tsv; do
+            cp -a "build/recomp/game/$f" "$STAGE/build/recomp/game/"
+          done
+          cp -a build/recomp/nrenderer/imports.tsv "$STAGE/build/recomp/nrenderer/"
+          zip -rq "${STAGE}.zip" "$STAGE"
+          ls -lh "${STAGE}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-${{ matrix.arch }}
+          path: BounceBoingTouchVoyage-windows-${{ matrix.arch }}.zip
+
+  # ---------------------------------------------------------------------------
+  # 5. Android Universal APK (arm64-v8a, armeabi-v7a, x86_64, x86 — Android 7.0+)
+  # ---------------------------------------------------------------------------
+  android:
+    name: Android (Universal APK)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: recomp-bundle
+          path: build
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK & NDK 28.2.13676358
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+
+      - name: Build Android Universal APK
+        run: |
+          chmod +x tools/build_android.sh
+          # Install Gradle 8.11.1 if gradle command is not preinstalled
+          if ! command -v gradle >/dev/null 2>&1; then
+            curl -sSL https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o /tmp/gradle.zip
+            unzip -q /tmp/gradle.zip -d /tmp
+            export PATH="/tmp/gradle-8.11.1/bin:$PATH"
+          fi
+          ./tools/build_android.sh
+          cp build/BounceBoingVoyage-android.apk BounceBoingTouchVoyage-android-universal.apk
+          ls -lh BounceBoingTouchVoyage-android-universal.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android-universal
+          path: BounceBoingTouchVoyage-android-universal.apk
+
+  # ---------------------------------------------------------------------------
+  # 6. Publish GitHub Release with all built platform binaries
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish GitHub Release
+    needs: [linux-native, linux-cross, windows, android]
+    if: always() && (needs.linux-native.result == 'success' || needs.windows.result == 'success' || needs.android.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List release files
+        run: ls -lh dist/
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          cat <<'EOF' > /tmp/release_notes.md
+          ## Bounce Boing Touch Voyage
+
+          Nokia's 2008 classic **Bounce Boing Voyage** merged with the **5 exclusive Bounce Touch levels** — playable natively in widescreen HD across Linux, Windows, and Android.
+
+          ### Downloads
+          - **Linux (`x86_64`, `x86 32-bit`, `ARM64`, `ARM32 armhf`, `RISC-V 64`):** Extract the `.tar.gz` and run `./BounceBoingTouchVoyage` (`libSDL3.so.0` is bundled inside).
+          - **Windows (`64-bit x64`, `32-bit x86`):** Extract the `.zip` and double-click `BounceBoingTouchVoyage.exe` (`SDL3.dll` is bundled inside).
+          - **Android (Universal APK — Android 7.0+, `arm64-v8a` / `armeabi-v7a` / `x86_64` / `x86`):** Install `BounceBoingTouchVoyage-android-universal.apk`.
+
+          *(Note: 32-bit RISC-V Linux is omitted as standard Linux distributions do not ship a 32-bit RISC-V graphics/Mesa userspace.)*
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "Bounce Boing Touch Voyage $TAG" \
+              --notes-file /tmp/release_notes.md
+          fi

@@ -18,14 +18,34 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#define nga_mkdir_one(p) _mkdir(p)
+#define nga_chdir(p) _chdir(p)
+static inline int nga_setenv_nooverwrite(const char *k, const char *v) {
+    if (getenv(k)) return 0;
+    return _putenv_s(k, v);
+}
+static inline int nga_replace_file(const char *src, const char *dst) {
+    remove(dst);
+    return rename(src, dst);
+}
+#else
 #include <unistd.h>
+#define nga_mkdir_one(p) mkdir((p), 0755)
+#define nga_chdir(p) chdir(p)
+#define nga_setenv_nooverwrite(k, v) setenv((k), (v), 0)
+#define nga_replace_file(src, dst) rename((src), (dst))
+#endif
 #ifdef NGA_FBDEV
 #include "nga_fbdev_shim.h"
 #else
 #include <SDL3/SDL.h>
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(_WIN32)
 #include <SDL3/SDL_main.h>
-#else
+#endif
+#ifndef __ANDROID__
 #include "app_icon.h"
 #endif
 #endif
@@ -225,6 +245,7 @@ static void nga_dump_trace_state(FILE *out, const char *reason, const Context *c
     fflush(out);
 }
 
+#ifndef _WIN32
 static void nga_signal_handler(int sig, siginfo_t *info, void *ucontext) {
     (void)ucontext;
     const char *name = strsignal(sig);
@@ -250,6 +271,7 @@ static void nga_signal_handler(int sig, siginfo_t *info, void *ucontext) {
     nga_clean_exit = 1;
     _exit(128 + sig);
 }
+#endif
 
 static void nga_atexit_handler(void) {
     if (!nga_clean_exit && nga_log_fp) {
@@ -270,16 +292,24 @@ static void nga_init_logging(int argc, char **argv) {
     int want = (l && l[0] && l[0] != '0') || (w && w[0] && w[0] != '0') || (lp && lp[0]);
     if (!want) return;
 
-    mkdir("tmp", 0755);
+    nga_mkdir_one("tmp");
     const char *path = (lp && lp[0]) ? lp : "tmp/nga-session.log";
     nga_log_fp = fopen(path, "w");
     if (!nga_log_fp) return;
+#ifdef _WIN32
+    nga_log_fd = _fileno(nga_log_fp);
+#else
     nga_log_fd = fileno(nga_log_fp);
+#endif
     nga_log_t0_ns = nga_monotonic_ns();
 
     time_t now_t = time(NULL);
     struct tm tm_now;
+#ifdef _WIN32
+    localtime_s(&tm_now, &now_t);
+#else
     localtime_r(&now_t, &tm_now);
+#endif
     char tbuf[64];
     strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm_now);
     nga_logf("SESSION START %s pid=%d", tbuf, (int)getpid());
@@ -293,6 +323,7 @@ static void nga_init_logging(int argc, char **argv) {
             getenv("NGA_REALTIME") ? getenv("NGA_REALTIME") : "(unset)");
     fflush(nga_log_fp);
 
+#ifndef _WIN32
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = nga_signal_handler;
@@ -302,6 +333,7 @@ static void nga_init_logging(int argc, char **argv) {
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
         sigaction(sigs[i], &sa, NULL);
     }
+#endif
     atexit(nga_atexit_handler);
 }
 
@@ -574,9 +606,13 @@ static int nga_realtime_clock(void) {
 }
 
 static uint64_t nga_monotonic_ns(void) {
+#ifdef _WIN32
+    return (uint64_t)SDL_GetTicksNS();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 static uint64_t nga_guest_time_us(void) {
@@ -1083,7 +1119,7 @@ static void dump_framebuffer_png_to(Context *ctx, const char *path) {
 static void dump_framebuffer_png(Context *ctx, int frame_no) {
     char path[64];
     snprintf(path, sizeof(path), "tmp/fb-seq/fb-%d.png", frame_no);
-    mkdir("tmp/fb-seq", 0755);
+    nga_mkdir_one("tmp/fb-seq");
     dump_framebuffer_png_to(ctx, path);
 }
 static void call_telephony_bind(Context *ctx) {
@@ -1098,13 +1134,17 @@ static int nga_mkdirs(const char *dir) {
     if (len == 0 || len >= sizeof(tmp)) return -1;
     memcpy(tmp, dir, len + 1);
     for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
+        if (*p == '/' || *p == '\\') {
+            char saved = *p;
             *p = 0;
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
-            *p = '/';
+#ifdef _WIN32
+            if (!(p == tmp + 2 && tmp[1] == ':'))
+#endif
+            if (nga_mkdir_one(tmp) != 0 && errno != EEXIST) return -1;
+            *p = saved;
         }
     }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    if (nga_mkdir_one(tmp) != 0 && errno != EEXIST) return -1;
     return 0;
 }
 
@@ -1136,12 +1176,15 @@ static int nga_resolve_save_path(Context *ctx, uint32_t name_addr, char *out, si
     const char *env_dir = getenv("NGA_SAVE_DIR");
     const char *xdg = getenv("XDG_DATA_HOME");
     const char *home = getenv("HOME");
+    const char *appdata = getenv("APPDATA");
     if (env_dir && env_dir[0]) {
         snprintf(dir, sizeof(dir), "%s", env_dir);
     } else if (xdg && xdg[0]) {
         snprintf(dir, sizeof(dir), "%s/bounce-boing-voyage/saves", xdg);
     } else if (home && home[0]) {
         snprintf(dir, sizeof(dir), "%s/.local/share/bounce-boing-voyage/saves", home);
+    } else if (appdata && appdata[0]) {
+        snprintf(dir, sizeof(dir), "%s/BounceBoingTouchVoyage/saves", appdata);
     } else {
         snprintf(dir, sizeof(dir), "saves");
     }
@@ -1156,14 +1199,14 @@ static void hle_save_close_active(void) {
         if (fclose(hle_save_wfh) != 0) ok = 0;
         hle_save_wfh = NULL;
         if (ok && hle_save_tmp_path[0] && hle_save_final_path[0]) {
-            if (rename(hle_save_tmp_path, hle_save_final_path) == 0) {
+            if (nga_replace_file(hle_save_tmp_path, hle_save_final_path) == 0) {
                 nga_logf("save: wrote \"%s\" (%u bytes)", hle_save_final_path, hle_save_wbytes);
             } else {
                 nga_logf("save: rename failed \"%s\" -> \"%s\" (errno=%d)", hle_save_tmp_path, hle_save_final_path, errno);
-                unlink(hle_save_tmp_path);
+                remove(hle_save_tmp_path);
             }
         } else if (hle_save_tmp_path[0]) {
-            unlink(hle_save_tmp_path);
+            remove(hle_save_tmp_path);
         }
         hle_save_tmp_path[0] = 0;
         hle_save_final_path[0] = 0;
@@ -3310,12 +3353,15 @@ static int nga_bt_progress_path(char *out, size_t out_cap) {
     const char *env_dir = getenv("NGA_SAVE_DIR");
     const char *xdg = getenv("XDG_DATA_HOME");
     const char *home = getenv("HOME");
+    const char *appdata = getenv("APPDATA");
     if (env_dir && env_dir[0]) {
         snprintf(dir, sizeof(dir), "%s", env_dir);
     } else if (xdg && xdg[0]) {
         snprintf(dir, sizeof(dir), "%s/bounce-boing-voyage/saves", xdg);
     } else if (home && home[0]) {
         snprintf(dir, sizeof(dir), "%s/.local/share/bounce-boing-voyage/saves", home);
+    } else if (appdata && appdata[0]) {
+        snprintf(dir, sizeof(dir), "%s/BounceBoingTouchVoyage/saves", appdata);
     } else {
         snprintf(dir, sizeof(dir), "saves");
     }
@@ -3350,8 +3396,8 @@ static void nga_bt_progress_save(void) {
     int ok = (fprintf(fh, "%d\n", nga_bt_progress) > 0);
     if (fflush(fh) != 0) ok = 0;
     if (fclose(fh) != 0) ok = 0;
-    if (ok) rename(tmp, path);
-    else unlink(tmp);
+    if (ok) nga_replace_file(tmp, path);
+    else remove(tmp);
 }
 
 static void nga_bt_reset_progress(void) {
@@ -4123,7 +4169,7 @@ void nga_frame_boundary(Context *ctx) {
         unsigned step = (unsigned)atoi(bd);
         if (step && (nga_blits % step) == 0 && hle_framebuffer) {
             char path[64];
-            mkdir("tmp/fb-seq", 0755);
+            nga_mkdir_one("tmp/fb-seq");
             snprintf(path, sizeof(path), "tmp/fb-seq/fb-blit-%05u.png", nga_blits);
             dump_framebuffer_png_to(ctx, path);
         }
@@ -4253,6 +4299,9 @@ static void nga_sync_window_size(void) {
 }
 
 static void nga_prefer_discrete_gpu(void) {
+#ifdef _WIN32
+    return;
+#else
     const char *dgpu = getenv("NGA_DGPU");
     if (dgpu && dgpu[0] == '0') return;
     if (getenv("__NV_PRIME_RENDER_OFFLOAD") || getenv("DRI_PRIME")) return;
@@ -4267,6 +4316,7 @@ static void nga_prefer_discrete_gpu(void) {
         setenv("DRI_PRIME", "1", 0);
         nga_logf("gpu: auto-enabled DRI_PRIME=1 for secondary GPU (set NGA_DGPU=0 to disable)");
     }
+#endif
 }
 
 static int nga_port_settings_path(char *out, size_t out_cap) {
@@ -4276,12 +4326,15 @@ static int nga_port_settings_path(char *out, size_t out_cap) {
     const char *env_dir = getenv("NGA_SAVE_DIR");
     const char *xdg = getenv("XDG_DATA_HOME");
     const char *home = getenv("HOME");
+    const char *appdata = getenv("APPDATA");
     if (env_dir && env_dir[0]) {
         snprintf(dir, sizeof(dir), "%s", env_dir);
     } else if (xdg && xdg[0]) {
         snprintf(dir, sizeof(dir), "%s/bounce-boing-voyage/saves", xdg);
     } else if (home && home[0]) {
         snprintf(dir, sizeof(dir), "%s/.local/share/bounce-boing-voyage/saves", home);
+    } else if (appdata && appdata[0]) {
+        snprintf(dir, sizeof(dir), "%s/BounceBoingTouchVoyage/saves", appdata);
     } else {
         snprintf(dir, sizeof(dir), "saves");
     }
@@ -4399,10 +4452,10 @@ static void nga_port_settings_save(void) {
     }
     int ok = (fflush(fp) == 0);
     if (fclose(fp) != 0) ok = 0;
-    if (ok && rename(tmp, path) == 0) {
+    if (ok && nga_replace_file(tmp, path) == 0) {
         nga_logf("port_settings: saved \"%s\"", path);
     } else {
-        unlink(tmp);
+        remove(tmp);
     }
 }
 
@@ -4447,9 +4500,15 @@ static void nga_ensure_window(void) {
                 SDL_free(gids);
             }
         }
+#ifdef _WIN32
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+#else
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+#endif
         SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
         SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
         int init_w = 240 * nga_win_scale, init_h = 320 * nga_win_scale;
@@ -6232,7 +6291,7 @@ static void nga_present(Context *ctx) {
         if (step < 1) step = 1;
         if (gtick >= from && ((gtick - from) % step) == 0 && gdumped < 10) {
             char path[64];
-            mkdir("tmp/fb-seq", 0755);
+            nga_mkdir_one("tmp/fb-seq");
             snprintf(path, sizeof(path), "tmp/fb-seq/gles-%05d.png", ++gdumped);
             dump_gles_screen_png(nga_window, path);
         }
@@ -7761,7 +7820,7 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         int from = getenv("NGA_DUMP_FROM") ? atoi(getenv("NGA_DUMP_FROM")) : 0;
         if ((aligned == 0x3B034u || aligned == 0x1AC98u) && step > 0 && ++seq_tick >= from && seq_tick % step == 0 && (!from || seq_no < 10) && hle_framebuffer) {
             char path[64];
-            if (!seq_made) { mkdir("tmp/fb-seq", 0755); seq_made = 1; }
+            if (!seq_made) { nga_mkdir_one("tmp/fb-seq"); seq_made = 1; }
             snprintf(path, sizeof(path), "tmp/fb-seq/fb-%05d.png", ++seq_no);
             dump_framebuffer_png_to(ctx, path);
             fprintf(stderr, "fb seq: %s (tick %d)\n", path, seq_tick);
@@ -7984,14 +8043,28 @@ int main(int argc, char **argv) {
 #ifdef __ANDROID__
     const char *int_path = SDL_GetAndroidInternalStoragePath();
     if (int_path && int_path[0]) {
-        chdir(int_path);
+        nga_chdir(int_path);
         char save_dir[1024];
         snprintf(save_dir, sizeof(save_dir), "%s/saves", int_path);
-        setenv("NGA_SAVE_DIR", save_dir, 0);
+        nga_setenv_nooverwrite("NGA_SAVE_DIR", save_dir);
     }
-    setenv("NGA_FIXED_TIME", "1", 0);
-    setenv("NGA_WINDOW", "1", 0);
-    setenv("NGA_BUDGET_ROUNDS", "6", 0);
+    nga_setenv_nooverwrite("NGA_FIXED_TIME", "1");
+    nga_setenv_nooverwrite("NGA_WINDOW", "1");
+    nga_setenv_nooverwrite("NGA_BUDGET_ROUNDS", "6");
+#elif !defined(NGA_FBDEV)
+    {
+        FILE *probe = fopen("build/recomp/game/image.txt", "rb");
+        if (probe) {
+            fclose(probe);
+        } else {
+            const char *base = SDL_GetBasePath();
+            if (base && base[0]) nga_chdir(base);
+        }
+    }
+    if (argc <= 1) {
+        nga_setenv_nooverwrite("NGA_WINDOW", "1");
+        nga_setenv_nooverwrite("NGA_FIXED_TIME", "1");
+    }
 #endif
     nga_init_logging(argc, argv);
     const char *dir = "build/recomp/game";
@@ -8001,7 +8074,7 @@ int main(int argc, char **argv) {
     Harness harness = {0};
     harness.trace_imports = 1;
     harness.stop_on_import = 1;
-#ifdef __ANDROID__
+#if !defined(NGA_FBDEV)
     if (argc <= 1) {
         harness.hle = 1;
         harness.stop_on_import = 0;
