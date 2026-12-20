@@ -1,0 +1,16 @@
+[package]
+name = "recomp-arm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "ARM static recompilation toolkit adapted from 3dsrecomp for Symbian E32 images"
+
+[workspace]
+members = ["abi"]
+
+[dependencies]
+recomp-abi = { path = "abi", default-features = false }
+
+[lib]
+path = "src/lib.rs"
