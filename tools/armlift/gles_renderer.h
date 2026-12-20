@@ -34,6 +34,9 @@ static GLuint gles_fbo_color;
 static GLuint gles_fbo_depth;
 static GLuint gles_tex_2d;         /* 240x320 RGBA8888 2D/HUD overlay texture */
 static GLuint gles_tex_white;      /* 1x1 white fallback texture */
+static GLuint gles_eye_tex;        /* eye_texture_more.ntx (for pupil depth bias) */
+static GLuint gles_wm_sign_bt_tex; /* wm_sign_bt.ntx (world map floating sign) */
+static GLuint gles_wm_sign_bbv_tex;/* wm_sign_bbv.ntx (world map floating sign) */
 
 typedef void (*GlesDiscardFbFn)(GLenum target, GLsizei numAttachments, const GLenum *attachments);
 static GlesDiscardFbFn gles_discard_fb;
@@ -83,6 +86,13 @@ static uint32_t gles_2d_tex_tick;
 static int gles_frame_tris;
 static float gles_frame_max_y = -2.0f;
 static int gles_death_scene_active;
+/* Active Scene::postRender (0x00035F74) transition captured for GLES compositing:
+   1=fade_out, 2=fade_in, 3=iris_out (closing circle), 4=iris_in (opening circle). */
+static int   gles_trans_type;
+static float gles_trans_cx;
+static float gles_trans_cy;
+static float gles_trans_t;
+static float gles_trans_dur;
 /* WorldMap / LoadingScreen: zoom ONLY the backdrop image (the sky quad
    drawn into the FBO before 3D, and full-frame 2D sprites), not the
    whole composite. Set per frame by the harness. gles_bg_crop_top:
@@ -228,12 +238,16 @@ static GLuint gles_link_program(const char *vsrc, const char *fsrc, int is_3d) {
     return p;
 }
 
+static void gles_draw_quad_2d_tint_ex(GLuint tex, int flip_y, int blend, float tint, float sx, float sy, float oy);
+
 static void gles_recreate_fbo(uint32_t w, uint32_t h) {
     if (!gles_ready) return;
+    GLuint old_tex = gles_fbo_color;
+    uint32_t old_w = gles_fbo_w, old_h = gles_fbo_h;
     gles_fbo_w = w;
     gles_fbo_h = h;
     if (gles_fbo_depth) { glDeleteRenderbuffers(1, &gles_fbo_depth); gles_fbo_depth = 0; }
-    if (gles_fbo_color) { glDeleteTextures(1, &gles_fbo_color); gles_fbo_color = 0; }
+    gles_fbo_color = 0;
     if (!gles_fbo) glGenFramebuffers(1, &gles_fbo);
 
     glBindFramebuffer(GL_FRAMEBUFFER, gles_fbo);
@@ -268,6 +282,15 @@ static void gles_recreate_fbo(uint32_t w, uint32_t h) {
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClearDepthf(1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    /* Preserve the previous 3D frame on resize so the in-game Pause Menu
+       background doesn't turn black when the window is resized. */
+    if (old_tex && old_w > 0u && old_h > 0u && gles_had_3d_scene && gles_prog_2d) {
+        glBindTexture(GL_TEXTURE_2D, old_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
+        gles_draw_quad_2d_tint_ex(old_tex, 1, 0, 1.0f, 1.0f, 1.0f, 0.0f);
+    }
+    if (old_tex) glDeleteTextures(1, &old_tex);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
@@ -624,7 +647,8 @@ static GLuint gles_get_texture(Context *ctx, uint32_t tex_data, uint32_t palette
                 e->is_8bit == (uint8_t)is_8bit && e->colorkey == (uint8_t)colorkey && e->hash == hash) {
                 e->last_use = gles_tex_tick;
                 last_slot = i;
-                if (e->filter_lin != want_lin) {
+                if (e->filter_lin != want_lin &&
+                    e->gl_tex != gles_wm_sign_bt_tex && e->gl_tex != gles_wm_sign_bbv_tex) {
                     glBindTexture(GL_TEXTURE_2D, e->gl_tex);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
@@ -670,6 +694,43 @@ static GLuint gles_get_texture(Context *ctx, uint32_t tex_data, uint32_t palette
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
+
+    if (gles_eye_tex == e->gl_tex) gles_eye_tex = 0;
+    if (gles_wm_sign_bt_tex == e->gl_tex) gles_wm_sign_bt_tex = 0;
+    if (gles_wm_sign_bbv_tex == e->gl_tex) gles_wm_sign_bbv_tex = 0;
+    if (!is_8bit && tw == 128u && th == 128u) {
+        uint16_t p00 = (uint16_t)(host_read8(ctx, tex_data) | ((uint16_t)host_read8(ctx, tex_data + 1u) << 8));
+        uint32_t a_pup = tex_data + (16u * 128u + 80u) * 2u;
+        uint16_t ppup = (uint16_t)(host_read8(ctx, a_pup) | ((uint16_t)host_read8(ctx, a_pup + 1u) << 8));
+        uint32_t a_eye = tex_data + (79u * 128u + 32u) * 2u;
+        uint16_t peye = (uint16_t)(host_read8(ctx, a_eye) | ((uint16_t)host_read8(ctx, a_eye + 1u) << 8));
+        uint32_t a_emp = tex_data + (111u * 128u + 80u) * 2u;
+        uint16_t pemp = (uint16_t)(host_read8(ctx, a_emp) | ((uint16_t)host_read8(ctx, a_emp + 1u) << 8));
+        if (p00 == 0x0000u && ppup == 0x0020u && peye == 0xFFFFu && pemp == 0x0000u) {
+            gles_eye_tex = e->gl_tex;
+        }
+    }
+    if (!is_8bit && tw == 128u && th == 64u) {
+        uint32_t a0 = tex_data + (32u * 128u + 64u) * 2u;
+        uint32_t a1 = tex_data + (32u * 128u + 48u) * 2u;
+        uint32_t a2 = tex_data + (32u * 128u + 80u) * 2u;
+        uint32_t a3 = tex_data + (16u * 128u + 64u) * 2u;
+        uint16_t s0 = (uint16_t)(host_read8(ctx, a0) | ((uint16_t)host_read8(ctx, a0 + 1u) << 8));
+        uint16_t s1 = (uint16_t)(host_read8(ctx, a1) | ((uint16_t)host_read8(ctx, a1 + 1u) << 8));
+        uint16_t s2 = (uint16_t)(host_read8(ctx, a2) | ((uint16_t)host_read8(ctx, a2 + 1u) << 8));
+        uint16_t s3 = (uint16_t)(host_read8(ctx, a3) | ((uint16_t)host_read8(ctx, a3 + 1u) << 8));
+        int is_bt  = (s0 == 0xF6DBu && s1 == 0xD843u && s2 == 0xCB4Du && s3 == 0xE630u);
+        int is_bbv = (s0 == 0xD56Du && s1 == 0xAA87u && s2 == 0xD54Du && s3 == 0xE905u);
+        if (is_bt || is_bbv) {
+            if (is_bt)  gles_wm_sign_bt_tex  = e->gl_tex;
+            if (is_bbv) gles_wm_sign_bbv_tex = e->gl_tex;
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            want_lin = 0;
+        }
+    }
 
     e->tex_data = tex_data;
     e->palette = palette;
@@ -829,7 +890,7 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
             gles_recreate_2d_tex(lw, lh);
             glBindTexture(GL_TEXTURE_2D, gles_tex_2d);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)lw, (GLsizei)lh, GL_RGBA, GL_UNSIGNED_BYTE, bg_rgba);
-            if (gles_bg_zoom_cover) {
+            if (gles_bg_zoom_cover == 1) {
                 /* Zoom ONLY this backdrop quad (into the FBO, before 3D);
                    the 3D scene and HUD keep their normal scale. Y uses the
                    uniform zoom; X stretches further to close the side gaps. */
@@ -1006,6 +1067,20 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
             }
         }
 
+        int is_bounce_pupil = 0;
+        if (gl_tex && gl_tex == gles_eye_tex && has_tex) {
+            int ok_u = 1, ok_v_lo = 1, ok_v_hi = 1;
+            for (int k = 0; k < 3; k++) {
+                uint32_t vuv = guest_read32(va[k] + 4u);
+                float fu = (float)(int16_t)(vuv >> 16) * (1.0f / 4096.0f);
+                float fv = (float)(int16_t)(vuv & 0xFFFFu) * (1.0f / 4096.0f);
+                if (fu < 0.50f || fu > 0.76f) { ok_u = 0; break; }
+                if (fv < 0.01f || fv > 0.26f) ok_v_lo = 0;
+                if (fv < 0.74f || fv > 0.99f) ok_v_hi = 0;
+            }
+            if (ok_u && (ok_v_lo || ok_v_hi)) is_bounce_pupil = 1;
+        }
+
         for (int k = 0; k < 3; k++) {
             uint32_t vxy = guest_read32(va[k] + 0u);
             int16_t sx = (int16_t)(vxy >> 16);
@@ -1048,6 +1123,12 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
                             z_eff += z_shift;
                         }
                     }
+                    if (is_bounce_pupil) {
+                        /* Ensure Bounce's black pupil quad always wins depth over the white
+                           eyeball even at grazing side angles when looking left-right. */
+                        float pupil_max_z = vz - 6.0f;
+                        if (z_eff > pupil_max_z) z_eff = pupil_max_z;
+                    }
                     if (z_eff < gles_near_p) z_eff = gles_near_p;
                     if (z_eff > gles_far_p) z_eff = gles_far_p;
                     float inv_range = 1.0f / (gles_far_p - gles_near_p);
@@ -1074,6 +1155,12 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
                     float B = (-2.0f * gles_far_p * gles_near_p) * inv_range;
                     z_ndc = (A * z_eff + B) / z_eff;
                 }
+            }
+            if (gl_tex && (gl_tex == gles_wm_sign_bt_tex || gl_tex == gles_wm_sign_bbv_tex)) {
+                /* Gentle continuous floating bob on the world map fork signposts. */
+                float t_sec = (float)SDL_GetTicks() * 0.001f;
+                float phase = (gl_tex == gles_wm_sign_bt_tex) ? 0.0f : 1.7f;
+                sy_f += sinf(t_sec * 3.0f + phase) * 4.5f;
             }
             float fu = 0.0f, fv = 0.0f;
             if (has_tex) {
@@ -1447,7 +1534,8 @@ static GLuint gles_get_2d_texture(Context *ctx, uint32_t pixels, uint32_t w, uin
         if (e->gl_tex) {
             if (e->pixels == pixels && e->w == w && e->h == h && e->hash == hash) {
                 e->last_use = gles_2d_tex_tick;
-                if (e->filter_lin != want_lin) {
+                if (e->filter_lin != want_lin &&
+                    e->gl_tex != gles_wm_sign_bt_tex && e->gl_tex != gles_wm_sign_bbv_tex) {
                     glBindTexture(GL_TEXTURE_2D, e->gl_tex);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
@@ -1604,11 +1692,22 @@ static void gles_draw_2d_sprites(void) {
            only, biased toward the bottom; HUD/UI sprites keep scale.
            Note sprite NDC y0 is the TOP (+y) and y1 the bottom, so the
            height is (y0 - y1), positive. */
-        if (gles_bg_zoom_cover && (y0 - y1) >= 1.8f) {
+        if (gles_bg_zoom_cover == 1 && (y0 - y1) >= 1.8f) {
             float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
             float hw = (x1 - x0) * 0.5f * gles_bg_sx_for(bgz, nga_fb_w), hh = (y1 - y0) * 0.5f * bgz;
             float oy = (y0 - y1) * 0.5f * (bgz - 1.0f) * (2.0f * bgcrop - 1.0f);
             x0 = cx - hw; x1 = cx + hw; y0 = cy - hh + oy; y1 = cy + hh + oy;
+        } else if (gles_bg_zoom_cover == 2 && (y0 - y1) >= 1.8f) {
+            /* Level Complete / Game Over: 70% zoomed + 30% stretched to fill width. */
+            float w_ndc = x1 - x0;
+            if (w_ndc > 0.05f && w_ndc < 1.98f) {
+                float sx_need = (2.0f / w_ndc) * 1.02f;
+                float sy = 1.0f + 0.70f * (sx_need - 1.0f);
+                float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+                float hw = w_ndc * 0.5f * sx_need;
+                float hh = (y1 - y0) * 0.5f * sy; /* negative, matching y0 > y1 */
+                x0 = cx - hw; x1 = cx + hw; y0 = cy - hh; y1 = cy + hh;
+            }
         }
         GlesVert *q = &spr_verts[i * 6];
         q[0] = (GlesVert){ x0, y1, 0, 1, s->u0, s->v1, 1, 1, 1, s->alpha };
@@ -1663,6 +1762,147 @@ static void gles_draw_2d_sprites(void) {
     }
     if (vbo) glBindBuffer(GL_ARRAY_BUFFER, 0);
     glUniform3f(gles_2d_u_tint, 0.0f, 0.0f, 0.0f);
+}
+
+/* Hardware GLES rendering of Scene::postRender (0x00035F74) screen transitions:
+   - types 1/2 (f_000258EC): full-screen fade out / fade in
+   - types 3/4 (f_00025AB0): James-Bond style black circle iris close / open around (cx, cy).
+   Matches the exact corner-distance radius math of f_00025AB0 in logical pixel space. */
+static void gles_draw_transition_overlay(uint32_t lw, uint32_t lh) {
+    if (!gles_ready || !gles_enabled || gles_trans_type < 1 || gles_trans_type > 4) return;
+    if (lw == 0u || lh == 0u) return;
+
+    float w = (float)lw, h = (float)lh;
+    float dur = gles_trans_dur;
+    float t = gles_trans_t;
+
+    /* Fade out (1) / Fade in (2) */
+    if (gles_trans_type == 1 || gles_trans_type == 2) {
+        float alpha;
+        if (dur > 0.0001f && t < dur) {
+            float p = (gles_trans_type == 2) ? (dur - t) : t;
+            alpha = p / dur;
+            if (alpha < 0.0f) alpha = 0.0f;
+            if (alpha > 1.0f) alpha = 1.0f;
+        } else {
+            alpha = (gles_trans_type == 2) ? 0.0f : 1.0f;
+        }
+        if (alpha <= 0.002f) return;
+
+        GlesVert q[6] = {
+            { -1.0f, -1.0f, 0, 1, 0, 0, 0, 0, 0, alpha },
+            {  1.0f, -1.0f, 0, 1, 0, 0, 0, 0, 0, alpha },
+            {  1.0f,  1.0f, 0, 1, 0, 0, 0, 0, 0, alpha },
+            { -1.0f, -1.0f, 0, 1, 0, 0, 0, 0, 0, alpha },
+            {  1.0f,  1.0f, 0, 1, 0, 0, 0, 0, 0, alpha },
+            { -1.0f,  1.0f, 0, 1, 0, 0, 0, 0, 0, alpha },
+        };
+        glUseProgram(gles_prog_2d);
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glDisable(GL_CULL_FACE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glUniform1i(gles_2d_u_use_tex, 0);
+        glUniform3f(gles_2d_u_tint, 0.0f, 0.0f, 0.0f);
+        glEnableVertexAttribArray(0);
+        glDisableVertexAttribArray(1);
+        glEnableVertexAttribArray(2);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].x);
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].r);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glEnableVertexAttribArray(1);
+        return;
+    }
+
+    /* Circle Iris Out / Closing (3) / Circle Iris In / Opening (4) */
+    float cx = gles_trans_cx;
+    float cy = gles_trans_cy;
+    float dx = (cx > w * 0.5f) ? cx : (w - cx);
+    float dy = (cy > h * 0.5f) ? cy : (h - cy);
+    float max_r = sqrtf(dx * dx + dy * dy);
+    float r;
+    if (dur > 0.0001f && t < dur) {
+        float p = (gles_trans_type == 4) ? (dur - t) : t;
+        float norm = p / dur;
+        if (norm < 0.0f) norm = 0.0f;
+        if (norm > 1.0f) norm = 1.0f;
+        r = max_r * (1.0f - norm);
+    } else {
+        r = (gles_trans_type == 4) ? max_r : 0.0f;
+    }
+    if (r >= max_r + 2.0f) return;
+
+    glUseProgram(gles_prog_2d);
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUniform1i(gles_2d_u_use_tex, 0);
+    glUniform3f(gles_2d_u_tint, 0.0f, 0.0f, 0.0f);
+    glEnableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
+    glEnableVertexAttribArray(2);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    if (r <= 0.5f) {
+        GlesVert q[6] = {
+            { -1.0f, -1.0f, 0, 1, 0, 0, 0, 0, 0, 1.0f },
+            {  1.0f, -1.0f, 0, 1, 0, 0, 0, 0, 0, 1.0f },
+            {  1.0f,  1.0f, 0, 1, 0, 0, 0, 0, 0, 1.0f },
+            { -1.0f, -1.0f, 0, 1, 0, 0, 0, 0, 0, 1.0f },
+            {  1.0f,  1.0f, 0, 1, 0, 0, 0, 0, 0, 1.0f },
+            { -1.0f,  1.0f, 0, 1, 0, 0, 0, 0, 0, 1.0f },
+        };
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].x);
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &q[0].r);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glEnableVertexAttribArray(1);
+        return;
+    }
+
+    enum { IRIS_SEGS = 64 };
+    /* Two concentric rings: 1.5px anti-aliased inner feather + solid black exterior past all corners. */
+    static GlesVert iris_verts[IRIS_SEGS * 12];
+    float aa_r = r + 1.5f;
+    float outer_r = max_r + 16.0f;
+    float inv_w = 2.0f / w;
+    float inv_h = 2.0f / h;
+    int nv = 0;
+    for (int i = 0; i < IRIS_SEGS; i++) {
+        float a0 = (float)i * (6.28318530718f / (float)IRIS_SEGS);
+        float a1 = (float)(i + 1) * (6.28318530718f / (float)IRIS_SEGS);
+        float c0 = cosf(a0), s0 = sinf(a0);
+        float c1 = cosf(a1), s1 = sinf(a1);
+
+        float ix0 = (cx + r * c0) * inv_w - 1.0f,       iy0 = 1.0f - (cy + r * s0) * inv_h;
+        float ix1 = (cx + r * c1) * inv_w - 1.0f,       iy1 = 1.0f - (cy + r * s1) * inv_h;
+        float mx0 = (cx + aa_r * c0) * inv_w - 1.0f,    my0 = 1.0f - (cy + aa_r * s0) * inv_h;
+        float mx1 = (cx + aa_r * c1) * inv_w - 1.0f,    my1 = 1.0f - (cy + aa_r * s1) * inv_h;
+        float ox0 = (cx + outer_r * c0) * inv_w - 1.0f, oy0 = 1.0f - (cy + outer_r * s0) * inv_h;
+        float ox1 = (cx + outer_r * c1) * inv_w - 1.0f, oy1 = 1.0f - (cy + outer_r * s1) * inv_h;
+
+        /* Inner AA feather ring (alpha 0 -> 1) */
+        iris_verts[nv++] = (GlesVert){ ix0, iy0, 0, 1, 0, 0, 0, 0, 0, 0.0f };
+        iris_verts[nv++] = (GlesVert){ mx0, my0, 0, 1, 0, 0, 0, 0, 0, 1.0f };
+        iris_verts[nv++] = (GlesVert){ mx1, my1, 0, 1, 0, 0, 0, 0, 0, 1.0f };
+        iris_verts[nv++] = (GlesVert){ ix0, iy0, 0, 1, 0, 0, 0, 0, 0, 0.0f };
+        iris_verts[nv++] = (GlesVert){ mx1, my1, 0, 1, 0, 0, 0, 0, 0, 1.0f };
+        iris_verts[nv++] = (GlesVert){ ix1, iy1, 0, 1, 0, 0, 0, 0, 0, 0.0f };
+        /* Solid black exterior ring (alpha 1 -> 1) */
+        iris_verts[nv++] = (GlesVert){ mx0, my0, 0, 1, 0, 0, 0, 0, 0, 1.0f };
+        iris_verts[nv++] = (GlesVert){ ox0, oy0, 0, 1, 0, 0, 0, 0, 0, 1.0f };
+        iris_verts[nv++] = (GlesVert){ ox1, oy1, 0, 1, 0, 0, 0, 0, 0, 1.0f };
+        iris_verts[nv++] = (GlesVert){ mx0, my0, 0, 1, 0, 0, 0, 0, 0, 1.0f };
+        iris_verts[nv++] = (GlesVert){ ox1, oy1, 0, 1, 0, 0, 0, 0, 0, 1.0f };
+        iris_verts[nv++] = (GlesVert){ mx1, my1, 0, 1, 0, 0, 0, 0, 0, 1.0f };
+    }
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &iris_verts[0].x);
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GlesVert), &iris_verts[0].r);
+    glDrawArrays(GL_TRIANGLES, 0, nv);
+    glEnableVertexAttribArray(1);
 }
 
 /* Composite current frame (3D HD FBO + 2D HUD, or pure 2D) onto the default window framebuffer. */
@@ -1793,6 +2033,7 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
         }
     }
 
+    int drew_gles_scene = 0;
     if (gles_enabled && (gles_frame_tris > 0 || is_popup_over_3d)) {
         if (!(gles_death_scene_active && gles_frame_max_y < -0.72f)) {
             glBindTexture(GL_TEXTURE_2D, gles_fbo_color);
@@ -1805,14 +2046,21 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
         } else if (has_2d_overlay) {
             gles_draw_quad_2d(gles_tex_2d, 0, 1);
         }
+        drew_gles_scene = 1;
     } else if (gles_bg_zoom_cover && gles_2d_sprite_count > 0) {
         /* Loading screen (pure 2D, sprites captured): draw sprites only —
            backdrop sprite scaled, bar/text sprites at normal scale.
            The flattened fb quad is skipped (scaling it would zoom all). */
         gles_draw_2d_sprites();
+        drew_gles_scene = 1;
     } else if (has_2d_overlay) {
         gles_draw_quad_2d(gles_tex_2d, 0, 0);
     }
+
+    if (drew_gles_scene && gles_trans_type >= 1 && gles_trans_type <= 4) {
+        gles_draw_transition_overlay(lw, lh);
+    }
+    gles_trans_type = 0;
 
     glViewport(0, 0, ww, wh);
 }

@@ -25,6 +25,8 @@
 #include <SDL3/SDL.h>
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>
+#else
+#include "app_icon.h"
 #endif
 #endif
 #include <math.h>
@@ -678,6 +680,7 @@ static const char *nga_gp_btn_name(int btn) {
 static int nga_in_all_levels_hook = 0;
 static int nga_in_death_scene_hook = 0;
 static uint64_t nga_death_scene_frame = 0u;
+static int32_t nga_locked_lives = -1;
 static int nga_in_jump_hook = 0;
 static int nga_in_inf_health_hook = 0;
 static int nga_in_apply_force_hook = 0;
@@ -1183,12 +1186,23 @@ static void call_save_delete(Context *ctx) {
     ctx->r[0] = 0;
 }
 
+static uint32_t nga_get_settings_ptr(void);
+static int nga_all_forms_spoofed = 0;
+static uint32_t nga_all_forms_orig_norm = 0u;
+
 static void call_save_create(Context *ctx) {
     hle_save_close_active();
     char path[4096], leaf[128];
     if (!nga_resolve_save_path(ctx, ctx->r[1], path, sizeof(path), leaf, sizeof(leaf))) {
         ctx->r[0] = 1;
         return;
+    }
+    if (nga_all_forms_spoofed && strcmp(leaf, "settings") == 0) {
+        uint32_t settings = nga_get_settings_ptr();
+        if (settings && guest_read32(settings + 0x90u) >= 12u) {
+            guest_write32(settings + 0x90u, nga_all_forms_orig_norm);
+        }
+        nga_all_forms_spoofed = 0;
     }
     snprintf(hle_save_final_path, sizeof(hle_save_final_path), "%s", path);
     snprintf(hle_save_tmp_path, sizeof(hle_save_tmp_path), "%s.tmp", path);
@@ -1527,6 +1541,10 @@ static int load_guest_asset(Context *ctx, uint32_t path_address, uint8_t **data_
         if (!data) { fclose(fh); continue; }
         if (fread(data, 1, (size_t)size, fh) != (size_t)size) { free(data); fclose(fh); continue; }
         fclose(fh);
+        if (strcmp(leaf, "bottom_middle.ntx") == 0 && size > 12) {
+            /* Hide the bottom-center menu strip in-memory without altering assets. */
+            memset(data + 12, 0, (size_t)size - 12);
+        }
         *data_out = data;
         *size_out = (uint32_t)size;
         return 1;
@@ -3277,38 +3295,311 @@ static uint32_t nga_get_settings_ptr(void) {
     return s;
 }
 
-/* Non-destructive All Levels Unlocked: temporarily spoof settings->current_normal_level (12)
+/* Independent Bounce Touch branch progression (0..5), stored in bt_progress.sav
+   alongside settings.sav. Unlocks D_bt01 + road_bt01 once BBV Level 2 is beaten
+   (settings->current_normal_level >= 3), then D_bt02..05 + road_bt02..05 one by one
+   without advancing or colliding with BBV's current_normal_level (1..12). */
+static int nga_bt_progress = 0;
+static int nga_bt_progress_loaded = 0;
+static int nga_active_bt_level = 0; /* 1..5 while playing D_bt01..D_bt05 */
+
+static int nga_bt_progress_path(char *out, size_t out_cap) {
+    const char *dis = getenv("NGA_SAVE_DISABLE");
+    if (dis && dis[0] && dis[0] != '0') return 0;
+    char dir[3072];
+    const char *env_dir = getenv("NGA_SAVE_DIR");
+    const char *xdg = getenv("XDG_DATA_HOME");
+    const char *home = getenv("HOME");
+    if (env_dir && env_dir[0]) {
+        snprintf(dir, sizeof(dir), "%s", env_dir);
+    } else if (xdg && xdg[0]) {
+        snprintf(dir, sizeof(dir), "%s/bounce-boing-voyage/saves", xdg);
+    } else if (home && home[0]) {
+        snprintf(dir, sizeof(dir), "%s/.local/share/bounce-boing-voyage/saves", home);
+    } else {
+        snprintf(dir, sizeof(dir), "saves");
+    }
+    if (nga_mkdirs(dir) != 0) return 0;
+    snprintf(out, out_cap, "%s/bt_progress.sav", dir);
+    return 1;
+}
+
+static void nga_bt_progress_load(void) {
+    if (nga_bt_progress_loaded) return;
+    nga_bt_progress_loaded = 1;
+    nga_bt_progress = 0;
+    char path[4096];
+    if (!nga_bt_progress_path(path, sizeof(path))) return;
+    FILE *fh = fopen(path, "r");
+    if (!fh) return;
+    int v = 0;
+    if (fscanf(fh, "%d", &v) == 1) {
+        if (v < 0) v = 0;
+        if (v > 5) v = 5;
+        nga_bt_progress = v;
+    }
+    fclose(fh);
+}
+
+static void nga_bt_progress_save(void) {
+    char path[4096], tmp[4112];
+    if (!nga_bt_progress_path(path, sizeof(path))) return;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *fh = fopen(tmp, "w");
+    if (!fh) return;
+    int ok = (fprintf(fh, "%d\n", nga_bt_progress) > 0);
+    if (fflush(fh) != 0) ok = 0;
+    if (fclose(fh) != 0) ok = 0;
+    if (ok) rename(tmp, path);
+    else unlink(tmp);
+}
+
+static void nga_bt_reset_progress(void) {
+    nga_bt_progress = 0;
+    nga_bt_progress_loaded = 1;
+    nga_active_bt_level = 0;
+    char path[4096];
+    if (nga_bt_progress_path(path, sizeof(path))) unlink(path);
+}
+
+static int nga_bt_read_node_name(Context *ctx, uint32_t node, char *out, size_t cap) {
+    static uint32_t name_buf = 0u;
+    if (!out || cap < 2u || node < HEAP_BASE || node >= HEAP_BASE + HEAP_SIZE) {
+        if (out && cap) out[0] = 0;
+        return 0;
+    }
+    if (!name_buf) {
+        name_buf = hle_alloc((Harness *)ctx->user, 64u);
+        if (!name_buf) { out[0] = 0; return 0; }
+    }
+    uint32_t n = (cap > 63u) ? 63u : (uint32_t)(cap - 1u);
+    host_write8(ctx, name_buf, 0u);
+    hle_call_guest4_ret(ctx, 0x000651C8u, node + 0x4Cu, name_buf, n, 0u);
+    size_t i = 0;
+    while (i < n) {
+        uint8_t c = host_read8(ctx, name_buf + (uint32_t)i);
+        if (!c) break;
+        out[i++] = (char)c;
+    }
+    out[i] = 0;
+    return (int)i;
+}
+
+static void nga_bt_set_node_prims_alpha(Context *ctx, uint32_t node, uint32_t alpha_arg) {
+    if (node < HEAP_BASE || node >= HEAP_BASE + HEAP_SIZE) return;
+    if ((host_read16(ctx, node + 0x38u) & 0x1F0u) != 0x70u) return;
+    uint32_t nprims = guest_read32(node + 0x7Cu);
+    uint32_t prims = guest_read32(node + 0x78u);
+    if (prims < HEAP_BASE || prims >= HEAP_BASE + HEAP_SIZE || nprims == 0u || nprims > 64u) return;
+    for (uint32_t i = 0; i < nprims; i++) {
+        uint32_t prim = guest_read32(prims + i * 4u);
+        if (prim < HEAP_BASE || prim >= HEAP_BASE + HEAP_SIZE) continue;
+        uint32_t vtbl = guest_read32(prim);
+        if (vtbl == 0u) continue;
+        uint32_t fn = guest_read32(vtbl + 0x1Cu);
+        if (fn == 0u) continue;
+        hle_call_guest4_ret(ctx, fn, prim, alpha_arg, 0u, 0u);
+    }
+}
+
+static uint32_t nga_bt_next_node(uint32_t cur, uint32_t root) {
+    if (cur < HEAP_BASE || cur >= HEAP_BASE + HEAP_SIZE) return 0u;
+    uint32_t child = guest_read32(cur + 0x40u);
+    if (child >= HEAP_BASE && child < HEAP_BASE + HEAP_SIZE) return child;
+    while (cur != root && cur >= HEAP_BASE && cur < HEAP_BASE + HEAP_SIZE) {
+        uint32_t sib = guest_read32(cur + 0x44u);
+        if (sib >= HEAP_BASE && sib < HEAP_BASE + HEAP_SIZE) return sib;
+        cur = guest_read32(cur + 0x3Cu);
+    }
+    return 0u;
+}
+
+static void nga_bt_set_subtree_alpha(Context *ctx, uint32_t root, uint32_t alpha_arg) {
+    uint32_t cur = root;
+    int guard = 0;
+    while (cur && guard++ < 512) {
+        nga_bt_set_node_prims_alpha(ctx, cur, alpha_arg);
+        cur = nga_bt_next_node(cur, root);
+    }
+}
+
+static int nga_bt_node_index(const char *nm, const char *prefix) {
+    size_t pl = strlen(prefix);
+    if (strncmp(nm, prefix, pl) != 0) return 0;
+    if (nm[pl] >= '1' && nm[pl] <= '5' && nm[pl + 1] == 0) return nm[pl] - '0';
+    return 0;
+}
+
+static int nga_bt_is_branch_node_name(const char *nm) {
+    return !strcmp(nm, "D_skybean02") || nga_bt_node_index(nm, "D_bt0") > 0;
+}
+
+/* BT nodes carry level=101..105 for the progression hook above, but guest
+   WorldMap::vfunc_6/vfunc_3 map node level -> sky area index
+   (<5 -> 0x14 skybean, 5..8 -> 0x15, >=9 -> 0x16 hypno), so standing on a
+   BT node selects the hypno sky. Force the skybean area while the current
+   node is a BT node. Fields: +0x6C area target, +0x68 area current
+   (vfunc_4 copies 0x6C -> 0x68 per frame). */
+static void nga_bt_fix_worldmap_bg(Context *ctx, uint32_t worldmap) {
+    if (worldmap < HEAP_BASE || worldmap >= HEAP_BASE + HEAP_SIZE) return;
+    uint32_t cur_node = guest_read32(worldmap + 0x48u);
+    char nm[64];
+    if (cur_node >= HEAP_BASE && cur_node < HEAP_BASE + HEAP_SIZE &&
+        nga_bt_read_node_name(ctx, cur_node, nm, sizeof(nm)) > 0 &&
+        nga_bt_node_index(nm, "D_bt0") > 0) {
+        guest_write32(worldmap + 0x68u, 0x14u);
+        guest_write32(worldmap + 0x6Cu, 0x14u);
+    }
+}
+
+static void nga_apply_bt_worldmap_locks(Context *ctx, uint32_t worldmap, uint32_t real_norm) {
+    if (worldmap < HEAP_BASE || worldmap >= HEAP_BASE + HEAP_SIZE) return;
+    nga_bt_fix_worldmap_bg(ctx, worldmap);
+    uint32_t root = guest_read32(worldmap + 0x3Cu);
+    if (root < HEAP_BASE || root >= HEAP_BASE + HEAP_SIZE) return;
+    nga_bt_progress_load();
+    uint32_t cur = root;
+    int guard = 0;
+    while (cur && guard++ < 1024) {
+        char nm[64];
+        if (nga_bt_read_node_name(ctx, cur, nm, sizeof(nm)) > 0) {
+            int bi = nga_bt_node_index(nm, "D_bt0");
+            int ri = nga_bt_node_index(nm, "road_bt0");
+            if (bi > 0) {
+                int unlocked = nga_cheat_all_levels || (real_norm >= 3u && nga_bt_progress >= (bi - 1));
+                nga_bt_set_subtree_alpha(ctx, cur, unlocked ? 0xFFFFFFFFu : 25u);
+            } else if (ri > 0) {
+                int unlocked = nga_cheat_all_levels || (real_norm >= 3u && nga_bt_progress >= (ri - 1));
+                nga_bt_set_node_prims_alpha(ctx, cur, unlocked ? 0xFFFFFFFFu : 25u);
+            }
+        }
+        cur = nga_bt_next_node(cur, root);
+    }
+}
+
+static void nga_guard_bt_progress(Context *ctx) {
+    uint32_t app = guest_read32(0x00400058u);
+    if (app < HEAP_BASE || app >= HEAP_BASE + HEAP_SIZE) return;
+    uint32_t gfm = guest_read32(app + 0x270u);
+    if (gfm < HEAP_BASE || gfm >= HEAP_BASE + HEAP_SIZE) return;
+    uint32_t settings = guest_read32(app + 0x3DCu);
+    if (settings < HEAP_BASE || settings >= HEAP_BASE + HEAP_SIZE) settings = 0u;
+    nga_bt_progress_load();
+
+    /* Reset BT progress only on a live New Game / Reset transition (cur_norm drops
+       from >= 2 to 0), never during boot before settings.sav loads or during normal
+       save-file delete+rewrite. */
+    static uint32_t last_seen_norm = 0u;
+    if (settings && !nga_all_forms_spoofed && !nga_in_all_levels_hook) {
+        uint32_t cur_norm = guest_read32(settings + 0x90u);
+        if (last_seen_norm >= 2u && cur_norm == 0u) {
+            nga_bt_reset_progress();
+        }
+        if (cur_norm > 0u && cur_norm <= 12u) {
+            last_seen_norm = cur_norm;
+        }
+    }
+
+    uint32_t lvl = guest_read32(gfm + 0x10u);
+    if (lvl >= 101u && lvl <= 105u) {
+        nga_active_bt_level = (int)(lvl - 100u);
+        /* Clear gfm+0x10 immediately so f_000300FC's level-complete check
+           (settings->current_normal_level <= gfm+0x10) never modifies BBV progress. */
+        guest_write32(gfm + 0x10u, 0u);
+    }
+
+    if (nga_active_bt_level > 0) {
+        int completed = (host_read8(ctx, gfm + 0x1Au) != 0);
+        if (!completed) {
+            static const uint32_t q_offs[2] = { 0x10Cu, 0x118u };
+            for (int qi = 0; qi < 2 && !completed; qi++) {
+                uint32_t ptr = guest_read32(gfm + q_offs[qi]);
+                uint32_t cnt = guest_read32(gfm + q_offs[qi] + 4u);
+                if (ptr < HEAP_BASE || ptr >= HEAP_BASE + HEAP_SIZE || cnt == 0u || cnt > 64u) continue;
+                for (uint32_t i = 0; i < cnt; i++) {
+                    uint32_t ea = ptr + i * 12u;
+                    if (ea + 4u > HEAP_BASE + HEAP_SIZE) break;
+                    if (guest_read32(ea) == 0x15u) { completed = 1; break; }
+                }
+            }
+        }
+        if (completed) {
+            if (nga_active_bt_level > nga_bt_progress) {
+                nga_bt_progress = nga_active_bt_level;
+                nga_bt_progress_save();
+            }
+            nga_active_bt_level = 0;
+        }
+    }
+}
+
+/* Non-destructive All Levels Unlocked: temporarily spoof settings->current_normal_level (105)
    and current_score_level (3) ONLY inside WorldMap/Menu read-only UI/navigation functions,
-   restoring the real progress immediately on return so settings.sav is never overwritten. */
+   restoring the real progress immediately on return so settings.sav is never overwritten.
+   Also enforces independent Bounce Touch branch locks/unlocks (D_bt01..05, road_bt01..05). */
 static void nga_all_levels_trampoline(Context *ctx) {
     static int last_worldmap_state = -1;
+    static int last_bt_prog = -1;
     static uint32_t last_worldmap_obj = 0u;
     static uint64_t last_worldmap_frame = 0u;
     uint32_t orig_fn = ctx->r[15] & ~1u;
     uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3];
     uint32_t settings = nga_get_settings_ptr();
-    uint32_t orig_norm = 0u, orig_score = 0u;
+    uint32_t orig_norm = 0u, orig_score = 0u, real_norm = 0u;
     int spoofed = 0;
 
-    if (nga_cheat_all_levels && settings) {
-        orig_norm = guest_read32(settings + 0x90u);
+    nga_bt_progress_load();
+    if (settings) {
+        if (nga_all_forms_spoofed) {
+            orig_norm = nga_all_forms_orig_norm;
+            nga_all_forms_spoofed = 0;
+        } else {
+            orig_norm = guest_read32(settings + 0x90u);
+        }
         orig_score = guest_read32(settings + 0x94u);
-        guest_write32(settings + 0x90u, 12u);
-        guest_write32(settings + 0x94u, 3u);
-        spoofed = 1;
+        real_norm = orig_norm;
     }
 
     nga_in_all_levels_hook = 1;
+    if (nga_cheat_all_levels && settings) {
+        guest_write32(settings + 0x90u, 105u);
+        guest_write32(settings + 0x94u, 3u);
+        spoofed = 1;
+    } else if (orig_fn == 0x000555BCu && settings && real_norm >= 3u &&
+               a0 >= HEAP_BASE && a0 < HEAP_BASE + HEAP_SIZE) {
+        /* When standing on D_skybean02 or any D_bt01..05 after finishing BBV Level 2,
+           allow navigating into unlocked Bounce Touch levels (101..101+bt_progress)
+           without affecting BBV levels (all adjacent BBV nodes are <= 3 <= real_norm). */
+        uint32_t cur_node = guest_read32(a0 + 0x48u);
+        char cur_nm[64];
+        if (cur_node >= HEAP_BASE && cur_node < HEAP_BASE + HEAP_SIZE &&
+            nga_bt_read_node_name(ctx, cur_node, cur_nm, sizeof(cur_nm)) > 0 &&
+            nga_bt_is_branch_node_name(cur_nm)) {
+            uint32_t bt_cap = 101u + (uint32_t)nga_bt_progress;
+            if (bt_cap > 105u) bt_cap = 105u;
+            guest_write32(settings + 0x90u, bt_cap);
+            spoofed = 1;
+        }
+    }
+
+    if (orig_fn == 0x000560C0u) nga_bt_fix_worldmap_bg(ctx, a0);
     uint32_t ret = hle_call_guest4_ret(ctx, orig_fn, a0, a1, a2, a3);
-    /* Refresh node visuals immediately whenever toggled OR when entering/returning to
-       WorldMap (even if the allocator reused the same WorldMap* address). */
-    if (orig_fn == 0x000555BCu && a0 >= HEAP_BASE && a0 < HEAP_BASE + HEAP_SIZE) {
+
+    /* Ensure Bounce Touch nodes/roads reflect independent progression immediately
+       whenever f_000560C0 runs directly or via WorldMap refresh. */
+    if (orig_fn == 0x000560C0u && a0 >= HEAP_BASE && a0 < HEAP_BASE + HEAP_SIZE) {
+        nga_apply_bt_worldmap_locks(ctx, a0, real_norm);
+    } else if (orig_fn == 0x000555BCu && a0 >= HEAP_BASE && a0 < HEAP_BASE + HEAP_SIZE) {
         if (last_worldmap_state != nga_cheat_all_levels ||
+            last_bt_prog != nga_bt_progress ||
             last_worldmap_obj != a0 ||
             nga_frame_count > last_worldmap_frame + 2u) {
             last_worldmap_state = nga_cheat_all_levels;
+            last_bt_prog = nga_bt_progress;
             last_worldmap_obj = a0;
+            nga_active_bt_level = 0; /* back on WorldMap without completing */
             hle_call_guest4_ret(ctx, 0x000560C0u, a0, 0u, 0u, 1u);
+            nga_apply_bt_worldmap_locks(ctx, a0, real_norm);
         }
         last_worldmap_frame = nga_frame_count;
     }
@@ -3318,55 +3609,99 @@ static void nga_all_levels_trampoline(Context *ctx) {
         guest_write32(settings + 0x90u, orig_norm);
         guest_write32(settings + 0x94u, orig_score);
     }
+    /* Capture gfm+0x10 == 101..105 right away if Play started loading a BT level. */
+    nga_guard_bt_progress(ctx);
     ctx->r[0] = ret;
     hle_ret_lr(ctx);
 }
 
-/* Non-destructive All Forms Unlocked when ALL LEVELS cheat is ON:
-   when GameFlowManager has a queued Change Form event (0x11), temporarily spoof
-   settings->current_normal_level (12) during BounceApp::vfunc_2 so FUN_0002ae8c()
-   returns 3 (Rubber, Stone, Beach Ball), then restore real progress immediately. */
-static int nga_gfm_has_form_event(void) {
+/* Helper: returns active GameScene* when in live gameplay, else 0. */
+static uint32_t nga_get_game_scene_ptr(void) {
     uint32_t app = guest_read32(0x00400058u);
-    if (app < HEAP_BASE || app >= HEAP_BASE + HEAP_SIZE) return 0;
+    if (app < HEAP_BASE || app >= HEAP_BASE + HEAP_SIZE) return 0u;
     uint32_t gfm = guest_read32(app + 0x270u);
-    if (gfm < HEAP_BASE || gfm >= HEAP_BASE + HEAP_SIZE) return 0;
-    uint32_t cnt = guest_read32(gfm + 0x110u);
-    uint32_t arr = guest_read32(gfm + 0x10Cu);
-    if (cnt == 0 || cnt > 64 || arr < HEAP_BASE || arr >= HEAP_BASE + HEAP_SIZE) return 0;
-    for (uint32_t i = 0; i < cnt; i++) {
-        if (guest_read32(arr + i * 12u) == 0x11u) return 1;
-    }
-    return 0;
+    if (gfm < HEAP_BASE || gfm >= HEAP_BASE + HEAP_SIZE) return 0u;
+    uint32_t nsc = guest_read32(gfm + 0x128u);
+    uint32_t sarr = guest_read32(gfm + 0x124u);
+    if (nsc == 0 || sarr < HEAP_BASE || sarr >= HEAP_BASE + HEAP_SIZE) return 0u;
+    uint32_t top = guest_read32(sarr + (nsc - 1u) * 4u);
+    uint32_t game_sc = guest_read32(gfm + 0x13Cu);
+    if (top != 0u && top == game_sc && game_sc >= HEAP_BASE && game_sc < HEAP_BASE + HEAP_SIZE)
+        return game_sc;
+    return 0u;
 }
 
 static int nga_in_all_forms_hook = 0;
 
-static void nga_all_forms_tick_trampoline(Context *ctx) {
-    uint32_t orig_fn = ctx->r[15] & ~1u;
-    uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3];
-    uint32_t settings = nga_get_settings_ptr();
-    uint32_t orig_norm = 0u;
-    int spoofed = 0;
-    if (nga_cheat_all_levels && settings) {
-        orig_norm = guest_read32(settings + 0x90u);
-        if (orig_norm < 12u) {
-            guest_write32(settings + 0x90u, 12u);
-            spoofed = 1;
+/* Sync GameScene's "openballforms" trigger variable (used by bounce.hgr's T_unlink_all
+   and T_changeback: a01=greater,openballforms,1) so visual model swaps work immediately
+   when ALL LEVELS/FORMS is ON (even if loaded from a save with current_normal_level<=4). */
+static void nga_sync_openballforms(Context *ctx, uint32_t game_sc, float want_forms) {
+    static uint32_t af_str_buf = 0u;
+    if (!game_sc) return;
+    if (!af_str_buf) {
+        af_str_buf = hle_alloc((Harness *)ctx->user, 32u);
+        if (!af_str_buf) return;
+        const char *k = "openballforms";
+        for (size_t i = 0; i <= 13u; i++) {
+            host_write8(ctx, af_str_buf + (uint32_t)i, (uint8_t)k[i]);
         }
     }
+    uint32_t tmp_str = af_str_buf + 24u;
+    union { float f; uint32_t u; } fv;
+    fv.f = want_forms;
     nga_in_all_forms_hook = 1;
-    uint32_t ret = hle_call_guest4_ret(ctx, orig_fn, a0, a1, a2, a3);
+    guest_write32(tmp_str, 0xFFFFFFFFu);
+    hle_call_guest4_ret(ctx, 0x00064DD0u, tmp_str, af_str_buf, 0u, 0u);
+    hle_call_guest4_ret(ctx, 0x00027518u, game_sc, tmp_str, fv.u, 0u);
+    hle_call_guest4_ret(ctx, 0x00065020u, tmp_str, 0u, 0u, 0u);
     nga_in_all_forms_hook = 0;
-    if (spoofed && settings) {
-        guest_write32(settings + 0x90u, orig_norm);
-    }
-    ctx->r[0] = ret;
-    hle_ret_lr(ctx);
 }
 
-/* Keep DeathScene's displayed lives (+0x50) locked to settings->lives (+0x98) so
-   the death animation never visually ticks the number down when LOCK HEALTH is ON. */
+static int32_t nga_count_pending_death_events(void) {
+    uint32_t app = guest_read32(0x00400058u);
+    if (app < HEAP_BASE || app >= HEAP_BASE + HEAP_SIZE) return 0;
+    uint32_t gfm = guest_read32(app + 0x270u);
+    if (gfm < HEAP_BASE || gfm >= HEAP_BASE + HEAP_SIZE) return 0;
+    static const uint32_t q_offs[2] = { 0x10Cu, 0x118u };
+    int32_t n16 = 0;
+    for (int qi = 0; qi < 2; qi++) {
+        uint32_t ptr = guest_read32(gfm + q_offs[qi]);
+        uint32_t cnt = guest_read32(gfm + q_offs[qi] + 4u);
+        if (ptr < HEAP_BASE || ptr >= HEAP_BASE + HEAP_SIZE || cnt == 0u || cnt > 64u) continue;
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint32_t ea = ptr + i * 12u;
+            if (ea + 4u > HEAP_BASE + HEAP_SIZE) break;
+            if (guest_read32(ea) == 0x16u) n16++;
+        }
+    }
+    return n16;
+}
+
+static void nga_guard_lock_lives_event(void) {
+    if (!nga_cheat_inf_health) {
+        nga_locked_lives = -1;
+        return;
+    }
+    uint32_t settings = nga_get_settings_ptr();
+    if (!settings) return;
+    int32_t cur = (int32_t)guest_read32(settings + 0x98u);
+    if (nga_locked_lives < 1) {
+        if (cur > 0 && cur <= 99) nga_locked_lives = cur;
+    }
+    int32_t n16 = nga_count_pending_death_events();
+    if (n16 > 0) {
+        int32_t need = n16 + 1;
+        if (need > 99) need = 99;
+        if (cur < need) guest_write32(settings + 0x98u, (uint32_t)need);
+    } else if (nga_locked_lives >= 1 && cur != nga_locked_lives) {
+        guest_write32(settings + 0x98u, (uint32_t)nga_locked_lives);
+    }
+}
+
+/* Keep DeathScene's displayed lives (+0x50) locked and prevent Game Over when
+   LOCK HEALTH is ON (including when locked at 1 life, where L_00032504 checks
+   lives - 1 <= 0 after DeathScene enqueues event 0x16 into gfm+0x10C). */
 static void nga_death_scene_trampoline(Context *ctx) {
     uint32_t orig_fn = ctx->r[15] & ~1u;
     uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3];
@@ -3374,9 +3709,11 @@ static void nga_death_scene_trampoline(Context *ctx) {
     uint32_t ret = hle_call_guest4_ret(ctx, orig_fn, a0, a1, a2, a3);
     nga_in_death_scene_hook = 0;
     if (nga_cheat_inf_health && a0 >= HEAP_BASE && a0 < HEAP_BASE + HEAP_SIZE) {
+        nga_guard_lock_lives_event();
         uint32_t settings = nga_get_settings_ptr();
         if (settings) {
-            uint32_t lives = guest_read32(settings + 0x98u);
+            uint32_t lives = (nga_locked_lives >= 1) ? (uint32_t)nga_locked_lives
+                                                     : guest_read32(settings + 0x98u);
             guest_write32(a0 + 0x50u, lives);
         }
     }
@@ -3387,21 +3724,36 @@ static void nga_death_scene_trampoline(Context *ctx) {
 static int nga_in_tut_hook = 0;
 static const char *nga_gp_btn_name(int btn);
 
-/* Context-aware replacement for Resources::vfunc_22 (0x0004F8DC), which formats
-   in-game tutorial/guiding strings containing ${KEYS_MOVE}, ${KEY_JUMP},
-   ${KEY_FORMCHANGE}, ${KEYS_CANNON}, and ${KEYS_WORLDMAP} based on the active
-   platform (PC vs Android) and input mode (Keyboard, Gamepad, Touch Drag,
-   Dual Analog, or Gyro Tilt), preserving native icon glyphs where appropriate. */
+/* Context-aware replacement for Resources::getString(key) (0x0004F8DC) and
+   LocEntry::format (0x00050D80, also tail-called by getString(index) 0x0004F8AC),
+   which formats in-game tutorial/guiding strings containing ${KEYS_MOVE},
+   ${KEY_JUMP}, ${KEY_FORMCHANGE}, ${KEYS_CANNON}, and ${KEYS_WORLDMAP} based on
+   the active platform (PC keyboard-only vs Android control schemes/gamepad),
+   using the bitmap font's native icon glyphs. */
 static void nga_tutorial_text_trampoline(Context *ctx) {
-    uint32_t a0 = ctx->r[0];
+    uint32_t orig_fn = ctx->r[15] & ~1u;
+    uint32_t a0 = ctx->r[0], a1 = ctx->r[1];
     nga_in_tut_hook = 1;
-    uint32_t str_node = hle_call_guest4_ret(ctx, 0x00051B58u, a0 + 0x90u, 0, 0, 0);
-    if (!str_node) {
-        nga_in_tut_hook = 0;
-        ctx->r[0] = a0 + 0xA0u;
-        hle_ret_lr(ctx);
-        return;
+
+    uint32_t str_node = 0u;
+    if (orig_fn == 0x0004F8DCu) {
+        str_node = hle_call_guest4_ret(ctx, 0x00051B58u, a0 + 0x90u, a1, 0, 0);
+        if (!str_node) {
+            nga_in_tut_hook = 0;
+            ctx->r[0] = a0 + 0xA0u;
+            hle_ret_lr(ctx);
+            return;
+        }
+    } else {
+        str_node = a0;
+        if (!str_node) {
+            nga_in_tut_hook = 0;
+            ctx->r[0] = 0u;
+            hle_ret_lr(ctx);
+            return;
+        }
     }
+
     int32_t sid = (int32_t)guest_read32(str_node);
     uint32_t mgr = guest_read32(0x00400234u);
     uint32_t tab = (mgr >= HEAP_BASE && mgr < HEAP_BASE + HEAP_SIZE) ? guest_read32(mgr + 0x1A4u) : 0u;
@@ -3420,6 +3772,7 @@ static void nga_tutorial_text_trampoline(Context *ctx) {
     char *p_open = strstr(raw, "${");
     char *p_close = p_open ? strchr(p_open + 2, '}') : NULL;
     if (!p_open || !p_close) {
+        /* Matches original L_00050DB8 -> L_00050F0C: return str_node (+0, raw_str). */
         nga_in_tut_hook = 0;
         ctx->r[0] = str_node;
         hle_ret_lr(ctx);
@@ -3432,66 +3785,86 @@ static void nga_tutorial_text_trampoline(Context *ctx) {
     memcpy(tok, p_open + 2, tlen);
     tok[tlen] = '\0';
 
-    char rep[96];
+    char rep[96], jump_rep[48];
     rep[0] = '\0';
-    int is_move = (!strcmp(tok, "KEYS_MOVE") || !strcmp(tok, "KEYS_CANNON"));
-    int is_jump = !strcmp(tok, "KEY_JUMP");
-    int is_form = !strcmp(tok, "KEY_FORMCHANGE");
-    int is_wmap = !strcmp(tok, "KEYS_WORLDMAP");
+    jump_rep[0] = '\0';
+    int is_move   = !strcmp(tok, "KEYS_MOVE");
+    int is_cannon = !strcmp(tok, "KEYS_CANNON");
+    int is_jump   = !strcmp(tok, "KEY_JUMP");
+    int is_form   = !strcmp(tok, "KEY_FORMCHANGE");
+    int is_wmap   = !strcmp(tok, "KEYS_WORLDMAP");
 
+#ifdef __ANDROID__
     if (nga_last_input_is_gamepad) {
-        if (is_move || is_wmap) {
+        if (nga_gp_bind[4] == SDL_GAMEPAD_BUTTON_SOUTH)
+            snprintf(jump_rep, sizeof(jump_rep), "\xE2\x86\x95 (A)");
+        else
+            snprintf(jump_rep, sizeof(jump_rep), "\xE2\x86\x95 [%s]", nga_gp_btn_name(nga_gp_bind[4]));
+
+        if (is_move || is_cannon || is_wmap) {
             snprintf(rep, sizeof(rep), "L-Stick / \xE2\x96\xB2\xE2\x96\xBC\xE2\x97\x84\xE2\x96\xBA");
         } else if (is_jump) {
-            if (nga_gp_bind[4] == SDL_GAMEPAD_BUTTON_SOUTH)
-                snprintf(rep, sizeof(rep), "\xE2\x86\x95 (A)");
-            else
-                snprintf(rep, sizeof(rep), "[%s]", nga_gp_btn_name(nga_gp_bind[4]));
+            snprintf(rep, sizeof(rep), "%s", jump_rep);
         } else if (is_form) {
             if (nga_gp_bind[5] == SDL_GAMEPAD_BUTTON_EAST)
                 snprintf(rep, sizeof(rep), "\xE2\x80\xBC (B)");
             else
-                snprintf(rep, sizeof(rep), "[%s]", nga_gp_btn_name(nga_gp_bind[5]));
+                snprintf(rep, sizeof(rep), "\xE2\x80\xBC [%s]", nga_gp_btn_name(nga_gp_bind[5]));
         }
     } else {
-#ifdef __ANDROID__
+        if (nga_touch_mode == 0)
+            snprintf(jump_rep, sizeof(jump_rep), "\xE2\x86\x95 Double Tap");
+        else
+            snprintf(jump_rep, sizeof(jump_rep), "\xE2\x86\x95 Jump Icon");
+
         if (is_move) {
-            if (nga_touch_mode == 0) snprintf(rep, sizeof(rep), "Finger Drag");
-            else if (nga_touch_mode == 1) snprintf(rep, sizeof(rep), "Left Stick");
-            else snprintf(rep, sizeof(rep), "Phone Tilt");
+            if (nga_touch_mode == 0) snprintf(rep, sizeof(rep), "\xE2\x97\x8F Drag Finger");
+            else if (nga_touch_mode == 1) snprintf(rep, sizeof(rep), "\xE2\x97\x8F Left Stick");
+            else snprintf(rep, sizeof(rep), "\xE2\x97\x84\xE2\x96\xBA Tilt Phone");
+        } else if (is_cannon) {
+            if (nga_touch_mode == 0) snprintf(rep, sizeof(rep), "\xE2\x97\x8F Drag Finger");
+            else if (nga_touch_mode == 1) snprintf(rep, sizeof(rep), "\xE2\x97\x8F Left Stick");
+            else snprintf(rep, sizeof(rep), "\xE2\x96\xB2\xE2\x96\xBC\xE2\x97\x84\xE2\x96\xBA Tilt Phone");
         } else if (is_jump) {
-            if (nga_touch_mode == 0) snprintf(rep, sizeof(rep), "Double Tap");
-            else snprintf(rep, sizeof(rep), "Jump Icon");
+            snprintf(rep, sizeof(rep), "%s", jump_rep);
         } else if (is_form) {
-            if (nga_touch_mode == 0) snprintf(rep, sizeof(rep), "2-Finger Tap");
-            else snprintf(rep, sizeof(rep), "Form Icon");
+            if (nga_touch_mode == 0) snprintf(rep, sizeof(rep), "\xE2\x80\xBC 2-Finger Tap");
+            else snprintf(rep, sizeof(rep), "\xE2\x80\xBC Form Icon");
         } else if (is_wmap) {
-            snprintf(rep, sizeof(rep), "Swipe / Tap");
+            snprintf(rep, sizeof(rep), "\xE2\x97\x84\xE2\x96\xBA Swipe / Tap");
         }
-#else
-        if (is_move || is_wmap) {
-            if (nga_kb_bind[0] == SDL_SCANCODE_UP && nga_kb_bind[1] == SDL_SCANCODE_DOWN &&
-                nga_kb_bind[2] == SDL_SCANCODE_LEFT && nga_kb_bind[3] == SDL_SCANCODE_RIGHT) {
-                snprintf(rep, sizeof(rep), "\xE2\x96\xB2\xE2\x96\xBC\xE2\x97\x84\xE2\x96\xBA");
-            } else {
-                const char *k0 = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[0]);
-                const char *k1 = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[1]);
-                const char *k2 = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[2]);
-                const char *k3 = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[3]);
-                snprintf(rep, sizeof(rep), "%s/%s/%s/%s", k0 ? k0 : "U", k1 ? k1 : "D", k2 ? k2 : "L", k3 ? k3 : "R");
-            }
-        } else if (is_jump) {
-            const char *kj = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[4]);
-            snprintf(rep, sizeof(rep), "[%s]", (kj && kj[0]) ? kj : "Space");
-        } else if (is_form) {
-            const char *kf = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[5]);
-            snprintf(rep, sizeof(rep), "[%s]", (kf && kf[0]) ? kf : "X");
-        }
-#endif
     }
+#else
+    /* PC: keyboard-only tutorial prompts with native icon glyphs. */
+    {
+        const char *kj = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[4]);
+        snprintf(jump_rep, sizeof(jump_rep), "\xE2\x86\x95 [%s]", (kj && kj[0]) ? kj : "Space");
+    }
+    if (is_move || is_cannon || is_wmap) {
+        if (nga_kb_bind[0] == SDL_SCANCODE_UP && nga_kb_bind[1] == SDL_SCANCODE_DOWN &&
+            nga_kb_bind[2] == SDL_SCANCODE_LEFT && nga_kb_bind[3] == SDL_SCANCODE_RIGHT) {
+            snprintf(rep, sizeof(rep), "\xE2\x96\xB2\xE2\x96\xBC\xE2\x97\x84\xE2\x96\xBA");
+        } else if (nga_kb_bind[0] == SDL_SCANCODE_W && nga_kb_bind[1] == SDL_SCANCODE_S &&
+                   nga_kb_bind[2] == SDL_SCANCODE_A && nga_kb_bind[3] == SDL_SCANCODE_D) {
+            snprintf(rep, sizeof(rep), "\xE2\x96\xB2\xE2\x96\xBC\xE2\x97\x84\xE2\x96\xBA / [W][A][S][D]");
+        } else {
+            const char *k0 = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[0]);
+            const char *k1 = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[1]);
+            const char *k2 = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[2]);
+            const char *k3 = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[3]);
+            snprintf(rep, sizeof(rep), "[%s][%s][%s][%s]",
+                     k0 ? k0 : "U", k1 ? k1 : "D", k2 ? k2 : "L", k3 ? k3 : "R");
+        }
+    } else if (is_jump) {
+        snprintf(rep, sizeof(rep), "%s", jump_rep);
+    } else if (is_form) {
+        const char *kf = SDL_GetScancodeName((SDL_Scancode)nga_kb_bind[5]);
+        snprintf(rep, sizeof(rep), "\xE2\x80\xBC [%s]", (kf && kf[0]) ? kf : "C");
+    }
+#endif
 
     if (!rep[0]) {
-        uint32_t ret = hle_call_guest4_ret(ctx, 0x0004F8DCu, a0, 0, 0, 0);
+        uint32_t ret = hle_call_guest4_ret(ctx, 0x00050D80u, str_node, 0, 0, 0);
         nga_in_tut_hook = 0;
         ctx->r[0] = ret;
         hle_ret_lr(ctx);
@@ -3499,12 +3872,24 @@ static void nga_tutorial_text_trampoline(Context *ctx) {
     }
 
     char out[480];
-    size_t pre_len = (size_t)(p_open - raw);
-    if (pre_len > 200) pre_len = 200;
-    snprintf(out, sizeof(out), "%.*s%s%s", (int)pre_len, raw, rep, p_close + 1);
+    {
+        size_t pre_len = (size_t)(p_open - raw);
+        if (pre_len > 200) pre_len = 200;
+        snprintf(out, sizeof(out), "%.*s%s%s", (int)pre_len, raw, rep, p_close + 1);
+    }
+    if (is_cannon && jump_rep[0]) {
+        char *pj = strstr(out, "Shoot with jump key.");
+        if (pj) {
+            char tmp[480];
+            size_t pref = (size_t)(pj - out);
+            snprintf(tmp, sizeof(tmp), "%.*sShoot with %s.%s", (int)pref, out, jump_rep, pj + 20);
+            snprintf(out, sizeof(out), "%s", tmp);
+        }
+    }
 
     static uint32_t tut_scratch = 0u;
     if (!tut_scratch) tut_scratch = hle_alloc((Harness *)ctx->user, 512u);
+
     size_t olen = strlen(out);
     if (olen > 490) olen = 490;
     for (size_t i = 0; i <= olen; i++) host_write8(ctx, tut_scratch + (uint32_t)i, (uint8_t)out[i]);
@@ -3760,6 +4145,64 @@ static void nga_write_render_dims(uint32_t rc) {
     guest_write32(rc + 0x100u, nga_fb_h);
 }
 
+static void nga_menu_reposition_item(uint32_t it, int32_t old_w, int32_t old_h, int32_t new_w, int32_t new_h) {
+    if (it < HEAP_BASE || it >= HEAP_BASE + HEAP_SIZE - 0x90u) return;
+    int32_t va = (int32_t)guest_read32(it + 0x08u);
+    int32_t ha = (int32_t)guest_read32(it + 0x0Cu);
+    int32_t x  = (int32_t)guest_read32(it + 0x20u);
+    int32_t y  = (int32_t)guest_read32(it + 0x24u);
+    if (ha == 1)      x = (new_w / 2) + (x - old_w / 2);
+    else if (ha == 2) x = new_w - (old_w - x);
+    if (va == 1)      y = (new_h / 2) + (y - old_h / 2);
+    else if (va == 2) y = new_h - (old_h - y);
+    guest_write32(it + 0x20u, (uint32_t)x);
+    guest_write32(it + 0x24u, (uint32_t)y);
+}
+
+static void nga_menu_relayout_page(uint32_t pg, uint32_t new_w, uint32_t new_h) {
+    if (pg < HEAP_BASE || pg >= HEAP_BASE + HEAP_SIZE - 0xA4u) return;
+    int32_t old_w = (int32_t)guest_read32(pg + 0x30u);
+    int32_t old_h = (int32_t)guest_read32(pg + 0x34u);
+    if (old_w < 100 || old_h < 100 || old_w > 2048 || old_h > 2048) return;
+    if (old_w == (int32_t)new_w && old_h == (int32_t)new_h) return;
+    int32_t nw = (int32_t)new_w, nh = (int32_t)new_h;
+    static const uint32_t arr_offs[3] = { 0x38u, 0x44u, 0x50u }; /* decos/logo, items, softkeys */
+    for (int a = 0; a < 3; a++) {
+        uint32_t arr = guest_read32(pg + arr_offs[a]);
+        uint32_t cnt = guest_read32(pg + arr_offs[a] + 4u);
+        if (arr < HEAP_BASE || arr >= HEAP_BASE + HEAP_SIZE || cnt == 0u || cnt > 64u) continue;
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint32_t it = guest_read32(arr + i * 4u);
+            nga_menu_reposition_item(it, old_w, old_h, nw, nh);
+        }
+    }
+    int32_t r20 = (int32_t)guest_read32(pg + 0x20u);
+    int32_t r24 = (int32_t)guest_read32(pg + 0x24u);
+    int32_t r2c = (int32_t)guest_read32(pg + 0x2Cu);
+    guest_write32(pg + 0x20u, (uint32_t)(nw - (old_w - r20)));
+    guest_write32(pg + 0x24u, (uint32_t)(nh - (old_h - r24)));
+    guest_write32(pg + 0x2Cu, (uint32_t)(nh - (old_h - r2c)));
+    guest_write32(pg + 0x30u, new_w);
+    guest_write32(pg + 0x34u, new_h);
+}
+
+static void nga_menu_relayout_all(uint32_t menu, uint32_t new_w, uint32_t new_h) {
+    if (menu < HEAP_BASE || menu >= HEAP_BASE + HEAP_SIZE - 0x90u) return;
+    uint32_t pages = guest_read32(menu + 0x74u);
+    if (pages >= HEAP_BASE && pages < HEAP_BASE + HEAP_SIZE - 23u * 4u) {
+        for (uint32_t pi = 0; pi < 23u; pi++) {
+            uint32_t pg = guest_read32(pages + pi * 4u);
+            if (pg >= HEAP_BASE && pg < HEAP_BASE + HEAP_SIZE - 0xA4u) {
+                nga_menu_relayout_page(pg, new_w, new_h);
+            }
+        }
+    }
+    uint32_t cur = guest_read32(menu + 0x80u);
+    if (cur >= HEAP_BASE && cur < HEAP_BASE + HEAP_SIZE - 0xA4u) {
+        nga_menu_relayout_page(cur, new_w, new_h);
+    }
+}
+
 static void nga_sync_window_size(void) {
     if (!nga_window || nga_window_failed) return;
     int ww = 480, wh = 640;
@@ -3790,6 +4233,7 @@ static void nga_sync_window_size(void) {
             guest_write32(hle_display_info + 8, nga_fb_h);
         }
         nga_write_render_dims(nga_render_ctx);
+        if (nga_active_menu) nga_menu_relayout_all(nga_active_menu, nga_fb_w, nga_fb_h);
     }
     if (nga_fb_w > 0u && nga_fb_h > 0u) {
         float asp = (float)nga_fb_w / (float)nga_fb_h;
@@ -4018,8 +4462,23 @@ static void nga_ensure_window(void) {
 #else
         SDL_WindowFlags flags = SDL_WINDOW_OPENGL | (want_hidden ? SDL_WINDOW_HIDDEN : SDL_WINDOW_RESIZABLE);
 #endif
-        nga_window = SDL_CreateWindow("Bounce Boing Voyage (OpenGL ES)", init_w, init_h, flags);
+        nga_window = SDL_CreateWindow("Bounce Boing Touch Voyage (OpenGL ES)", init_w, init_h, flags);
         if (!nga_window) { fprintf(stderr, "sdl: window failed (%s), continuing headless\n", SDL_GetError()); nga_window_failed = 1; return; }
+#if !defined(__ANDROID__) && !defined(NGA_FBDEV)
+        {
+            SDL_Surface *icon_surf = SDL_CreateSurfaceFrom(
+                NGA_APP_ICON_W, NGA_APP_ICON_H,
+                SDL_PIXELFORMAT_RGBA32,
+                (void *)nga_app_icon_rgba,
+                NGA_APP_ICON_W * 4);
+            if (icon_surf) {
+                if (!SDL_SetWindowIcon(nga_window, icon_surf)) {
+                    fprintf(stderr, "sdl: set window icon failed (%s)\n", SDL_GetError());
+                }
+                SDL_DestroySurface(icon_surf);
+            }
+        }
+#endif
         if (nga_fullscreen && !want_hidden) {
             SDL_SetWindowFullscreen(nga_window, true);
             SDL_SyncWindow(nga_window);
@@ -4030,7 +4489,7 @@ static void nga_ensure_window(void) {
                  gles_vendor_name, gles_renderer_name, gles_fbo_w, gles_fbo_h);
         {
             char title[128];
-            snprintf(title, sizeof(title), "Bounce Boing Voyage [%s]", gles_renderer_short);
+            snprintf(title, sizeof(title), "Bounce Boing Touch Voyage [%s]", gles_renderer_short);
             SDL_SetWindowTitle(nga_window, title);
         }
         const char *ef = getenv("NGA_FPS");
@@ -4112,8 +4571,19 @@ static int nga_is_bg_zoom_scene(void) {
     uint32_t top = guest_read32(sarr + (nsc - 1u) * 4u);
     if (!top || top < HEAP_BASE || top >= HEAP_BASE + HEAP_SIZE) return 0;
     uint32_t vt = guest_read32(top);
-    return vt == 0x000F0844u || vt == 0x000F083Cu ||   /* WorldMap */
-           vt == 0x000F0460u || vt == 0x000F0458u;     /* LoadingScreenScene */
+    if (vt == 0x000F0844u || vt == 0x000F083Cu ||   /* WorldMap */
+        vt == 0x000F0460u || vt == 0x000F0458u)     /* LoadingScreenScene */
+        return 1;
+    uint32_t menu_sc = guest_read32(gfm + 0x140u);
+    if (top == menu_sc && menu_sc >= HEAP_BASE && menu_sc < HEAP_BASE + HEAP_SIZE) {
+        uint32_t cur_scr = guest_read32(menu_sc + 0x80u);
+        if (cur_scr >= HEAP_BASE && cur_scr < HEAP_BASE + HEAP_SIZE - 0x90u) {
+            uint32_t pid = guest_read32(cur_scr + 0x88u);
+            /* 17=Level Complete (normal), 18=Level Complete (score), 21=Game Over */
+            if (pid == 17u || pid == 18u || pid == 21u) return 2;
+        }
+    }
+    return 0;
 }
 
 /* On softkey-only Menu screens (e.g. Level Complete, Game Over) or PopupScene
@@ -5732,23 +6202,9 @@ static void nga_present(Context *ctx) {
         }
     }
     /* Lock Health/Lives to whatever the current number is when enabled (runs every
-       frame in both 3D GLES and 2D modes). */
-    {
-        static int32_t locked_lives = -1;
-        if (!nga_cheat_inf_health) {
-            locked_lives = -1;
-        } else {
-            uint32_t settings = nga_get_settings_ptr();
-            if (settings) {
-                int32_t cur = (int32_t)guest_read32(settings + 0x98u);
-                if (locked_lives < 1) {
-                    if (cur > 0 && cur <= 99) locked_lives = cur;
-                } else if (cur != locked_lives) {
-                    guest_write32(settings + 0x98u, (uint32_t)locked_lives);
-                }
-            }
-        }
-    }
+       frame in both 3D GLES and 2D modes). Guards pending 0x16 death events so
+       locking at 1 life never triggers Game Over. */
+    nga_guard_lock_lives_event();
     nga_ensure_window();
     nga_poll_events(ctx);
 #ifdef __ANDROID__
@@ -5973,7 +6429,7 @@ static void nga_present(Context *ctx) {
         if (dt_ns >= 500000000ull) {
             double fps = (double)fps_frames * 1e9 / (double)dt_ns;
             char title[128];
-            snprintf(title, sizeof(title), "Bounce Boing Voyage [%s] - %.0f FPS",
+            snprintf(title, sizeof(title), "Bounce Boing Touch Voyage [%s] - %.0f FPS",
                      gles_enabled ? gles_renderer_short : "CPU", fps);
             SDL_SetWindowTitle(nga_window, title);
             static uint64_t hb_last = 0;
@@ -6075,8 +6531,8 @@ static int nga_is_hooked_addr(uint32_t aligned) {
     case 0x000092D8u: case 0x000092F4u:
     case 0x00019C6Cu: case 0x0001AC98u: case 0x00024640u:
     case 0x000286C0u: case 0x0002ECE8u: case 0x000300FCu:
-    case 0x0003B8A4u: case 0x0003E168u: case 0x00046A40u:
-    case 0x00048E20u: case 0x0004F8DCu: case 0x000555BCu:
+    case 0x00035F74u: case 0x0003B8A4u: case 0x0003E168u: case 0x00046A40u:
+    case 0x00048E20u: case 0x0004F8DCu: case 0x00050D80u: case 0x000555BCu:
     case 0x000560C0u: case 0x0007A514u: case 0x0007B0E8u:
     case 0x0009B680u: case 0x0009B88Cu: case 0x0009B900u:
     case 0x000BC2F0u: case 0x000CE418u: case 0x000D2800u:
@@ -6696,13 +7152,15 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         }
     }
     if (aligned == 0x1AC98u) {
-        static int tk_inited = 0, tk_rep = 0; static uint32_t tk = 0;
+        static int tk_inited = 0, tk_rep = 0; static uint32_t tk = 0, tgk = 0;
         if (!tk_inited) {
             tk_inited = 1;
             const char *e = getenv("NGA_TEST_KEY");
             if (e) tk = (uint32_t)strtoul(e, NULL, 0);
             const char *r = getenv("NGA_TEST_KEY_REPEAT");
             if (r && atoi(r) != 0) tk_rep = 1;
+            const char *g = getenv("NGA_TEST_GAME_KEY");
+            if (g) tgk = (uint32_t)strtoul(g, NULL, 0);
         }
         if (tk) {
             static int kt; kt++;
@@ -6711,11 +7169,33 @@ static Code host_lookup(Context *ctx, uint32_t address) {
             if (down) { fprintf(stderr, "test_key DOWN 0x%08X at tick %d\n", tk, kt); nga_send_key(ctx, tk, 1); }
             if (up)   { fprintf(stderr, "test_key UP 0x%08X at tick %d\n", tk, kt); nga_send_key(ctx, tk, 0); }
         }
+        if (tgk) {
+            uint32_t gsc = nga_get_game_scene_ptr();
+            if (gsc) {
+                static int gkt = 0; gkt++;
+                uint32_t ball = guest_read32(gsc + 0xE4u);
+                uint32_t form = (ball >= HEAP_BASE && ball < HEAP_BASE + HEAP_SIZE) ? guest_read32(ball + 0x1D8u) : 99u;
+                if (gkt == 180 || gkt == 300 || gkt == 420 || gkt == 540) {
+                    fprintf(stderr, "test_game_key DOWN 0x%08X at gtick %d (form=%u)\n", tgk, gkt, form);
+                    nga_send_key(ctx, tgk, 1);
+                } else if (gkt == 183 || gkt == 303 || gkt == 423 || gkt == 543) {
+                    nga_send_key(ctx, tgk, 0);
+                } else if (gkt == 240 || gkt == 360 || gkt == 480 || gkt == 600) {
+                    fprintf(stderr, "test_game_key POST at gtick %d (form=%u)\n", gkt, form);
+                }
+            }
+        }
     }
     if (aligned == 0x3B8A4u) { hle_load_scene = ctx->r[0]; hle_pump_total = 0; }
     if (aligned == 0x0003E168u) {
         nga_active_menu = ctx->r[0];
         nga_active_menu_frame = nga_frame_count;
+        if (nga_active_menu && nga_fb_w > 0u && nga_fb_h > 0u) {
+            uint32_t cur = guest_read32(nga_active_menu + 0x80u);
+            if (cur >= HEAP_BASE && cur < HEAP_BASE + HEAP_SIZE - 0xA4u) {
+                nga_menu_relayout_page(cur, nga_fb_w, nga_fb_h);
+            }
+        }
         /* Skip the offline "Submit score to N-Gage Arena?" prompt (Menu page 19)
            after completing a bonus/score level: redirect page 18's SK_OK softkey
            from cmd=40/targetPage=19 directly to cmd=3/targetPage=-1 (return to
@@ -6970,17 +7450,16 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         !nga_in_all_levels_hook) {
         return nga_all_levels_trampoline;
     }
-    if (aligned == 0x1AC98u && !nga_in_all_forms_hook && nga_cheat_all_levels &&
-        nga_in_gameplay() && nga_gfm_has_form_event()) {
-        return nga_all_forms_tick_trampoline;
-    }
+    /* Non-destructive All Forms Unlocked when ALL LEVELS/FORMS cheat is ON:
+       handled directly in the normal 0x1AC98 per-frame path below (no nested
+       hle_call_guest4_ret wrapper around the main tick). */
     if (aligned == 0x00024640u) {
         nga_death_scene_frame = nga_frame_count;
         if (nga_cheat_inf_health && !nga_in_death_scene_hook) {
             return nga_death_scene_trampoline;
         }
     }
-    if (aligned == 0x0004F8DCu && !nga_in_tut_hook) {
+    if ((aligned == 0x0004F8DCu || aligned == 0x00050D80u) && !nga_in_tut_hook) {
         return nga_tutorial_text_trampoline;
     }
     if (aligned == 0x000300FCu && nga_cheat_inf_health && ctx->r[1] == 0x16u) {
@@ -7074,6 +7553,41 @@ static Code host_lookup(Context *ctx, uint32_t address) {
         nga_n3d_arg2 = ctx->r[2];
     }
     if (aligned == 0x1AC98u && hle_framebuffer && !nga_in_all_forms_hook) {
+        nga_guard_lock_lives_event();
+        nga_guard_bt_progress(ctx);
+        static uint32_t last_af_game_sc = 0u;
+        static int last_af_cheat = -1;
+        uint32_t af_settings = nga_get_settings_ptr();
+        uint32_t af_game_sc = nga_get_game_scene_ptr();
+        if (nga_cheat_all_levels && af_game_sc && af_settings) {
+            if (!nga_all_forms_spoofed) {
+                uint32_t cur = guest_read32(af_settings + 0x90u);
+                if (cur < 12u) {
+                    nga_all_forms_orig_norm = cur;
+                    guest_write32(af_settings + 0x90u, 12u);
+                    nga_all_forms_spoofed = 1;
+                }
+            }
+        } else if (nga_all_forms_spoofed) {
+            if (af_settings && guest_read32(af_settings + 0x90u) == 12u) {
+                guest_write32(af_settings + 0x90u, nga_all_forms_orig_norm);
+            }
+            nga_all_forms_spoofed = 0;
+        }
+        if (af_game_sc) {
+            if (af_game_sc != last_af_game_sc || nga_cheat_all_levels != last_af_cheat) {
+                uint32_t real_norm = nga_all_forms_spoofed ? nga_all_forms_orig_norm
+                                     : (af_settings ? guest_read32(af_settings + 0x90u) : 0u);
+                float want_forms = nga_cheat_all_levels ? 3.0f
+                                   : (real_norm <= 4u ? 1.0f : (real_norm <= 8u ? 2.0f : 3.0f));
+                nga_sync_openballforms(ctx, af_game_sc, want_forms);
+                last_af_game_sc = af_game_sc;
+                last_af_cheat = nga_cheat_all_levels;
+            }
+        } else {
+            last_af_game_sc = 0u;
+            last_af_cheat = -1;
+        }
         union { float f; uint32_t u; } dtu;
         dtu.u = ctx->r[1];
         nga_last_dt = dtu.f;
@@ -7126,6 +7640,19 @@ static Code host_lookup(Context *ctx, uint32_t address) {
     if (aligned >= STUB_BASE && aligned < STUB_BASE + (uint32_t)harness->import_count * STUB_STRIDE) {
         harness->current_import = (int)((aligned - STUB_BASE) / STUB_STRIDE);
         return import_stub;
+    }
+    if (aligned == 0x00035F74u && gles_ready && gles_enabled) {
+        uint32_t sc = ctx->r[0];
+        if (sc >= HEAP_BASE && sc < HEAP_BASE + HEAP_SIZE - 0x40u) {
+            uint32_t tt = guest_read32(sc + 0x28u);
+            if (tt >= 1u && tt <= 4u) {
+                gles_trans_type = (int)tt;
+                gles_trans_cx   = (float)(int32_t)guest_read32(sc + 0x2Cu);
+                gles_trans_cy   = (float)(int32_t)guest_read32(sc + 0x30u);
+                gles_trans_t    = nga_read_f32(sc + 0x34u);
+                gles_trans_dur  = nga_read_f32(sc + 0x38u);
+            }
+        }
     }
     if (aligned == 0x3B8A4u) { hle_load_scene = ctx->r[0]; hle_pump_total = 0; }
     if (nga_any_lookup_trace()) {

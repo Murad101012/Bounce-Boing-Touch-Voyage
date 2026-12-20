@@ -551,6 +551,19 @@ def patch_font(base_name):
     blit(g_gh, breve, (wg - breve_w) // 2, 0, pal_score)
     new_glyphs.append((0x011F, g_gh, yg + br_add_low))
 
+    # 11. " (U+0022): double apostrophe side-by-side
+    p_ap, w_ap, h_ap, y_ap = gpix("'")
+    ap_step = 4 if is_med else 2
+    g_dq = make_empty(w_ap + ap_step, h_ap)
+    blit(g_dq, p_ap, 0, 0, pal_score)
+    blit(g_dq, p_ap, ap_step, 0, pal_score)
+    new_glyphs.append((0x0022, g_dq, y_ap))
+
+    # 12. _ (U+005F): hyphen lowered to baseline
+    p_hy, w_hy, h_hy, y_hy = gpix("-")
+    g_us = [row[:] for row in p_hy]
+    new_glyphs.append((0x005F, g_us, 1 if is_med else -2))
+
     # Pack new glyphs into a new bottom strip of the .ntx atlas
     strip_h = max(len(g) for _, g, _ in new_glyphs) + 2
     new_h = h + strip_h
@@ -562,7 +575,11 @@ def patch_font(base_name):
     for cp, g, yoff in new_glyphs:
         gh = len(g)
         gw = len(g[0])
-        assert cur_x + gw < w, f"Atlas row overflow in {base_name}"
+        if cur_x + gw >= w:
+            new_h += strip_h
+            new_pix += bytearray(w * strip_h)
+            cur_x = 1
+            cur_y += strip_h
         for r in range(gh):
             for c in range(gw):
                 new_pix[(cur_y + r) * w + (cur_x + c)] = g[r][c]
@@ -578,7 +595,7 @@ def patch_font(base_name):
     # Write updated .bin
     out_fb = bytearray(struct.pack(">HHHh", len(out_glyphs), lh, bl, pad))
     for cp, gx, gy, gw, gh, yoff in out_glyphs:
-        out_fb += struct.pack(">HHHHHH", cp, gx, gy, gw, gh, yoff)
+        out_fb += struct.pack(">HHHHHH", cp, gx, gy, gw, gh, yoff & 0xFFFF)
     with open(bin_dst, "wb") as f:
         f.write(out_fb)
 
@@ -626,6 +643,10 @@ def patch_localization():
         20: "Port Settings",      # 简体中文
         73: "Port Settings",      # 繁體中文
     }
+    PORT_CREDIT_PREFIX = (
+        'Game Ported and Enhanced by Murad Mirzəyev. '
+        'If you found a problem please let me know in Discord: "dark_green"\n\n\n\n\n\n'
+    )
     rebuilt_blocks = []
     for li in range(nlangs):
         p = offsets[li]
@@ -637,13 +658,17 @@ def patch_localization():
             p += l
             if ki == 17 and lang_ids[li] in PORT_SETTINGS_BY_ID:
                 s_bytes = PORT_SETTINGS_BY_ID[lang_ids[li]].encode("utf-8")
+            elif ki == 27:
+                s_bytes = PORT_CREDIT_PREFIX.encode("utf-8") + s_bytes
             blk += struct.pack(">H", len(s_bytes)) + s_bytes
         rebuilt_blocks.append(bytes(blk))
 
     # Encode Azerbaijani & Uzbek string blocks
     for strs in (AZ_STRINGS, UZ_STRINGS):
         blk = bytearray()
-        for s in strs:
+        for ki, s in enumerate(strs):
+            if ki == 27:
+                s = PORT_CREDIT_PREFIX + s
             b = s.encode("utf-8")
             blk += struct.pack(">H", len(b)) + b
         rebuilt_blocks.append(bytes(blk))

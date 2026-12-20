@@ -315,7 +315,7 @@ static SDL_AudioStream *SDL_OpenAudioDeviceStream(uint32_t dev, const SDL_AudioS
     ba.minreq = (uint32_t)-1;
     ba.fragsize = (uint32_t)-1;
     int err = 0;
-    nga_pa_handle = pa_new(NULL, "BounceBoingVoyage", 1, NULL, "game", &ss, NULL, &ba, &err);
+    nga_pa_handle = pa_new(NULL, "BounceBoingTouchVoyage", 1, NULL, "game", &ss, NULL, &ba, &err);
     if (!nga_pa_handle) return NULL;
     pthread_t th;
     if (pthread_create(&th, NULL, nga_pa_worker, NULL) == 0) pthread_detach(th);

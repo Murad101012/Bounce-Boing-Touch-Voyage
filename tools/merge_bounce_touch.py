@@ -339,7 +339,9 @@ def build_worldmap(bbv_wm: bytes, bt_wm: bytes) -> bytes:
             road_mat_rot[3], road_mat_rot[4], road_mat_rot[5], -11.634,
             road_mat_rot[6], road_mat_rot[7], road_mat_rot[8], 98.6,
         )
-        new_meshes.append((rname, bytearray(make_mesh_node(rname, rmat12, -1, 48))))
+        road_pi = len(new_prims)
+        new_prims.append(bbv_prims[48])  # dedicated copy so each road locks independently
+        new_meshes.append((rname, bytearray(make_mesh_node(rname, rmat12, -1, road_pi))))
         new_mesh_anims.append(bytearray(make_static_anim(rname, (rx, -11.634, 98.6))))
 
     for dst_name, mat12, dum_slot, prim_idx, src_anim in imported_statues:
@@ -370,26 +372,27 @@ def build_worldmap(bbv_wm: bytes, bt_wm: bytes) -> bytes:
         new_props.append((k, v))
 
     bt_levels = [
-        ("D_bt01", "skybean_level05.hgr", "D_skybean02", "D_bt02", "bt_skybean05", None),
-        ("D_bt02", "skybean_level07.hgr", "D_bt01", "D_bt03", "bt_skybean07", None),
-        ("D_bt03", "skybean_level06.hgr", "D_bt02", "D_bt04", "bt_skybean06", None),
-        ("D_bt04", "bt_skybean_level04.hgr", "D_bt03", "D_bt05", "bt_skybean04", None),
-        ("D_bt05", "skybean_level08.hgr", "D_bt04", None, "bt_skybean08", "bt_skybean08_head"),
+        ("D_bt01", "skybean_level05.hgr", "D_skybean02", "D_bt02", "bt_skybean05", None, 101),
+        ("D_bt02", "skybean_level07.hgr", "D_bt01", "D_bt03", "bt_skybean07", None, 102),
+        ("D_bt03", "skybean_level06.hgr", "D_bt02", "D_bt04", "bt_skybean06", None, 103),
+        ("D_bt04", "bt_skybean_level04.hgr", "D_bt03", "D_bt05", "bt_skybean04", None, 104),
+        ("D_bt05", "skybean_level08.hgr", "D_bt04", None, "bt_skybean08", "bt_skybean08_head", 105),
     ]
-    for dname, lvl_file, right_n, left_n, anim1, anim3 in bt_levels:
+    for dname, lvl_file, right_n, left_n, anim1, anim3, lvl_id in bt_levels:
         lines = [f"load={lvl_file}", f"right={right_n}"]
         if left_n:
             lines.append(f"left={left_n}")
             lines.append(f"nextlevel={left_n}")
-        lines.append("level=3")
+        lines.append(f"level={lvl_id}")
         lines.append(f"anim01={anim1}")
         lines.append("anim02=bounce_hover,1")
         if anim3:
             lines.append(f"anim03={anim3}")
         new_props.append((dname, "\r\n".join(lines)))
 
-    for ri in range(5):
-        new_props.append((f"road_bt0{ri + 1}", "road=n2,n3"))
+    bt_roads = ["road=n2,n3", "road=n3,b1", "road=n3,b2", "road=n3,b3", "road=n3,b4"]
+    for ri, rprop in enumerate(bt_roads):
+        new_props.append((f"road_bt0{ri + 1}", rprop))
 
     # Assemble final HGR
     out = bytearray()
