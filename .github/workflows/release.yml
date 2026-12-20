@@ -79,7 +79,7 @@ jobs:
   linux-native:
     name: Linux (${{ matrix.arch }})
     needs: prepare
-    if: ${{ (github.event.inputs.targets || 'all') == 'all' || (github.event.inputs.targets == 'linux-x86_64' && matrix.arch == 'x86_64') }}
+    if: ${{ (github.event.inputs.targets || 'all') == 'all' || github.event.inputs.targets == 'linux-native' }}
     strategy:
       fail-fast: false
       matrix:
