@@ -1,263 +1,76 @@
-# Bounce Boing Voyage — N-Gage 2.0 (Symbian) reverse engineering
+# Bounce Boing Touch Voyage
 
-Target: `game.n-gage` — a Nokia N-Gage 2.0 QD title, *"Bounce Boing Voyage"*
-(GameUID `0x2000AFC0`, v1.0.0, built 2008-07-11).
+A native **Linux (x86_64 & ARM)** and **Android (7.0+, arm64-v8a & armeabi-v7a)** port of Nokia's 2008 classic **Bounce Boing Voyage** (N-Gage 2.0) merged with the **5 exclusive levels from Bounce Touch** (Symbian S60 5th Edition), powered by **static ARM32-to-C recompilation** (`armlift`) and an **OpenGL ES 2.0** renderer.
 
-The goal is a readable reconstruction for a personal port. The pipeline below
-turns the shipped package into C-like source.
+---
 
+## Highlights
+
+- **Static ARM32 Recompilation (Not an Emulator):** Both `Bounce3D.exe` and `NRenderer16_2000afc0.dll` are statically lifted to native C with `tools/armlift/` and compiled directly for the host CPU (`x86_64`, `aarch64`, `armv7l`).
+- **Two Games Merged Into One:** All original *Bounce Boing Voyage* worlds plus the 5 exclusive *Bounce Touch* levels integrated directly onto a left-hand World Map branch with floating wooden signs, independent progression, and repaired level geometry.
+- **OpenGL ES 2.0 Widescreen HD & High Refresh Rate:** Native 16:9 / arbitrary window resizing, depth-buffered 3D rendering, restored iris circle transitions, 30 / 60 / 120 / VSync / Uncapped FPS modes, and instant switching between **2008 Original** (320×240 software-style) and **2026 Modern** presets.
+- **Live Port Settings Menu (`Tab` on PC / pause menu on Android):** Graphics presets, FPS cap, widescreen camera distance, controls, and cheats (all levels & forms, infinite lives/health).
+- **Platform-Aware Controls & Tutorials:**
+  - **Linux PC:** Keyboard (`WASD` / Arrow keys, `Space` jump, `C` morph, `Tab` Port Settings) + Gamepad support (plus Linux fbdev support for minimal ARM devices such as the Nokia 8000).
+  - **Android 7.0+:** Three selectable touch schemes — **Bounce Touch**, **Dual Analog**, and **Gyro Tilt** — with matching tutorial icons and prompts.
+- **Expanded Localization:** Includes native **Azerbaijani (`Azərbaycanca`)** and **Uzbek (`O'zbekcha`)** languages with custom bitmap font glyphs alongside the original languages.
+
+---
+
+## Building on Linux
+
+### Prerequisites
+- `gcc`, `g++`, `zlib` dev headers (`zlib1g-dev` / `zlib`)
+- `python3`
+- `cargo` (Rust toolchain for building `tools/armlift`)
+- `SDL3` and `OpenGL ES 2.0` dev libraries (`libsdl3-dev`, `libgles2-mesa-dev` / `sdl3`, `mesa`)
+
+### Build & Run
+Everything is derived automatically from the included `game.n-gage`, `bounce_touch.sisx`, and `assets/overrides/`:
+
+```bash
+./tools/build_linux.sh
+./build/recomp/harness --hle --run-imports --quiet-imports --budget 2147483647
 ```
-game.n-gage ──MIME──▶ *.sis ──SISX──▶ *.exe/*.dll ──E32──▶ *.elf ──Ghidra──▶ *.c
+
+For fast incremental C harness edits after the first full build:
+
+```bash
+./tools/armlift/dev.sh relink
 ```
 
 ---
 
-## Quick start
+## Building for Android
+
+Run `./tools/build_linux.sh` first to generate `build/sis-game/`, `build/nrenderer-rebased.dll`, and the lifted C sources under `build/recomp/`, then build the Android APK (`arm64-v8a` + `armeabi-v7a`, `minSdk 24`, `targetSdk 34`):
 
 ```bash
-make check        # verify toolchain (java, ghidra, node)
-make all          # run the whole pipeline (~2 minutes)
+ANDROID_HOME=/path/to/android-sdk ./tools/build_android.sh
 ```
 
-`make all` is idempotent and re-runnable; every stage is derived from
-`game.n-gage`. `make clean` removes `build/`; `make distclean` also removes
-the vendored Ghidra.
-
-If the machine was wiped and `vendor/` is gone:
-
-```bash
-make ghidra       # re-downloads the pinned Ghidra 12.1.4 and verifies it
-```
+The resulting APK is written to `build/BounceBoingVoyage-android.apk`.
 
 ---
 
-## Layout
+## Repository Layout
 
-| Path | Contents |
+| Path | Description |
 | --- | --- |
-| `game.n-gage` | The original, untouched input package |
-| `tools/` | Python parsers (see below) |
-| `ghidra-scripts/` | Ghidra headless script that decompiles every function |
-| `vendor/ghidra_12.1.4_PUBLIC/` | Pinned decompiler backend (not in git) |
-| `build/ngage-parts/` | Retailer XML + the two SIS installers |
-| `build/sis-game/` | The extracted game files |
-| `build/elf/` | ELF32 ARM images + `rtti.json` class/vtable map |
-| `build/decompiled/` | One `.c` per function + `INDEX.tsv` |
+| `game.n-gage` | Original *Bounce Boing Voyage* N-Gage 2.0 package |
+| `bounce_touch.sisx` | Original *Bounce Touch* Symbian S60 5th Edition SISX package |
+| `assets/overrides/` | Custom branding logos, world map signs, and patched level `.hgr` files |
+| `tools/armlift/` | Rust ARM32 static recompiler, native C HLE harness (`harness.c`), GLES2 renderer (`gles_renderer.h`), fbdev shim, and app icon |
+| `tools/build_linux.sh` | End-to-end Linux build script from clean clone |
+| `tools/build_android.sh` | Android APK build script |
+| `tools/merge_bounce_touch.py` | Extracts and merges the 5 exclusive *Bounce Touch* levels and World Map branch |
+| `tools/repair_hgr.py` | Repairs DRM-damaged `.hgr` scene files from the N-Gage package |
+| `tools/add_azerbaijani.py` | Adds Azerbaijani & Uzbek localization and native bitmap font glyphs |
+| `android/` | Android Gradle / CMake / SDL3 project and touch control icons |
+| `docs/` | Reverse-engineering notes, format specs (`hgr`, `ntx`, `nrenderer`), and architecture docs |
 
 ---
 
-## The formats
+## Credits
 
-### 1. `.ngage` — N-Gage distribution package
-
-Not a binary: a `multipart/mixed` MIME document.
-
-```
-Content-Type: multipart/mixed; boundary="KBoundary"
---KBoundary  Content-Type: text/xml         Content-ID: <RetailerInfo>
---KBoundary  Content-Type: application/sis  Content-ID: <Metadata>
---KBoundary  Content-Type: application/sis  Content-ID: <Game>
-```
-
-`tools/ngage_extract.py` splits the parts. The `Metadata` SIS carries the
-store listing (icons + `metadata.xml`); the `Game` SIS carries the game.
-
-### 2. `.sis` — Symbian OS 9.x installer (SISX)
-
-Type-Length-Value encoded. Every field is `type:u32, length:u32, body`,
-padded to a 4-byte boundary. The root is `SISContents` (type 12) holding a
-deflate-compressed `SISController` (the manifest) and a `SISData` section
-(the file payloads). Field-type IDs are in `tools/sisparse.py`.
-
-Two things the published spec does not spell out, both verified against this
-package:
-
-* `SISFileDescription` may carry an **optional `SISCapabilities` field
-  (type 41)** between the mime string and the hash. Without handling it the
-  whole manifest fails to parse.
-* N-Gage packages nest arrays inside arrays
-  (`SISData → Array<Array<DataUnit>> → Array<Array<FileData>>`), so arrays
-  must be unwrapped recursively rather than read at one fixed depth.
-
-### 3. `.exe` / `.dll` — E32Image
-
-Symbian's proprietary ARM container, **not** ELF. 124-byte header
-(`E32ImageHeader`) plus a 32-byte V extension, `"EPOC"` signature at 0x10.
-
-Import table: at `import_offset` a `u32` total size, then per DLL a
-`{dll_name_offset:u32, import_count:u32}` header immediately followed by
-`import_count` IAT slot offsets. Each IAT slot is 8 bytes:
-
-```
-[ordinal:u32][loader-patched function address:u32]
-```
-
-The **second** word is the address slot — that is what call sites
-dereference. DLL names are Symbian `TFileName` mangled:
-`libz{00010000}[10281f2e].dll`, where the bracketed value is the DLL's
-UID3 (`euser{000a0000}[100039e5].dll` → UID `0x100039E5`).
-
-### 4. RTTI — class and vtable recovery
-
-The game is C++ compiled with the ARM eabi (Itanium) ABI, so it carries
-RTTI. The layout is:
-
-```
-typeinfo = { void *vptr; const char *name; }   // name = "9BounceApp"
-vtable   = { int32 offset_to_top; typeinfo *ti; fnptr func[]; }
-```
-
-`tools/rtti.py` finds the mangled name strings, the typeinfo records that
-point at them, and the vtables that point at the typeinfos, then names each
-virtual function `Class::vfunc_N`. This recovered **99 classes and 592
-functions** — the game's entire object model.
-
----
-
-## The tools
-
-| Script | Purpose |
-| --- | --- |
-| `tools/ngage_extract.py` | Split the MIME package into its parts |
-| `tools/sisparse.py` | Parse SISX, list and extract embedded files |
-| `tools/e32parse.py` | Parse E32Image headers, imports, exports |
-| `tools/e32toelf.py` | E32 → ELF32 ARM, with import stubs and symbols |
-| `tools/rtti.py` | Recover C++ classes/vtables from RTTI |
-| `ghidra-scripts/DecompileAllFunctions.java` | Headless decompile of every function |
-
-`e32toelf.py` rewrites each IAT entry to point at a synthetic `bx lr` stub
-in a `.imports` section and gives that stub a symbol, so a decompiler shows
-a distinct, named call per import instead of an anonymous ordinal.
-
----
-
-## What came out
-
-`build/decompiled/<binary>/` holds **3,422 decompiled functions** (0 failures)
-across the six shipped binaries, with an `INDEX.tsv` per binary:
-
-| Binary | Functions |
-| --- | --- |
-| `Bounce3D/` (the game) | 2,057 |
-| `NRenderer16_2000afc0/` (Nokia 3D renderer) | 594 |
-| `ngifilemanagerfactory_2000afc0/` (N-Gage file I/O) | 459 |
-| `BounceBVCrack/` (DRM crack) | 157 |
-| `AS_2000AFC0/` (Symbian install stub) | 120 |
-| `BBVdl/` (game helper) | 35 |
-
-Named where RTTI allowed it:
-
-```
-build/decompiled/Bounce3D/00008cb8_AudioManagerNGI__vfunc_0.c
-build/decompiled/Bounce3D/000081ec_GameSaves__vfunc_0.c
-```
-
-Recovered class names include the game's scene graph and action system:
-
-```
-BounceApp  GameScene  WorldMap  MenuScene  CutsceneScene  DeathScene
-PopupScene  UpsellScene  AttractionScene  LoadingScreenScene
-PlayerBall  ActiveGameObject  AudioManagerNGI  GameSaves  Achievements
-ActionAddScore  ActionAddLife  ActionAddSpeed  ActionBreak  ActionCheckPoint
-ActionChangeBall  ActionCounter  ActionDelay  ...
-```
-
-Binaries in the package:
-
-| File | Size | Role |
-| --- | --- | --- |
-| `Bounce3D.exe` | 985,692 | The game |
-| `NRenderer16_2000afc0.dll` | 558,496 | Nokia's 3D renderer (N3D) |
-| `ngifilemanagerfactory_2000afc0.dll` | 783,120 | N-Gage file I/O |
-| `BBVdl.dll` | 3,328 | Game-specific helper |
-| `BounceBVCrack.dll` | 11,480 | DRM/licence crack |
-| `AS_2000AFC0.exe` | 10,436 | Symbian install stub |
-
-Imports are resolved by ordinal (365 functions across 13 DLLs). Symbian
-exports by ordinal only, so the ordinal→name map is the one piece of
-external knowledge still missing; `tools/e32toelf.py` accepts an optional
-JSON map (`{"euser.dll": {"613": "CExtendedApp::AppMain"}}`) to apply.
-
-Of the 365 import slots, 163 resolve to a genuine IAT entry and are given a
-name. The other 202 belong to the ARM C++ runtime (`drtaeabi`) and point
-into the RTTI/typeinfo array rather than a real IAT slot; they are left
-untouched rather than mislabelled. This costs nothing for the port — a
-modern toolchain supplies that runtime.
-
----
-
-## Port plan
-
-The active plan is **static ARM32 recompilation plus HLE**, in the style of
-LAS Recomp and the BOTW Android port. The game's ARM code is translated ahead
-of time into C and compiled natively; the original 32-bit data layout, vtables
-and asset loaders are preserved in a guest address space; Symbian/N-Gage
-services are replaced by HLE.
-
-See [`PLAN.md`](PLAN.md) for the short plan and
-[`docs/plan/`](docs/plan/README.md) for the detailed architecture, lifter,
-graphics, workflow, tooling, layout and risk documents. The previous manual
-decompilation plan is archived at
-[`docs/plan/archive/manual-decomp-plan.md`](docs/plan/archive/manual-decomp-plan.md).
-
-The decompiled corpus remains useful as a map and as fallback evidence. Its
-scaffold is still built by:
-
-```bash
-make legacy        # -> build/legacy/  and  build/legacy-obj/
-```
-
-but it is no longer the intended runtime. The key graphics finding is that
-`NRenderer16_2000afc0.dll` is a software rasterizer and imports only three
-`scppnwdl` pixel-layer functions, so the renderer can be recompiled with a very
-small host boundary.
-
-## Asset formats still to decode
-
-The package also carries the game's data, which is needed for a port:
-
-* `*.hgr` — scene/bundle archives (`cutscene_*.hgr`, `*_level0*.hgr`,
-  `worldmap.hgr`); the code refers to `hgr::Globals` and reads
-  "scene file ... is version {1}.{2}, should be {3}.{4}".
-* `*.ntx` — model/texture data (`skybean_snail.ntx`, `wall2.ntx`, …).
-* `game.rsc`, `config.xml`, `as.dat`.
-
----
-
-## REA integration
-
-REA drives the Ghidra provider for this project. The MCP registration
-lives in `~/.config/opencode/opencode.jsonc` and points at the vendored
-Ghidra:
-
-```json
-"mcp": {
-  "rea": {
-    "type": "local",
-    "command": ["/home/darkgreen/.local/node24/bin/rea", "mcp"],
-    "enabled": true,
-    "environment": {
-      "GHIDRA_INSTALL_DIR": "/home/darkgreen/Desktop/LinuxPortDecompile/vendor/ghidra_12.1.4_PUBLIC",
-      "JAVA_HOME": "/usr/lib/jvm/java-27-openjdk"
-    }
-  }
-}
-```
-
-Restart opencode after changing that. The CLI equivalent of a single
-decompilation is:
-
-```bash
-GHIDRA_INSTALL_DIR=$PWD/vendor/ghidra_12.1.4_PUBLIC \
-JAVA_HOME=/usr/lib/jvm/java-27-openjdk \
-rea decompile build/elf/Bounce3D.elf 0x8000
-```
-
-## Reference material
-
-* Symbian OS v9.x SIS File Format Specification
-  (`cryer.co.uk/file-types/s/sis/softwareinstallsis.pdf`)
-* N-Gage / Symbian / E32 / S3E format notes:
-  `binarybacktrace.com/formats/n-gage`
-* Ghidra 12.1.4 — `NationalSecurityAgency/ghidra`
-* REA — `github.com/morluto/rea`
+Ported and enhanced by **Murad Mirzəyev** (`dark_green` on Discord).

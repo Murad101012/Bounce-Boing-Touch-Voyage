@@ -12,7 +12,7 @@ import os
 import shutil
 import struct
 
-ROOT = "/home/darkgreen/Documents/LinuxPortDecompile"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GAME_DIR = os.path.join(ROOT, "build", "sis-game")
 ORIG_DIR = os.path.join(GAME_DIR, ".orig_lang")
 

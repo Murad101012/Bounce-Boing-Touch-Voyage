@@ -2,10 +2,13 @@
 """Merge the 5 exclusive Bounce Touch levels into BBV's build/sis-game/ and
 extend worldmap.hgr with a left-hand staircase branch from D_skybean02.
 """
+import argparse
 import math
 import os
 import struct
 import sys
+import tempfile
+import zipfile
 
 sys.path.insert(0, os.path.dirname(__file__))
 import sisparse
@@ -666,16 +669,69 @@ def fix_skybean_level05_ramps(buf: bytes) -> bytes:
     return bytes(out)
 
 
-def main():
-    sis_path = "tmp/bounce_touch/Bounce Touch (S60 5th)(Misc).sis"
-    sis = sisparse.parse_sis(sis_path)
+def _load_sis_files(sis_path: str) -> dict[str, bytes]:
+    if sis_path.lower().endswith(".zip"):
+        with zipfile.ZipFile(sis_path, "r") as zf:
+            sis_names = [n for n in zf.namelist() if n.lower().endswith((".sis", ".sisx"))]
+            if not sis_names:
+                raise SystemExit(f"No .sis/.sisx inside {sis_path}")
+            with tempfile.NamedTemporaryFile(suffix=".sis", delete=False) as tf:
+                tf.write(zf.read(sis_names[0]))
+                tmp_path = tf.name
+        try:
+            sis = sisparse.parse_sis(tmp_path)
+        finally:
+            os.unlink(tmp_path)
+    else:
+        sis = sisparse.parse_sis(sis_path)
     files = sis["controller"]["files"]
     payloads = sis["data_units"][sis["controller"].get("data_index", 0)]
-    bt = {f["target"].replace("\\", "/").split("/")[-1]: payloads[f["file_index"]] for f in files}
+    return {f["target"].replace("\\", "/").split("/")[-1]: payloads[f["file_index"]] for f in files}
+
+
+def _find_bt_sis(root: str, explicit: str | None) -> str:
+    candidates = [explicit] if explicit else [
+        os.path.join(root, "bounce_touch.sisx"),
+        os.path.join(root, "bounce_touch.sis"),
+        os.path.join(root, "Bounce-Touch_Symbian_EN_S60-5th.zip"),
+        os.path.join(root, "tmp", "bounce_touch", "Bounce Touch (S60 5th)(Misc).sis"),
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    raise SystemExit("Bounce Touch SISX not found (expected bounce_touch.sisx in repo root)")
+
+
+def main():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ap = argparse.ArgumentParser(description="Merge Bounce Touch exclusive levels into BBV.")
+    ap.add_argument("--sis", default=None, help="Path to Bounce Touch .sisx/.sis/.zip")
+    ap.add_argument("--bbv-sis", default=os.path.join(root, "build", "ngage-parts", "part3_Game.sis"),
+                    help="Path to BBV part3_Game.sis (for clean base worldmap.hgr)")
+    ap.add_argument("--out", default=os.path.join(root, "build", "sis-game"),
+                    help="Destination sis-game directory")
+    args = ap.parse_args()
+
+    sis_path = _find_bt_sis(root, args.sis)
+    out_dir = args.out
+    os.makedirs(out_dir, exist_ok=True)
+    bt = _load_sis_files(sis_path)
+
+    # Copy non-colliding Bounce Touch resource files (textures/models/props) needed by BT levels
+    copied_extra = 0
+    for name, blob in bt.items():
+        if not name.lower().endswith((".ntx", ".hgr", ".prs")):
+            continue
+        if name in ("worldmap.hgr", "worldmap_sheet_02.ntx", "worldmap_sheet_03.ntx"):
+            continue
+        dst = os.path.join(out_dir, name)
+        if not os.path.exists(dst):
+            open(dst, "wb").write(blob)
+            copied_extra += 1
 
     # Extract BT worldmap sprite sheets under non-colliding names
     for sheet in ("worldmap_sheet_02.ntx", "worldmap_sheet_03.ntx"):
-        open(f"build/sis-game/bt_{sheet}", "wb").write(bt[sheet])
+        open(os.path.join(out_dir, f"bt_{sheet}"), "wb").write(bt[sheet])
 
     # Write the 5 exclusive BT levels with blank showtext popups removed
     bt_level_map = {
@@ -689,12 +745,19 @@ def main():
         cleaned = strip_showtext_from_hgr(bt[src_name])
         if dst_name == "skybean_level05.hgr":
             cleaned = fix_skybean_level05_ramps(cleaned)
-        open(f"build/sis-game/{dst_name}", "wb").write(cleaned)
+        open(os.path.join(out_dir, dst_name), "wb").write(cleaned)
 
-    bbv_wm = open("tmp/bbv_worldmap_orig.hgr", "rb").read()
+    # Load clean unmodified BBV worldmap.hgr from part3_Game.sis (idempotent across reruns)
+    if os.path.isfile(args.bbv_sis):
+        bbv_wm = _load_sis_files(args.bbv_sis)["worldmap.hgr"]
+    elif os.path.isfile(os.path.join(root, "tmp", "bbv_worldmap_orig.hgr")):
+        bbv_wm = open(os.path.join(root, "tmp", "bbv_worldmap_orig.hgr"), "rb").read()
+    else:
+        bbv_wm = open(os.path.join(out_dir, "worldmap.hgr"), "rb").read()
+
     merged_wm = build_worldmap(bbv_wm, bt["worldmap.hgr"])
-    open("build/sis-game/worldmap.hgr", "wb").write(merged_wm)
-    print(f"worldmap.hgr updated: {len(bbv_wm)} -> {len(merged_wm)} bytes")
+    open(os.path.join(out_dir, "worldmap.hgr"), "wb").write(merged_wm)
+    print(f"Merged Bounce Touch ({copied_extra} extra assets); worldmap.hgr: {len(bbv_wm)} -> {len(merged_wm)} bytes")
 
 
 if __name__ == "__main__":

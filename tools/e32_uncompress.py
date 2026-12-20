@@ -83,8 +83,14 @@ def uncompress(src, dst, raw_out=None):
         (uncompressed_size,) = struct.unpack_from("<I", data, base - 4)
 
     if not os.path.exists(FLATE_TOOL):
-        raise SystemExit("missing %s -- build it first (see tools/flate/README.md)"
-                         % FLATE_TOOL)
+        flate_dir = os.path.dirname(FLATE_TOOL)
+        subprocess.run([
+            os.environ.get("CXX", "g++"), "-std=c++17", "-O2",
+            "-I", flate_dir, "-o", FLATE_TOOL,
+            os.path.join(flate_dir, "main.cpp"),
+            os.path.join(flate_dir, "flate.cpp"),
+            "-lz",
+        ], check=True)
 
     tmp = dst + ".payload"
     subprocess.run([FLATE_TOOL, src, str(payload_off), str(uncompressed_size), tmp],

@@ -93,4 +93,5 @@ def main(root):
 
 if __name__ == "__main__":
     main(sys.argv[1] if len(sys.argv) > 1 else
-         "/home/darkgreen/Desktop/LinuxPortDecompile/build/decompiled")
+         os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                      "build", "decompiled"))
