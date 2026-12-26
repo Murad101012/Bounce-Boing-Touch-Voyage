@@ -67,3 +67,30 @@ SDL_GLContext SDL_GL_CreateContext(SDL_Window *w) {
     }
     return &ready;
 }
+
+/* Collect counters after game swaps only. Ignore the wall interval reported
+   by FluxGL since it can include the entire Select pause. */
+static uint64_t swap_total_ns;
+static unsigned swaps, draws, compiles, samples;
+
+void vita_sample_frame(uint64_t swap_ns) {
+    VglFrameProfile p;
+    swap_total_ns += swap_ns;
+    ++swaps;
+    if (vglGetFrameProfile(&p)) {
+        draws += p.draw_calls;
+        compiles += p.shader_compiles;
+        ++samples;
+    }
+}
+
+const char *vita_frame_stats(void) {
+    static char stats[128];
+    int n = snprintf(stats, sizeof(stats), "avg_swap_ms=%.2f frames=%u",
+                     swaps ? (double)swap_total_ns / (swaps * 1e6) : 0.0, swaps);
+    if (samples && n > 0 && n < (int)sizeof(stats))
+        snprintf(stats+n, sizeof(stats)-n, " avg_draws=%.1f shaders=%u",
+                 (double)draws / samples, compiles);
+    swap_total_ns = swaps = draws = compiles = samples = 0;
+    return stats;
+}

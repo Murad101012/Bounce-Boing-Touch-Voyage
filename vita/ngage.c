@@ -1,4 +1,7 @@
 #include "ngage.h"
+#ifdef NGA_RU
+#include "ru.h"
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
@@ -52,6 +55,10 @@ done:
     return ok;
 }
 
+int ng_has_bad_skybean02(void) {
+    return store && CACHE_CRC == 0x848e9361u && CACHE_BYTES == 13812207u;
+}
+
 void ng_close(void) {
     if (store) fclose(store);
     store = NULL;
@@ -66,16 +73,16 @@ const char *ng_open(const char *image, const char *cache, FILE *log) {
     }
     ng_close();
     FILE *in = fopen(image, "rb");
-    if (!in) return "Copy game.n-gage to " NGA_ROOT "/ and restart.";
+    if (!in) return "Скопируйте game.n-gage в папку " NGA_ROOT "/ и перезапустите игру.";
     if (!matches(in, IMAGE_BYTES, IMAGE_CRC)) {
         fclose(in);
         if (log) fprintf(log, "expected %u bytes, CRC32 %08lX\n", IMAGE_BYTES, (unsigned long)IMAGE_CRC);
-        return "Unsupported or incomplete game.n-gage. Check the file against the build version.";
+        return "Образ game.n-gage повреждён или не подходит. Нужен файл размером 5 957 727 байт с CRC32 B98458AD.";
     }
     char tmp[512];
     if (snprintf(tmp, sizeof(tmp), "%s.tmp", cache) >= (int)sizeof(tmp)) {
         fclose(in);
-        return "Cache path too long.";
+        return "Слишком длинный путь к кэшу.";
     }
     FILE *out = fopen(tmp, "wb");
     int ok = out != NULL;
@@ -91,13 +98,13 @@ const char *ng_open(const char *image, const char *cache, FILE *log) {
     if (check) fclose(check);
     if (!ok) {
         remove(tmp);
-        return "Extraction failed. Check free space on ux0 and the session log.";
+        return "Ошибка распаковки. Проверьте свободное место на ux0 и файл session.log.";
     }
     /* Vita may refuse to rename over a file. Only an invalid cache can remain. */
     remove(cache);
-    if (rename(tmp, cache)) return "Cannot install game.cache. Check ux0.";
+    if (rename(tmp, cache)) return "Не удалось записать game.cache. Проверьте ux0.";
     store = fopen(cache, "rb");
-    if (!store) return "Cannot reopen game.cache.";
+    if (!store) return "Не удалось открыть game.cache.";
     if (log) fprintf(log, "installed cache (%u bytes)\n", CACHE_BYTES);
     return NULL;
 }
@@ -113,6 +120,16 @@ static const Record *lookup(const char *name) {
         else lo = mid + 1;
     }
     return NULL;
+}
+
+int ng_raw_size(const char *leaf, uint32_t *size) {
+#ifdef NGA_RU
+    if (!strcmp(leaf, "localization.bin") || !strncmp(leaf, "FONT_MENU_", 10)) return 0;
+#endif
+    const Record *r = lookup(leaf);
+    if (!store || !r) return 0;
+    *size = r->size;
+    return 1;
 }
 
 uint8_t *ng_read(const char *leaf, size_t *size) {
@@ -143,5 +160,9 @@ uint8_t *ng_read(const char *leaf, size_t *size) {
         }
     }
     *size = len;
+#ifdef NGA_RU
+    return ru_localize(leaf, buf, size);
+#else
     return buf;
+#endif
 }

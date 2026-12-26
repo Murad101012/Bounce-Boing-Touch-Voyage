@@ -4,6 +4,9 @@ import ctypes as c
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
+
+import vita_ru
 
 from vita_index import generate, sis
 
@@ -20,6 +23,7 @@ def check(work):
     reader.ng_open.restype = c.c_char_p
     reader.ng_open.argtypes = [c.c_char_p, c.c_char_p, c.c_void_p]
     reader.ng_close.restype = None
+    reader.ng_raw_size.argtypes = [c.c_char_p, c.POINTER(c.c_uint32)]
     reader.ng_read.restype = c.c_void_p
     reader.ng_read.argtypes = [c.c_char_p, c.POINTER(c.c_size_t)]
     free = c.CDLL(None).free
@@ -55,6 +59,8 @@ def check(work):
         expected[name] = files[item["file_index"]]
     for name, data in expected.items():
         verify(name, data)
+        n = c.c_uint32()
+        assert reader.ng_raw_size(name.encode(), c.byref(n)) and n.value == len(data), name
     for file in ("nrenderer-rebased.dll", "recomp/game/text.bin", "recomp/game/data.bin"):
         path = Path("build") / file
         verify(path.name, path.read_bytes())
@@ -81,6 +87,37 @@ def check(work):
     assert start(image) is None and cache.read_bytes() == original
     reader.ng_close()
     print("Passed missing, truncated and corrupt input, warm boot, interrupted extraction and cache recovery")
+
+    # Reopen exactly the old cache with the RU runtime and check actual loaded bytes.
+    subprocess.run([sys.executable, "tools/armlift/vita_ru.py", work / "ru_strings.h"], check=True)
+    lib = work / "ru.so"
+    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2", "-fPIC", "-shared",
+                    "-DNGA_RU", "-I", str(work), "vita/ngage.c", "vita/ru.c", "-lz", "-o", str(lib)], check=True)
+    ru_reader = c.CDLL(str(lib))
+    for symbol in ("ng_open", "ng_read", "ng_close", "ng_raw_size"):
+        a, b = getattr(ru_reader, symbol), getattr(reader, symbol)
+        a.argtypes, a.restype = b.argtypes, b.restype
+    reader = ru_reader
+    assert start(wrong) is None
+    assert reader.ng_has_bad_skybean02()
+    loc = expected["localization.bin"]
+    before, start_pos, extra, _, en = vita_ru.make(loc)
+    localized = {"localization.bin": loc[:before] + extra + loc[start_pos+en:] + loc[start_pos:start_pos+en]}
+    for size in ("small", "medium"):
+        extension = Path(f"vita/ru/{size}.glyphs").read_bytes()
+        leaf = "FONT_MENU_" + size.upper()
+        metrics = expected[leaf+".bin"]
+        localized[leaf+".bin"] = (525+66).to_bytes(2, "big") + metrics[2:] + extension[2:794]
+        texture = expected[leaf+".ntx"]
+        h = int.from_bytes(texture[4:6], "little") + int.from_bytes(extension[:2], "little")
+        localized[leaf+".ntx"] = texture[:4] + h.to_bytes(2, "little") + texture[6:] + extension[794:]
+    for name, data in expected.items():
+        verify(name, localized.get(name, data))
+        if name in localized:
+            assert not reader.ng_raw_size(name.encode(), c.byref(n))
+    reader.ng_close()
+    assert not reader.ng_has_bad_skybean02() and cache.read_bytes() == original
+    print("Passed RU warm boot, both Cyrillic fonts and unchanged cache")
 
 
 if __name__ == "__main__":

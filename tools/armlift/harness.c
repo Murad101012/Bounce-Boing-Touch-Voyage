@@ -456,6 +456,22 @@ static uint8_t *page_for(uint32_t address, int write) {
     return page;
 }
 
+/* Guest pages need not be consecutive in the host address space. */
+static void guest_copy_in(uint32_t dst, const uint8_t *src, size_t size) {
+    while (size) {
+        uint32_t off = dst & (PAGE_SIZE - 1u);
+        uint32_t n = PAGE_SIZE - off;
+        if (n > size) n = (uint32_t)size;
+        uint8_t *page = page_for(dst, 1);
+        if (hle_watch_on && hle_watch_addr > dst && hle_watch_addr - dst < n)
+            page_for(hle_watch_addr, 1);
+        memcpy(page + off, src, n);
+        dst += n;
+        src += n;
+        size -= n;
+    }
+}
+
 static void map_region(uint32_t base, const void *bytes, size_t size) {
     if (!size) return;
     uint32_t first = base >> PAGE_SHIFT;
@@ -481,12 +497,7 @@ static void map_region(uint32_t base, const void *bytes, size_t size) {
             write_pages[page] = fresh;
         }
     }
-    if (size && bytes) {
-        for (size_t i = 0; i < size; i++) {
-            uint32_t address = base + (uint32_t)i;
-            page_for(address, 1)[address & (PAGE_SIZE - 1)] = ((const uint8_t *)bytes)[i];
-        }
-    }
+    if (bytes) guest_copy_in(base, bytes, size);
 }
 
 static inline uint32_t guest_read32(uint32_t address) {
@@ -727,7 +738,14 @@ static void nga_reset_default_binds(void) {
 }
 static const char *nga_gp_btn_name(int btn) {
     switch (btn) {
-#ifdef __vita__
+#ifdef NGA_RU
+    case SDL_GAMEPAD_BUTTON_SOUTH: return "X";
+    case SDL_GAMEPAD_BUTTON_EAST: return "КРУГ";
+    case SDL_GAMEPAD_BUTTON_WEST: return "КВАДРАТ";
+    case SDL_GAMEPAD_BUTTON_NORTH: return "ТРЕУГОЛЬНИК";
+    case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return "L";
+    case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return "R";
+#elif defined(__vita__)
     case SDL_GAMEPAD_BUTTON_SOUTH: return "CROSS";
     case SDL_GAMEPAD_BUTTON_EAST: return "CIRCLE";
     case SDL_GAMEPAD_BUTTON_WEST: return "SQUARE";
@@ -745,11 +763,19 @@ static const char *nga_gp_btn_name(int btn) {
     case SDL_GAMEPAD_BUTTON_LEFT_STICK: return "L3";
     case SDL_GAMEPAD_BUTTON_RIGHT_STICK: return "R3";
     case SDL_GAMEPAD_BUTTON_START: return "START";
+#ifdef NGA_RU
+    case SDL_GAMEPAD_BUTTON_DPAD_UP: return "ВВЕРХ";
+    case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return "ВНИЗ";
+    case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return "ВЛЕВО";
+    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return "ВПРАВО";
+    default: return "КНОПКА";
+#else
     case SDL_GAMEPAD_BUTTON_DPAD_UP: return "UP";
     case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return "DOWN";
     case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return "LEFT";
     case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return "RIGHT";
     default: return "BTN";
+#endif
     }
 }
 static int nga_in_all_levels_hook = 0;
@@ -1598,6 +1624,8 @@ static int load_guest_asset(Context *ctx, uint32_t path_address, uint8_t **data_
         n = strlen(leaf);
     }
 #ifdef NGA_NGAGE
+    /* Size queries on unmodified assets need no allocation or storage I/O. */
+    if (!data_out && ng_raw_size(leaf, size_out)) return 1;
     size_t size;
     uint8_t *data = ng_read(leaf, &size);
     if (!data && ((n >= 4 && !strcmp(leaf + n - 4, ".tga")) || !strchr(leaf, '.'))) {
@@ -1607,7 +1635,7 @@ static int load_guest_asset(Context *ctx, uint32_t path_address, uint8_t **data_
     }
     if (!data) return 0;
     if (!strcmp(leaf, "bottom_middle.ntx") && size > 12) memset(data + 12, 0, size - 12);
-    *data_out = data;
+    if (data_out) *data_out = data; else free(data);
     *size_out = (uint32_t)size;
     return 1;
 #else
@@ -1644,7 +1672,7 @@ static int load_guest_asset(Context *ctx, uint32_t path_address, uint8_t **data_
             /* Hide the bottom-center menu strip in-memory without altering assets. */
             memset(data + 12, 0, (size_t)size - 12);
         }
-        *data_out = data;
+        if (data_out) *data_out = data; else free(data);
         *size_out = (uint32_t)size;
         return 1;
     }
@@ -1653,10 +1681,8 @@ static int load_guest_asset(Context *ctx, uint32_t path_address, uint8_t **data_
 }
 
 static void call_plugin_size(Context *ctx) {
-    uint8_t *data = NULL;
     uint32_t size = 0;
-    if (load_guest_asset(ctx, ctx->r[1], &data, &size)) {
-        free(data);
+    if (load_guest_asset(ctx, ctx->r[1], NULL, &size)) {
         if (ctx->r[2]) guest_write32(ctx->r[2], size);
         ctx->r[0] = 0;
     } else {
@@ -1700,7 +1726,7 @@ static void call_plugin_file_read(Context *ctx) {
     uint32_t count = ctx->r[2];
     uint32_t left = hle_plugin_size - hle_plugin_pos;
     if (count > left) count = left;
-    if (ctx->r[1] && count) for (uint32_t i = 0; i < count; i++) host_write8(ctx, ctx->r[1] + i, hle_plugin_data[hle_plugin_pos + i]);
+    if (ctx->r[1] && count) guest_copy_in(ctx->r[1], hle_plugin_data + hle_plugin_pos, count);
     hle_plugin_pos += count;
     ctx->r[0] = count;
 }
@@ -1711,7 +1737,7 @@ static void call_plugin_file_read_stream(Context *ctx) {
     if (getenv("HLE_PLUGIN_TRACE")) fprintf(stderr, "read-stream want=%u pos=%u size=%u r1=0x%08X\n", count, hle_plugin_pos, hle_plugin_size, ctx->r[1]);
     uint32_t left = hle_plugin_size - hle_plugin_pos;
     if (count > left) count = left;
-    if (ctx->r[1] && count) for (uint32_t i = 0; i < count; i++) host_write8(ctx, ctx->r[1] + i, hle_plugin_data[hle_plugin_pos + i]);
+    if (ctx->r[1] && count) guest_copy_in(ctx->r[1], hle_plugin_data + hle_plugin_pos, count);
     hle_plugin_pos += count;
     guest_write32(ctx->r[2], count);
     ctx->r[0] = 0;
@@ -3938,6 +3964,12 @@ static void nga_tutorial_text_trampoline(Context *ctx) {
             snprintf(rep, sizeof(rep), "\xE2\x97\x84\xE2\x96\xBA Swipe / Tap");
         }
     }
+#elif defined(NGA_RU)
+    snprintf(jump_rep, sizeof(jump_rep), "[%s]", nga_gp_btn_name(nga_gp_bind[4]));
+    if (is_move || is_wmap) snprintf(rep, sizeof(rep), "левый стик или крестовина");
+    else if (is_cannon) snprintf(rep, sizeof(rep), "левого стика");
+    else if (is_jump) snprintf(rep, sizeof(rep), "%s", jump_rep);
+    else if (is_form) snprintf(rep, sizeof(rep), "[%s]", nga_gp_btn_name(nga_gp_bind[5]));
 #elif defined(__vita__)
     snprintf(jump_rep, sizeof(jump_rep), "[%s]", nga_gp_btn_name(nga_gp_bind[4]));
     if (is_move || is_cannon || is_wmap) snprintf(rep, sizeof(rep), "L-Stick / D-Pad");
@@ -3987,6 +4019,10 @@ static void nga_tutorial_text_trampoline(Context *ctx) {
         snprintf(out, sizeof(out), "%.*s%s%s", (int)pre_len, raw, rep, p_close + 1);
     }
     if (is_cannon && jump_rep[0]) {
+#ifdef NGA_RU
+        if (strstr(out, "Прицельтесь"))
+            snprintf(out, sizeof(out), "Прицел - левый стик. Выстрел - %s.", jump_rep);
+#endif
         char *pj = strstr(out, "Shoot with jump key.");
         if (pj) {
             char tmp[480];
@@ -4609,7 +4645,7 @@ static void nga_ensure_window(void) {
         if (!gles_init_gl(nga_window, nga_fb_w, nga_fb_h)) {
 #ifdef __vita__
             nga_logf("FluxGL initialization failed");
-            vita_error("Graphics initialization failed. Check libshacccg.suprx and session.log.");
+            vita_error("Ошибка запуска графики. Проверьте libshacccg.suprx и session.log.");
             exit(1);
 #else
             fprintf(stderr, "gles: init failed, continuing headless\n");
@@ -4669,7 +4705,22 @@ static uint32_t nga_scancode_to_ngi(SDL_Scancode sc) {
     }
 }
 
-/* Helper: returns 1 when the active top scene is live 3D gameplay (GameScene),
+static uint32_t nga_top_scene(uint32_t *flow) {
+    const uint32_t limit = HEAP_BASE + HEAP_SIZE;
+    uint32_t app = guest_read32(0x00400058u);
+    if (app < HEAP_BASE || app > limit - 0x274u) return 0;
+    uint32_t gfm = guest_read32(app + 0x270u);
+    if (gfm < HEAP_BASE || gfm > limit - 0x144u) return 0;
+    uint32_t nsc = guest_read32(gfm + 0x128u);
+    uint32_t sarr = guest_read32(gfm + 0x124u);
+    if (!nsc || sarr < HEAP_BASE || sarr >= limit || nsc > (limit - sarr)/4u) return 0;
+    uint32_t top = guest_read32(sarr + (nsc - 1u) * 4u);
+    if (top < HEAP_BASE || top > limit - 0x84u) return 0;
+    if (flow) *flow = gfm;
+    return top;
+}
+
+/* Returns 1 when the active top scene is live 3D gameplay (GameScene),
    0 when a Menu, WorldMap, PopupScene, or Cutscene is on top. */
 static int nga_in_gameplay(void) {
     uint32_t app = guest_read32(0x00400058u);
@@ -4684,7 +4735,7 @@ static int nga_in_gameplay(void) {
     return (top != 0u && top == game_sc);
 }
 
-/* Helper: returns 1 when the active top scene is WorldMap or
+/* Returns 1 when the active top scene is WorldMap or
    LoadingScreenScene -- the two scenes whose BACKGROUND image is
    zoomed to fill landscape windows (backdrop quad/sprites only;
    3D scene and HUD keep normal scale). Vptr values are
@@ -4693,15 +4744,9 @@ static int nga_in_gameplay(void) {
    defensively. (The PopupScene check in nga_enter_should_press_lsk
    compares against the base 0xEFDC8 only and is likewise off by 8.) */
 static int nga_is_bg_zoom_scene(void) {
-    uint32_t app = guest_read32(0x00400058u);
-    if (app < HEAP_BASE || app >= HEAP_BASE + HEAP_SIZE) return 0;
-    uint32_t gfm = guest_read32(app + 0x270u);
-    if (gfm < HEAP_BASE || gfm >= HEAP_BASE + HEAP_SIZE) return 0;
-    uint32_t nsc = guest_read32(gfm + 0x128u);
-    uint32_t sarr = guest_read32(gfm + 0x124u);
-    if (nsc == 0 || sarr < HEAP_BASE || sarr >= HEAP_BASE + HEAP_SIZE) return 0;
-    uint32_t top = guest_read32(sarr + (nsc - 1u) * 4u);
-    if (!top || top < HEAP_BASE || top >= HEAP_BASE + HEAP_SIZE) return 0;
+    uint32_t gfm;
+    uint32_t top = nga_top_scene(&gfm);
+    if (!top) return 0;
     uint32_t vt = guest_read32(top);
     if (vt == 0x000F0844u || vt == 0x000F083Cu ||   /* WorldMap */
         vt == 0x000F0460u || vt == 0x000F0458u)     /* LoadingScreenScene */
@@ -4746,9 +4791,41 @@ static int nga_enter_should_press_lsk(void) {
 #ifdef __vita__
 static uint32_t vita_held_keys;
 #endif
+#ifdef NGA_NGAGE
+/* This cache fails in the guest material loader before a playable scene
+   exists. Keep the map and save intact. Never redirect to another level. */
+static uint64_t nga_map_notice_until;
+static uint32_t nga_suppressed_keys;
+static int nga_unsupported_map_node(Context *ctx) {
+    uint32_t top = nga_top_scene(NULL);
+    if (!top || !ng_has_bad_skybean02()) return 0;
+    uint32_t vt = guest_read32(top);
+    if (vt != 0x000F0844u && vt != 0x000F083Cu) return 0;
+    uint32_t node = guest_read32(top + 0x48u);
+    char name[64];
+    if (node > HEAP_BASE + HEAP_SIZE - 0x50u ||
+        !nga_bt_read_node_name(ctx, node, name, sizeof(name))) return 0;
+    if (strcmp(name, "D_skybean02")) return 0;
+    nga_logf("WorldMap: refused skybean_level02.hgr (unsupported material), staying on map");
+    nga_map_notice_until = nga_monotonic_ns() + 3500000000ull;
+    return 1;
+}
+#endif
+
 static void nga_send_key(Context *ctx, uint32_t ngi_key, int pressed) {
     if (!ngi_key || !hle_sys) return;
     if (host_read8(ctx, hle_sys + 0x19) == 0 || guest_read32(hle_sys + 0x20) == 0) return;
+#ifdef NGA_NGAGE
+    if (nga_suppressed_keys & ngi_key) {
+        if (!pressed) nga_suppressed_keys &= ~ngi_key;
+        return;
+    }
+    if (pressed && (ngi_key == 0x10000u || ngi_key == 0x1000u || ngi_key == 0x01000000u)
+        && nga_unsupported_map_node(ctx)) {
+        nga_suppressed_keys |= ngi_key;
+        return;
+    }
+#endif
     uint32_t s1 = ctx->r[1], s2 = ctx->r[2], s3 = ctx->r[3], saved_sp = ctx->r[13];
     ctx->r[13] = saved_sp - 16u;
 #ifdef __vita__
@@ -4849,15 +4926,30 @@ static const uint8_t *nga_glyph_5x7(char ch) {
     }
 }
 
+#ifdef NGA_RU
+#include "ru_ui.h"
+#define NGA_LABEL(en, ru) ru
+#define NGA_CELLS(s) ru_width(s)
+#else
+#define NGA_LABEL(en, ru) en
+#define NGA_CELLS(s) strlen(s)
+#endif
+
 static void nga_draw_text(float x, float y, float scale, const char *s, Uint8 r, Uint8 g, Uint8 b) {
-    for (int i = 0; s[i]; i++) {
-        const uint8_t *rows = nga_glyph_5x7(s[i]);
+    for (int i = 0; *s; i++) {
+#ifdef NGA_RU
+        const uint8_t *rows = ru_next_glyph(&s);
+#else
+        const uint8_t *rows = nga_glyph_5x7(*s++);
+#endif
         for (int row = 0; row < 7; row++) {
             uint8_t bits = rows[row];
-            for (int col = 0; col < 5; col++) {
-                if (bits & (1u << (4 - col))) {
-                    gles_ui_rect(x + (i * 6 + col) * scale, y + row * scale, scale, scale, r, g, b, 255);
-                }
+            for (int col = 0; col < 5;) {
+                if (!(bits & (16u >> col))) { ++col; continue; }
+                int first = col++;
+                while (col < 5 && (bits & (16u >> col))) ++col;
+                gles_ui_rect(x + (i * 6 + first) * scale, y + row * scale,
+                             (col - first) * scale, scale, r, g, b, 255);
             }
         }
     }
@@ -4902,14 +4994,15 @@ static void nga_draw_overlay(void) {
     gles_ui_rect(px - s, py - s, pw + 2 * s, ph + 2 * s, 95, 165, 255, 255);
     gles_ui_rect(px, py, pw, ph, 20, 26, 38, 240);
 
-    nga_draw_text(px + 10 * s, py + 9 * s, s * 1.12f, "PORT SETTINGS", 255, 220, 90);
+    nga_draw_text(px + 10 * s, py + 9 * s, s * 1.12f, NGA_LABEL("PORT SETTINGS", "НАСТРОЙКИ ПОРТА"), 255, 220, 90);
     gles_ui_rect(px + 8 * s, py + 21 * s, pw - 16 * s, s, 70, 95, 135, 255);
 
     /* Tab bar (cursor == 0): 3 tabs GRAPHICS | CHEATS | CONTROLS */
     float ty = py + 26 * s;
     float tw = (pw - 24 * s) / 3.0f;
     nga_ui_tab_y = ty - 2 * s; nga_ui_tab_h = 18 * s; nga_ui_tab_w = tw;
-    static const char *tab_names[3] = { "GRAPHICS", "CHEATS", "CONTROLS" };
+    static const char *tab_names[3] = { NGA_LABEL("GRAPHICS", "ГРАФИКА"),
+        NGA_LABEL("CHEATS", "ЧИТЫ"), NGA_LABEL("CONTROLS", "УПРАВЛЕНИЕ") };
     if (nga_menu_cursor == 0) {
         gles_ui_rect(px + 6 * s, ty - 2 * s, pw - 12 * s, 18 * s, 55, 105, 185, 150);
     }
@@ -4919,14 +5012,17 @@ static void nga_draw_overlay(void) {
         int act = (nga_menu_tab == t);
         gles_ui_rect(tx, ty, tw, 14 * s,
             act ? 55 : 30, act ? 110 : 38, act ? 195 : 54, act ? 245 : 220);
-        float text_w = (float)strlen(tab_names[t]) * 6.0f * (s * 0.80f);
+        float text_w = (float)NGA_CELLS(tab_names[t]) * 6.0f * (s * 0.80f);
         nga_draw_text(tx + (tw - text_w) * 0.5f, ty + 4.0f * s, s * 0.80f, tab_names[t],
             act ? 255 : 155, act ? 235 : 170, act ? 110 : 190);
     }
     gles_ui_rect(px + 8 * s, ty + 17 * s, pw - 16 * s, s, 70, 95, 135, 255);
 
-    char lines[10][48];
+    char lines[10][96];
     int locked[10] = {0};
+#ifdef NGA_RU
+    int n_items = ru_menu_rows(lines, locked);
+#else
     int n_items = 0;
     if (nga_menu_tab == 0) {
         static const char *mode_names[3] = { "MODERN", "ORIGINAL", "CUSTOM" };
@@ -5012,6 +5108,7 @@ static void nga_draw_overlay(void) {
 #endif
     }
 
+#endif
     float row_step = (n_items >= 10) ? 19.5f : ((nga_menu_tab == 2) ? 21.0f : 22.0f);
     nga_ui_row_count = n_items;
     nga_ui_row_h = 16.0f * s;
@@ -5062,12 +5159,16 @@ static void nga_draw_overlay(void) {
     }
 
     if (nga_menu_tab == 1) {
-        nga_draw_text(px + 10 * s, py + ph - 38 * s, s * 0.68f, "ALL LEVELS DOES NOT OVERWRITE SAVE", 145, 225, 165);
+        nga_draw_text(px + 10 * s, py + ph - 38 * s, s * 0.68f, NGA_LABEL("ALL LEVELS DOES NOT OVERWRITE SAVE", "ОТКРЫТИЕ УРОВНЕЙ НЕ МЕНЯЕТ СОХРАНЕНИЕ"), 145, 225, 165);
     } else if (nga_menu_tab == 2) {
 #ifdef __ANDROID__
         nga_draw_text(px + 10 * s, py + ph - 38 * s, s * 0.68f,
             nga_touch_mode == 2 ? "TAP LEFT (-) OR RIGHT (+) TO TUNE GYRO"
                                 : "TAP MODE ROW TO SWITCH CONTROL STYLE",
+            255, 230, 120);
+#elif defined(NGA_RU)
+        nga_draw_text(px + 10 * s, py + ph - 38 * s, s * 0.68f,
+            nga_menu_rebind_idx >= 0 ? "ВЫБЕРИТЕ КНОПКУ. SELECT ДЛЯ ОТМЕНЫ" : "X НАЗНАЧИТЬ КНОПКУ",
             255, 230, 120);
 #else
         nga_draw_text(px + 10 * s, py + ph - 38 * s, s * 0.68f,
@@ -5077,10 +5178,16 @@ static void nga_draw_overlay(void) {
 #endif
     }
     char dev_line[64];
+#ifdef NGA_RU
+    snprintf(dev_line, sizeof(dev_line), "PS VITA / %s", gles_enabled ? "FLUXGL" : "CPU");
+#else
     snprintf(dev_line, sizeof(dev_line), "DEV: %s", gles_enabled ? gles_renderer_short : "SOFTWARE CPU (ORIG)");
+#endif
     nga_draw_text(px + 10 * s, py + ph - 25 * s, s * 0.68f, dev_line, 130, 210, 255);
 #ifdef __ANDROID__
     nga_draw_text(px + 10 * s, py + ph - 12 * s, s * 0.68f, "TAP TAB/ROW TO CHANGE  BACK:CLOSE", 150, 175, 205);
+#elif defined(NGA_RU)
+    nga_draw_text(px + 10 * s, py + ph - 12 * s, s * 0.68f, "КРЕСТОВИНА ВЫБОР   L/R ВКЛАДКИ   SELECT ВЫХОД", 150, 175, 205);
 #elif defined(__vita__)
     nga_draw_text(px + 10 * s, py + ph - 12 * s, s * 0.68f, "D-PAD CHANGE  L/R TABS  SELECT CLOSE", 150, 175, 205);
 #else
@@ -6373,6 +6480,23 @@ static void nga_present(Context *ctx) {
     nga_draw_touch_hud();
 #endif
 
+#ifdef NGA_NGAGE
+    if (nga_map_notice_until) {
+        if (nga_monotonic_ns() < nga_map_notice_until && gles_bg_zoom_cover == 1) {
+            int w, h;
+            SDL_GetWindowSizeInPixels(nga_window, &w, &h);
+            float scale = w / 320.f;
+            const char *title = NGA_LABEL("SKYBEAN 2 UNAVAILABLE", "ВТОРОЙ УРОВЕНЬ НЕДОСТУПЕН");
+            const char *reason = NGA_LABEL("LEVEL DATA ERROR", "ОШИБКА ДАННЫХ УРОВНЯ");
+            gles_ui_begin(w, h);
+            gles_ui_rect(w*.1f, h*.16f, w*.8f, 32*scale, 8, 23, 45, 235);
+            nga_draw_text((w-NGA_CELLS(title)*6*scale)/2, h*.16f+6*scale, scale, title, 255, 222, 100);
+            nga_draw_text((w-NGA_CELLS(reason)*6*scale)/2, h*.16f+19*scale, scale, reason, 224, 246, 255);
+            gles_ui_flush();
+        } else nga_map_notice_until = 0;
+    }
+#endif
+
     /* Optional automated GLES frame dump for verification (NGA_GLES_DUMP_FROM/SEQ). */
     const char *df = getenv("NGA_GLES_DUMP_FROM");
     if (df) {
@@ -6472,7 +6596,7 @@ static void nga_present(Context *ctx) {
         for (uint32_t bit = 1; bit; bit <<= 1) {
             if (vita_held_keys & bit) nga_send_key(ctx, bit, 0);
         }
-        vita_held_keys = 0;
+        vita_held_keys = nga_suppressed_keys = 0;
 #endif
         if (nga_sdl_audio) SDL_PauseAudioStreamDevice(nga_sdl_audio);
         uint64_t pause_t0 = nga_monotonic_ns();
@@ -6562,13 +6686,16 @@ static void nga_present(Context *ctx) {
             gles_composite_to_screen(ctx, nga_window, hle_framebuffer, nga_fb_w, nga_fb_h, 0);
             nga_draw_overlay();
             SDL_GL_SwapWindow(nga_window);
-            SDL_Delay(16);
+            if (nga_fps_mode != 3) SDL_Delay(16);
         }
         nga_pause_offset_ns += nga_monotonic_ns() - pause_t0;
         nga_next_tick_ns = 0;
         if (nga_sdl_audio && nga_audio_playing && !nga_audio_muted) SDL_ResumeAudioStreamDevice(nga_sdl_audio);
     }
 
+#ifdef __vita__
+    uint64_t swap_start = nga_monotonic_ns();
+#endif
     SDL_GL_SwapWindow(nga_window);
     {
         static int last_ww = 0, last_wh = 0;
@@ -6587,9 +6714,15 @@ static void nga_present(Context *ctx) {
     if (nga_realtime_clock()) {
         static uint64_t fps_t0 = 0;
         static uint32_t fps_frames = 0;
-        uint64_t now_ns = nga_monotonic_ns();
+        uint64_t wall_ns = nga_monotonic_ns();
+        uint64_t now_ns = wall_ns - nga_pause_offset_ns;
         if (!fps_t0) fps_t0 = now_ns;
-        fps_frames++;
+        else {
+            fps_frames++;
+#ifdef __vita__
+            vita_sample_frame(wall_ns - swap_start);
+#endif
+        }
         uint64_t dt_ns = now_ns - fps_t0;
         if (dt_ns >= 500000000ull) {
             double fps = (double)fps_frames * 1e9 / (double)dt_ns;
@@ -6598,12 +6731,16 @@ static void nga_present(Context *ctx) {
                      gles_enabled ? gles_renderer_short : "CPU", fps);
             SDL_SetWindowTitle(nga_window, title);
             static uint64_t hb_last = 0;
-            if (!hb_last || now_ns - hb_last >= 5000000000ull) {
+            if (!hb_last || now_ns - hb_last >= 2000000000ull) {
                 hb_last = now_ns;
                 Harness *h = (Harness *)ctx->user;
                 nga_logf("heartbeat: fps=%.1f frames=%llu last_dt=%.4f heap=0x%X/0x%X hle=%d audio=%d",
                          fps, (unsigned long long)nga_frame_count, nga_last_dt,
                          h ? h->heap_next : 0u, HEAP_SIZE, h ? h->hle_count : 0, nga_audio_playing);
+#ifdef __vita__
+                nga_logf("FluxGL: %ux%u tris=%d sprites=%d %s", gles_fbo_w, gles_fbo_h,
+                         gles_frame_tris, gles_2d_sprite_count, vita_frame_stats());
+#endif
             }
             fps_t0 = now_ns;
             fps_frames = 0;
@@ -6666,7 +6803,7 @@ static void hle_vfunc_000D291C(Context *ctx) {
  * Eliminates per-call getenv(), strcmp() chains, and L2-thrashing hash probes
  * for hot soft-float, integer division, math, memory, and guest code dispatch.
  * ========================================================================= */
-#define NGA_FAST_CACHE_BITS 11u
+#define NGA_FAST_CACHE_BITS 12u
 #define NGA_FAST_CACHE_SIZE (1u << NGA_FAST_CACHE_BITS)
 #define NGA_FAST_CACHE_MASK (NGA_FAST_CACHE_SIZE - 1u)
 typedef struct {
@@ -7011,6 +7148,21 @@ static void fast_imp_floorf(Context *ctx) {
     a.u = ctx->r[0]; a.f = floorf(a.f); ctx->r[0] = a.u;
     import_return(ctx);
 }
+static void fast_imp_strlen(Context *ctx) {
+    uint32_t address = ctx->r[0];
+    for (;;) {
+        uint32_t off = address & (PAGE_SIZE - 1u);
+        const uint8_t *p = page_for(address, 0) + off;
+        const uint8_t *end = memchr(p, 0, PAGE_SIZE - off);
+        if (end) {
+            ctx->r[0] = address - ctx->r[0] + (uint32_t)(end - p);
+            import_return(ctx);
+            return;
+        }
+        address += PAGE_SIZE - off;
+    }
+}
+
 static void fast_imp_tanf(Context *ctx) {
     union { float f; uint32_t u; } a;
     a.u = ctx->r[0]; a.f = tanf(a.f); ctx->r[0] = a.u;
@@ -7226,6 +7378,7 @@ static void resolve_fast_import(ImportInfo *imp) {
         switch (ord) {
         case 72:  imp->fast_code = fast_imp_floorf; break;
         case 270: imp->fast_code = fast_imp_rand; break;
+        case 361: imp->fast_code = fast_imp_strlen; break;
         case 397: imp->fast_code = fast_imp_tanf; break;
         case 402: imp->fast_code = fast_imp_toupper; break;
         default: break;
@@ -8200,6 +8353,9 @@ int main(int argc, char **argv) {
     }
 #endif
     nga_init_logging(argc, argv);
+#ifdef __vita__
+    nga_logf("Vita 0.02 RU / FluxGL v1.2.0-beta-test (2f7faaa) CACHED");
+#endif
 #ifdef NGA_NGAGE
 #ifdef __vita__
     const char *dir = "app0:runtime/game";

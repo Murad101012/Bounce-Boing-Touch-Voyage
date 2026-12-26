@@ -6,14 +6,19 @@ static ARM recompilation and high-level emulation. The Vita target uses FluxGL
 and VitaSDK. The five extra *Bounce Touch* levels from the separate SISX are
 outside this build.
 
-**Test status** — The VPK builds and the host smoke test reaches the first
-level. Rendering, controls, audio, performance and progression on a PS Vita
-still need a hardware test.
+**0.02 RU test build** uses [FluxGL v1.2.0-beta-test](https://github.com/rivalzigzack/FluxGL/releases/tag/v1.2.0-beta-test)
+in CACHED mode. The game starts in Russian with default settings. English
+remains available in the language menu. The Select overlay is in Russian.
+
+**Campaign limit** — Skybean 2 fails to load on the supported image.
+Confirming it on the map now displays a warning and keeps the map open.
+This build cannot complete the campaign. The first level and the map guard
+passed host tests. Vita performance and stability still need device testing.
 
 ## Installation
 
 1. Check that `ur0:data/libshacccg.suprx` is installed for FluxGL.
-2. Install `Bounce-Boing-Touch-Voyage-Vita.vpk` with VitaShell. The title ID is
+2. Install `Bounce-Boing-Touch-Voyage-Vita-0.02-RU.vpk` with VitaShell. The title ID is
    `LKBB00001`.
 3. Create `ux0:data/bounce/` and copy your original N-Gage package there as
    **`ux0:data/bounce/game.n-gage`**. This build supports the 5,957,727-byte
@@ -22,7 +27,9 @@ still need a hardware test.
 4. Start **Bounce Boing Voyage** from LiveArea. The first launch extracts the
    data automatically. No manual unpacking or SISX file is required.
 
-The VPK contains the executable, application metadata and runtime tables.
+To update 0.01, install the VPK over the existing app. Keep the original
+image, cache and saves. The supplied 0.02 RU VPK includes Russian text, Cyrillic glyphs,
+LiveArea graphics, application metadata, runtime tables and executable.
 The installer never writes to the original image. Keep it on the card so the
 port can rebuild a damaged cache. If startup fails, copy the most recent
 `ux0:data/bounce/session.log` before starting again. To force extraction,
@@ -46,7 +53,7 @@ port settings live in `ux0:data/bounce/saves/`.
 ## Building and testing
 
 See [the Vita build notes](docs/vita.md) for dependencies, required generated
-files, tests and hardware checks. With those inputs available, run
+files, optional local artwork, tests and hardware checks. With those inputs available, run
 `tools/build_vita.sh` from the project root.
 
 ## Credits
