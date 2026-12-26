@@ -1,7 +1,7 @@
 # Port plan — *Bounce Boing Voyage* → native Linux, then Android
 
 **Vita update, 2026-12-26** — [The N-Gage-only VPK and host tests](docs/vita.md)
-cover 0.02 RU with FluxGL v1.2.0-beta-test. A clean run entered gameplay.
+cover 0.03 RU with FluxGL v1.2.0-beta-test and VRAM measurements. A clean run entered gameplay.
 Skybean 2 remains unavailable. The map rejects its selection to avoid a
 guest material loader failure. On-device tests of the update are pending.
 

@@ -12,6 +12,9 @@ from vita_index import generate, sis
 
 
 def check(work):
+    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Ivita",
+                    "tools/armlift/test_vita_memory.c", "-o", work / "test_memory"], check=True)
+    subprocess.run([work / "test_memory"], check=True)
     image = Path("game.n-gage")
     package = Path("build/ngage-parts/part3_Game.sis")
     header = generate(image, package, Path("build"))

@@ -4,7 +4,8 @@
 
 Read [docs/vita.md](docs/vita.md) for the portable C inputs and boot checks.
 Run `python3 tools/armlift/test_vita.py` to compare the on-device loader
-against SIS extraction and verify the Russian tables on warm boot.
+against SIS extraction and verify the Russian tables on warm boot. The same command
+runs test_vita_memory.c against simulated VRAM pool sizes.
 The VPK build calls `python3 tools/armlift/vita_ru.py build/vita/ru_strings.h`.
 See docs/vita.md for regenerating the Cyrillic strips with vita_font.c.
 Run `tools/build_vita.sh` to build and verify the VPK.

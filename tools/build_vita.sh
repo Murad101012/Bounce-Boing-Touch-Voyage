@@ -72,8 +72,8 @@ arm-vita-eabi-size "$out/bounce.elf"
 arm-vita-eabi-strip --strip-debug "$out/bounce.elf"
 vita-elf-create "$out/bounce.elf" "$out/bounce.velf"
 vita-make-fself -c "$out/bounce.velf" "$out/eboot.bin"
-vita-mksfoex -s TITLE_ID=LKBB00001 -s APP_VER=00.02 "Bounce Boing Voyage" "$out/param.sfo"
-vpk="$out/Bounce-Boing-Touch-Voyage-Vita-0.02-RU.vpk"
+vita-mksfoex -s TITLE_ID=LKBB00001 -s APP_VER=00.03 "Bounce Boing Voyage" "$out/param.sfo"
+vpk="$out/Bounce-Boing-Touch-Voyage-Vita-0.03-RU-VRAM.vpk"
 art=()
 art_dir="${VITA_ART_DIR:-vita/sce_sys}"
 with_art=0
@@ -119,7 +119,7 @@ with zipfile.ZipFile(sys.argv[1]) as z:
         for path, dims in images.items():
             if struct.unpack(">IIBB", z.read(path)[16:26]) != (*dims, 8, 3):
                 raise SystemExit("Unexpected indexed PNG header: "+path)
-    if b"00.02" not in z.read("sce_sys/param.sfo"):
+    if b"00.03" not in z.read("sce_sys/param.sfo"):
         raise SystemExit("Unexpected version")
     if z.testzip() or {p.filename for p in z.infolist() if not p.is_dir()} != expected:
         raise SystemExit("Unexpected VPK contents")

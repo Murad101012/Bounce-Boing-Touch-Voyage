@@ -190,6 +190,38 @@ typedef struct {
 static GlesTexEntry gles_tex_cache[GLES_TEX_CACHE_SIZE];
 static uint32_t gles_tex_tick;
 
+#ifdef __vita__
+#include <psp2/kernel/sysmem.h>
+#include "gpu_memory.h"
+
+static void gles_memory_snapshot(const char *event) {
+    if (!gles_ready) return;
+    vita_sample_vram(vglMemTotal(VGL_MEM_VRAM), vglMemFree(VGL_MEM_VRAM));
+    SceKernelFreeMemorySizeInfo mem = { .size = sizeof(mem) };
+    int cdram_kib = sceKernelGetFreeMemorySize(&mem) < 0 ? -1 : mem.size_cdram / 1024;
+    unsigned tex2d = 0, tex3d = 0;
+    /* Logical RGBA payloads only. Driver padding and placement are separate. */
+    for (int i = 0; i < GLES_2D_TEX_CACHE; ++i) {
+        const Gles2DTexEntry *e = &gles_2d_tex_cache[i];
+        if (e->gl_tex) tex2d += e->w * e->h * 4u;
+    }
+    for (int i = 0; i < GLES_TEX_CACHE_SIZE; ++i) {
+        const GlesTexEntry *e = &gles_tex_cache[i];
+        if (e->gl_tex) tex3d += e->tw * e->th * 4u;
+    }
+    GLenum error = glGetError();
+    nga_logf("VRAM event=%s valid=%d used_kib=%u total_kib=%u free_kib=%u sample_peak_kib=%u "
+             "system_cdram_free_kib=%d flux_ram_free_kib=%u tex2d_kib=%u tex3d_kib=%u "
+             "fbo=%ux%u gl_error=0x%04X%s",
+             event, vita_vram.valid,
+             vita_vram.valid ? (vita_vram.total - vita_vram.free) / 1024 : 0,
+             vita_vram.total / 1024, vita_vram.free / 1024, vita_vram.peak / 1024,
+             cdram_kib, (unsigned)(vglMemFree(VGL_MEM_RAM) / 1024), tex2d / 1024,
+             tex3d / 1024, gles_fbo_w, gles_fbo_h, (unsigned)error,
+             error == GL_OUT_OF_MEMORY ? " GL_OUT_OF_MEMORY" : "");
+}
+#endif
+
 static inline uint32_t gles_rgb565_to_rgba8888(uint16_t px, uint8_t a) {
     uint32_t r = (px >> 11) & 0x1Fu;
     uint32_t g = (px >> 5) & 0x3Fu;
@@ -279,6 +311,9 @@ static void gles_draw_quad_2d_tint_ex(GLuint tex, int flip_y, int blend, float t
 
 static void gles_recreate_fbo(uint32_t w, uint32_t h) {
     if (!gles_ready) return;
+#ifdef __vita__
+    gles_memory_snapshot("before-fbo");
+#endif
     GLuint old_tex = gles_fbo_color;
     uint32_t old_w = gles_fbo_w, old_h = gles_fbo_h;
     gles_fbo_w = w;
@@ -316,6 +351,7 @@ static void gles_recreate_fbo(uint32_t w, uint32_t h) {
         fprintf(stderr, "gles: FBO incomplete (0x%X)\n", st);
         nga_logf("FBO incomplete (0x%X) %ux%u", st, w, h);
 #ifdef __vita__
+        gles_memory_snapshot("failed-fbo");
         vita_error("Ошибка создания буфера кадра FluxGL. Подробности в session.log.");
         exit(1);
 #endif
@@ -332,6 +368,9 @@ static void gles_recreate_fbo(uint32_t w, uint32_t h) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
         gles_draw_quad_2d_tint_ex(old_tex, 1, 0, 1.0f, 1.0f, 1.0f, 0.0f);
     }
+#ifdef __vita__
+    gles_memory_snapshot("new-fbo");
+#endif
     if (old_tex) glDeleteTextures(1, &old_tex);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }

@@ -6,7 +6,7 @@ static ARM recompilation and high-level emulation. The Vita target uses FluxGL
 and VitaSDK. The five extra *Bounce Touch* levels from the separate SISX are
 outside this build.
 
-**0.02 RU test build** uses [FluxGL v1.2.0-beta-test](https://github.com/rivalzigzack/FluxGL/releases/tag/v1.2.0-beta-test)
+**0.03 RU diagnostic build** uses [FluxGL v1.2.0-beta-test](https://github.com/rivalzigzack/FluxGL/releases/tag/v1.2.0-beta-test)
 in CACHED mode. The game starts in Russian with default settings. English
 remains available in the language menu. The Select overlay is in Russian.
 
@@ -15,10 +15,14 @@ Confirming it on the map now displays a warning and keeps the map open.
 This build cannot complete the campaign. The first level and the map guard
 passed host tests. Vita performance and stability still need device testing.
 
+Open Select to see used, total and free VRAM inside the FluxGL pool.
+The [diagnostics guide](docs/vita.md#003-memory-diagnostics) explains how
+to compare this with system CDRAM and texture sizes in session.log.
+
 ## Installation
 
 1. Check that `ur0:data/libshacccg.suprx` is installed for FluxGL.
-2. Install `Bounce-Boing-Touch-Voyage-Vita-0.02-RU.vpk` with VitaShell. The title ID is
+2. Install `Bounce-Boing-Touch-Voyage-Vita-0.03-RU-VRAM.vpk` with VitaShell. The title ID is
    `LKBB00001`.
 3. Create `ux0:data/bounce/` and copy your original N-Gage package there as
    **`ux0:data/bounce/game.n-gage`**. This build supports the 5,957,727-byte
@@ -27,8 +31,8 @@ passed host tests. Vita performance and stability still need device testing.
 4. Start **Bounce Boing Voyage** from LiveArea. The first launch extracts the
    data automatically. No manual unpacking or SISX file is required.
 
-To update 0.01, install the VPK over the existing app. Keep the original
-image, cache and saves. The supplied 0.02 RU VPK includes Russian text, Cyrillic glyphs,
+To update 0.01 or 0.02, install the VPK over the existing app. Keep the original
+image, cache and saves. The supplied 0.03 RU VPK includes Russian text, Cyrillic glyphs,
 LiveArea graphics, application metadata, runtime tables and executable.
 The installer never writes to the original image. Keep it on the card so the
 port can rebuild a damaged cache. If startup fails, copy the most recent

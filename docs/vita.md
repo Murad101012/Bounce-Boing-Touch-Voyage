@@ -40,14 +40,14 @@ JOBS=4 tools/build_vita.sh
 The build regenerates the index and native runtime each time. It reuses
 unchanged translation units under build/recomp/vita-obj and vita-obj-nr.
 Use `REBUILD=1` when switching compilers or flags. The package is written to
-`build/vita/Bounce-Boing-Touch-Voyage-Vita-0.02-RU.vpk`. The final step verifies
+`build/vita/Bounce-Boing-Touch-Voyage-Vita-0.03-RU-VRAM.vpk`. The final step verifies
 ZIP integrity, title ID, version, SELF header, the LiveArea references,
 indexed PNG headers and the exact file manifest. The linker script reserves
 8 KiB ahead of .init_array for the VitaSDK import and module records.
 
 ## Local artwork
 
-The source branch excludes the PNGs. The supplied 0.02 RU VPK includes
+The source branch excludes the PNGs. The supplied 0.03 RU VPK includes
 all four. A clean source build uses the default LiveArea unless local
 artwork is available. Put indexed 8-bit PNGs under vita/sce_sys or point
 VITA_ART_DIR to a local sce_sys directory. Supply all four files together.
@@ -138,6 +138,31 @@ Select from FPS estimates. The FluxGL line reports framebuffer size,
 triangle and sprite counts, mean swap time in milliseconds, mean draw
 calls per frame and shader compiles over the sample. Swap time includes
 synchronization and does not measure total GPU work.
+
+## 0.03 memory diagnostics
+
+In Select, VRAM shows used, total and free MiB in the FluxGL VRAM pool.
+A dash marks an unavailable or inconsistent sample. FluxGL requests the
+available CDRAM at initialization. The 24 MiB threshold passed to
+`vglInitExtended` applies to ordinary RAM. This build leaves both thresholds
+and the renderer profile unchanged.
+
+Look for `VRAM event=` in session.log. Samples cover framebuffer creation,
+menu entry and exit, each second in Select, map confirmation, regular
+gameplay heartbeats and guest faults. Read free_kib alongside
+system_cdram_free_kib. The former is free inside the pool and the latter
+counts unassigned system CDRAM. A sample_peak_kib value is the highest
+observed use and can miss short spikes. Texture counts in KiB are logical
+RGBA payload sizes. They omit padding and may span different memory pools.
+GL_OUT_OF_MEMORY indicates a GL allocation error since the last sample.
+A zero error value cannot rule out all memory problems.
+
+The 0.03 diagnostic build keeps the Skybean 2 guard. On the original
+release the requested scene path names a protected container and the flat
+asset index resolves a different entry with the same basename. The current
+runtime lacks support for loading the protected scene. The fault on the
+flat entry reproduced in the software-only host, independently of FluxGL.
+No fix for campaign progression is included.
 
 ## On-device checks still pending
 

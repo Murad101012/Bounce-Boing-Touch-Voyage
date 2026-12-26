@@ -359,9 +359,16 @@ static void nga_init_logging(int argc, char **argv) {
     atexit(nga_atexit_handler);
 }
 
+#ifdef __vita__
+static void gles_memory_snapshot(const char *event);
+#endif
+
 static void fail(const char *what, uint32_t address) {
     fprintf(stderr, "harness: %s at 0x%08X\n", what, address);
     nga_logf("FAIL: %s at 0x%08X", what, address);
+#ifdef __vita__
+    gles_memory_snapshot("guest-fault");
+#endif
     nga_dump_trace_state(nga_log_fp, what, active_context);
     nga_dump_trace_state(stderr, what, active_context);
     nga_clean_exit = 1;
@@ -4805,6 +4812,9 @@ static int nga_unsupported_map_node(Context *ctx) {
     char name[64];
     if (node > HEAP_BASE + HEAP_SIZE - 0x50u ||
         !nga_bt_read_node_name(ctx, node, name, sizeof(name))) return 0;
+#ifdef __vita__
+    gles_memory_snapshot("map-confirm");
+#endif
     if (strcmp(name, "D_skybean02")) return 0;
     nga_logf("WorldMap: refused skybean_level02.hgr (unsupported material), staying on map");
     nga_map_notice_until = nga_monotonic_ns() + 3500000000ull;
@@ -5178,7 +5188,9 @@ static void nga_draw_overlay(void) {
 #endif
     }
     char dev_line[64];
-#ifdef NGA_RU
+#if defined(__vita__) && defined(NGA_RU)
+    snprintf(dev_line, sizeof(dev_line), "%s", vita_vram_line);
+#elif defined(NGA_RU)
     snprintf(dev_line, sizeof(dev_line), "PS VITA / %s", gles_enabled ? "FLUXGL" : "CPU");
 #else
     snprintf(dev_line, sizeof(dev_line), "DEV: %s", gles_enabled ? gles_renderer_short : "SOFTWARE CPU (ORIG)");
@@ -6597,6 +6609,8 @@ static void nga_present(Context *ctx) {
             if (vita_held_keys & bit) nga_send_key(ctx, bit, 0);
         }
         vita_held_keys = nga_suppressed_keys = 0;
+        gles_memory_snapshot("select-open");
+        uint64_t mem_tick = nga_monotonic_ns();
 #endif
         if (nga_sdl_audio) SDL_PauseAudioStreamDevice(nga_sdl_audio);
         uint64_t pause_t0 = nga_monotonic_ns();
@@ -6684,10 +6698,20 @@ static void nga_present(Context *ctx) {
                 }
             }
             gles_composite_to_screen(ctx, nga_window, hle_framebuffer, nga_fb_w, nga_fb_h, 0);
+#ifdef __vita__
+            uint64_t mem_now = nga_monotonic_ns();
+            if (mem_now - mem_tick >= 1000000000ull) {
+                gles_memory_snapshot("select");
+                mem_tick = mem_now;
+            }
+#endif
             nga_draw_overlay();
             SDL_GL_SwapWindow(nga_window);
             if (nga_fps_mode != 3) SDL_Delay(16);
         }
+#ifdef __vita__
+        gles_memory_snapshot("select-close");
+#endif
         nga_pause_offset_ns += nga_monotonic_ns() - pause_t0;
         nga_next_tick_ns = 0;
         if (nga_sdl_audio && nga_audio_playing && !nga_audio_muted) SDL_ResumeAudioStreamDevice(nga_sdl_audio);
@@ -6740,6 +6764,7 @@ static void nga_present(Context *ctx) {
 #ifdef __vita__
                 nga_logf("FluxGL: %ux%u tris=%d sprites=%d %s", gles_fbo_w, gles_fbo_h,
                          gles_frame_tris, gles_2d_sprite_count, vita_frame_stats());
+                gles_memory_snapshot("heartbeat");
 #endif
             }
             fps_t0 = now_ns;
@@ -8354,7 +8379,7 @@ int main(int argc, char **argv) {
 #endif
     nga_init_logging(argc, argv);
 #ifdef __vita__
-    nga_logf("Vita 0.02 RU / FluxGL v1.2.0-beta-test (2f7faaa) CACHED");
+    nga_logf("Vita 0.03 RU VRAM / FluxGL v1.2.0-beta-test (2f7faaa) CACHED");
 #endif
 #ifdef NGA_NGAGE
 #ifdef __vita__
