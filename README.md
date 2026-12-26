@@ -1,148 +1,66 @@
-<p align="center">
-  <img src="docs/media/logo.png" alt="Bounce Boing Touch Voyage" width="420" />
-</p>
+# Bounce Boing Touch Voyage — PS Vita
 
-<h1 align="center">Bounce Boing Touch Voyage</h1>
+Unofficial PlayStation Vita port of [**Bounce Boing Touch Voyage**](https://github.com/Murad101012/Bounce-Boing-Touch-Voyage) — Nokia's 2008 classic *Bounce Boing Voyage* (N-Gage 2.0) merged with the 5 exclusive *Bounce Touch* (Symbian S60v5) levels, statically recompiled from ARM32 to native C and rendered on GPU.
 
-<p align="center">
-  <strong>Nokia's beloved 2008 classic <em>Bounce Boing Voyage</em> + the 5 exclusive <em>Bounce Touch</em> levels — merged into one complete HD edition for Linux, Windows, and Android.</strong>
-</p>
+> **Upstream project:** All reverse engineering, static recompilation (`armlift`), `NRenderer16` GLES2 replacement, and *Bounce Touch* level merge were created by **Murad Mirzəyev** and contributors in [`Murad101012/Bounce-Boing-Touch-Voyage`](https://github.com/Murad101012/Bounce-Boing-Touch-Voyage).
+>
+> **No game files included:** This repository does **not** redistribute `game.n-gage` or `bounce_touch.sisx`. Supply your own legally obtained game data under `ux0:data/bounce/`.
 
-<p align="center">
-  <a href="https://github.com/Murad101012/Bounce-Boing-Touch-Voyage/releases/latest">
-    <img src="https://img.shields.io/github/v/release/Murad101012/Bounce-Boing-Touch-Voyage?label=Download%20Latest&color=2ea043&style=for-the-badge" alt="Download Latest Release" />
-  </a>
-  <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20Android-1f6feb?style=for-the-badge" alt="Platforms" />
-  <img src="https://img.shields.io/badge/Resolution-1080p%20%2F%204K%20Widescreen-e5b84b?style=for-the-badge" alt="Resolution" />
-  <img src="https://img.shields.io/badge/Frame%20Rate-30%20%2F%2060%20%2F%20120%20%2F%20Uncapped-e25c5c?style=for-the-badge" alt="Frame Rate" />
-</p>
+## Features
 
----
+- Native ARMv7 Cortex-A9 execution (no Symbian emulator overhead)
+- Hardware-accelerated 3D rendering via [**FluxGL**](https://github.com/rivalzigzack/FluxGL) (`vitaGL` / `libSceGxm`) at 960×544
+- Full *Bounce Boing Voyage* campaign + 5 exclusive *Bounce Touch* levels
+- Lightweight header-only SDL3/GLES2 compatibility shim (`vita/include/`) over VitaSDK
+- Physical controls (D-pad, analog sticks, buttons) and front touchscreen support
 
-## Why This Project Exists
+## Status (WIP)
 
-Back in 2008, Nokia released two versions of 3D Bounce:
-- **Bounce Boing Voyage** (N-Gage 2.0) — the full adventure across Skybean, Mushroom, and Hypnotoid worlds.
-- **Bounce Touch** (Symbian S60 5th Edition) — a touchscreen edition that cut many Voyage levels, *but added 5 exclusive levels* that never appeared in Boing Voyage.
+- [x] `armlift` static recompilation of `Bounce3D.exe` (42 C files) and `NRenderer16_2000afc0.dll` (31 C files)
+- [x] Cross-compilation to PS Vita ARMv7 (`arm-vita-eabi-gcc`)
+- [x] Minimal `vita/include/SDL3/SDL.h` and `vita/include/GLES2/gl2.h` shim compiling `harness.c` + `gles_renderer.h`
+- [ ] First live hardware test & shader verification on PS Vita
+- [ ] Audio output (`sceAudioOut`)
+- [ ] Fix missing completion stars above *Bounce Touch* levels (upstream issue)
 
-For years, playing them meant tracking down old Symbian phones or wrestling with slow emulators stuck at 320×240 and 30 FPS.
+## Controls (PS Vita)
 
-**Bounce Boing Touch Voyage** preserves both games together in **one complete, native edition** — running directly on modern PCs, handhelds, and phones (even older Android 7.0+ devices) with crisp widescreen HD graphics, smooth high-refresh gameplay, repaired level geometry, and full controller/keyboard/touch support.
+| Vita Input | Action |
+|---|---|
+| D-Pad / Left Stick | Move / Steer |
+| Right Stick | Camera turn |
+| Cross (`X`) | Jump / Confirm |
+| Square (`□`) | Change Form (Rubber / Rock / Beach) |
+| Circle (`○`) | Back / Cancel |
+| Start | Pause / Resume |
+| Select | Port Settings |
+| Front Touchscreen | Touch / Menu pointer |
 
----
+## Installation
 
-## 2008 Original vs. 2026 HD Edition
+1. Install `Bounce-Boing-Touch-Voyage-Vita.vpk` via VitaShell (`TITLE_ID`: `LKBB00001`).
+2. Copy the extracted game assets (`build/sis-game/` contents derived from your own `game.n-gage` and `bounce_touch.sisx`) to `ux0:data/bounce/`.
+3. Make sure `libshacccg.suprx` is installed in `ur0:data/` (required for runtime shader compilation via FluxGL / `vitaShaRK`).
+4. Launch **Bounce Boing Touch** from LiveArea.
 
-<p align="center">
-  <img src="docs/media/compare_wipe.gif" alt="2008 Original vs 2026 HD Split Comparison" width="760" />
-</p>
+## Building From Source
 
-<p align="center">
-  <em>Left: Original 2008 4:3 look (320×240, 30 FPS) &nbsp;|&nbsp; Right: 2026 Widescreen HD Edition (1080p+, 60/120/Uncapped FPS)</em>
-</p>
+### Requirements
+- [VitaSDK](https://vitasdk.org/) (`VITASDK=/usr/local/vitasdk`)
+- [FluxGL](https://github.com/rivalzigzack/FluxGL) built at `$HOME/FluxGL/libvitaGL.a`
+- Rust (`cargo`) for building `tools/armlift` (one-time host build)
+- Python 3
+- Your own `game.n-gage` and `bounce_touch.sisx` placed in the repository root
 
-| Feature | 2008 Original (N-Gage / Symbian) | Bounce Boing Touch Voyage (2026) |
-| --- | --- | --- |
-| **Resolution & Aspect** | 240×320 / 320×240 (4:3) | Native widescreen 1080p / 4K, free window resize |
-| **Frame Rate** | 30 FPS | 30 / 60 / 120 / VSync / Uncapped FPS |
-| **Rendering** | Low-res CPU rasterizer | Hardware-accelerated GPU + instant toggle back to **2008 Original** mode |
-| **Content** | Split across two separate games | **Both merged**: full *Boing Voyage* + all **5 exclusive *Bounce Touch* levels** |
-| **Controls** | Phone keypad or basic touch | Keyboard, Gamepad, and **3 Android touch modes** (Bounce Touch, Dual Analog, Gyro Tilt) |
-| **Languages** | Original European set | Original languages + **Azerbaijani (`Azərbaycanca`)** & **Uzbek (`O'zbekcha`)** |
+### Build Steps
 
----
-
-## Screenshots
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/media/worldmap.png" alt="Merged World Map" />
-      <br /><strong>Two Games, One World Map</strong><br />
-      <sub>Floating wooden signs guide you to the exclusive <em>Bounce Touch</em> branch (left) or the classic <em>Boing Voyage</em> path (right).</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/media/compare_side_by_side.png" alt="2008 vs 2026 Comparison" />
-      <br /><strong>2008 Original vs. Modern HD</strong><br />
-      <sub>Switch between nostalgic 2008 visuals and crisp modern HD any time from Port Settings.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/media/gameplay_bt.png" alt="Exclusive Bounce Touch Levels" />
-      <br /><strong>5 Exclusive Bounce Touch Levels</strong><br />
-      <sub>Repaired ramps and geometry with independent progression unlocked right after Level 2.</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/media/gameplay_boss.png" alt="Hypnotoid World in HD" />
-      <br /><strong>Classic Worlds & Bosses Reborn</strong><br />
-      <sub>Rubber, Rock, and Beach forms, restored iris transitions, and silky-smooth 60+ FPS action.</sub>
-    </td>
-  </tr>
-</table>
-
-<p align="center">
-  <img src="docs/media/port_settings.png" alt="Live Port Settings Menu" width="640" />
-  <br /><strong>Live Port Settings Menu</strong> — press <code>Tab</code> on PC (or open from the menu on Android) to switch graphics modes, FPS limits, controls, and fun cheats on the fly.
-</p>
-
-> **Launch Trailer / Comparison Video:** Check the [Releases page](https://github.com/Murad101012/Bounce-Boing-Touch-Voyage/releases/latest) for showcase clips alongside the downloads.
-
----
-
-## Downloads
-
-Grab the ready-to-play build for your device from the [**Latest GitHub Release**](https://github.com/Murad101012/Bounce-Boing-Touch-Voyage/releases/latest):
-
-| Platform | Architectures | Package |
-| --- | --- | --- |
-| **Linux (Desktop / GPU)** | x86_64 (64-bit), x86 (32-bit), ARM64, ARM32 (`armhf`), RISC-V 64 | Ready-to-run `.tar.gz` — extract and launch `./BounceBoingTouchVoyage` |
-| **Linux (No-GPU / Terminal `fbdev`)** | ARM32 (`musl`, e.g. postmarketOS / Nokia 8000) | `BounceBoingTouchVoyage-linux-arm32-fbdev-musl.tar.gz` — zero GPU/SDL dependencies, renders straight to `/dev/fb0` |
-| **Windows** | 64-bit (`x64`) & 32-bit (`x86`) | Ready-to-run `.zip` — extract and double-click `BounceBoingTouchVoyage.exe` |
-| **Android** | **Universal APK** (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` — Android 7.0+) | Install `BounceBoingTouchVoyage-android-universal.apk` |
-
-*(Linux builds require SDL3 and OpenGL ES 2.0 / Mesa drivers; Windows builds bundle `SDL3.dll` and run on standard OpenGL.)*
-
----
-
-## Controls
-
-### PC (Linux & Windows)
-| Action | Keyboard | Gamepad |
-| --- | --- | --- |
-| **Move / Steer** | `WASD` or Arrow Keys | Left Stick / D-Pad |
-| **Jump / Confirm** | `Space` / `Enter` | `A` |
-| **Change Form** (Rubber / Rock / Beach) | `C` | `B` |
-| **Pause / Back** | `Esc` | `Start` / `Back` |
-| **Port Settings** | `Tab` | Menu / `Tab` |
-
-### Android (7.0+)
-Choose your favorite touch scheme directly in-game (with matching on-screen tutorials):
-1. **Bounce Touch** — Authentic swipe-and-tap controls inspired by the original *Bounce Touch*.
-2. **Dual Analog** — Responsive virtual stick + jump/morph buttons.
-3. **Gyro Tilt** — Tilt your phone to roll Bounce with customizable sensitivity & deadzones.
-
----
-
-## Building From Source (Optional)
-
-Everything needed to rebuild the game (`game.n-gage`, `bounce_touch.sisx`, and custom overrides) is included in this repository.
-
-- **Linux:** `./tools/build_linux.sh` (requires `gcc`, `g++`, `zlib`, `python3`, `cargo`, `SDL3`, and `GLESv2`).
-- **Android Universal APK:** run `./tools/build_linux.sh` first, then `ANDROID_HOME=/path/to/android-sdk ./tools/build_android.sh`.
-
----
-
-## Community & Languages
-
-Want to see your native language added to **Bounce Boing Touch Voyage**? Open an issue or reach out — community translations are very welcome!
+1. Extract assets and generate the lifted C sources using `tools/build_linux.sh` steps 1–7 (stopping before the host SDL3 link).
+2. Compile the lifted C objects (`build/recomp/vita-obj-nr/` and `build/recomp/vita-obj/`) and `tools/armlift/harness.c` with `arm-vita-eabi-gcc` using `-O1` (or `-O2`), `-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard`, and `-Ivita/include -I$HOME/FluxGL/source`.
+3. Link against `$HOME/FluxGL/libvitaGL.a` and VitaSDK stubs (`-lSceShaccCgExt -lSceShaccCg_stub -lvitashark`), then pack `eboot.bin` and `param.sfo` (`TITLE_ID=LKBB00001`) into `Bounce-Boing-Touch-Voyage-Vita.vpk`.
 
 ## Credits
 
-Most of the heavy lifting, reverse engineering, porting, graphics, bug fixes, and multi-platform engineering behind **Bounce Boing Touch Voyage** was accomplished by:
-
-- **DeepSeek**
-- **Muse**
-- **Gemini**
-
-Directed, tested, and curated by **Murad Mirzəyev** — Discord: `dark_green`.
+- **Original port & recompilation pipeline:** [`Murad101012/Bounce-Boing-Touch-Voyage`](https://github.com/Murad101012/Bounce-Boing-Touch-Voyage)
+- **PS Vita port:** [Lukemcpe](https://github.com/Lukemcpe/Bounce-Boing-Touch-Voyage-Vita)
+- **Vita GPU backend:** [FluxGL](https://github.com/rivalzigzack/FluxGL) / VitaSDK
+- **Original games:** Nokia / Rovio Entertainment (2008)
