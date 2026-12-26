@@ -1,5 +1,12 @@
 # Working rules for this project
 
+## PS Vita target
+
+Read [docs/vita.md](docs/vita.md) for the portable C inputs and boot checks.
+Run `python3 tools/armlift/test_vita.py` to compare the on-device loader
+against SIS extraction. Run `tools/build_vita.sh` to build and verify the VPK.
+Keep game data, cache files and build products out of Vita commits.
+
 Read this before starting. It records the decisions the user has made
 and the habits that keep the work moving.
 

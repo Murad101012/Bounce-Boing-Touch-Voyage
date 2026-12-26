@@ -107,6 +107,7 @@
     X(void, glShaderSource, (GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length)) \
     X(void, glUniform1f, (GLint location, GLfloat v0)) \
     X(void, glUniform1i, (GLint location, GLint v0)) \
+    X(void, glUniform2f, (GLint location, GLfloat v0, GLfloat v1)) \
     X(void, glUniform3f, (GLint location, GLfloat v0, GLfloat v1, GLfloat v2)) \
     X(void, glUseProgram, (GLuint program)) \
     X(void, glVertexAttribPointer, (GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer))
@@ -149,6 +150,7 @@ NGA_GL_FN_LIST
 #define glShaderSource nga_pfn_glShaderSource
 #define glUniform1f nga_pfn_glUniform1f
 #define glUniform1i nga_pfn_glUniform1i
+#define glUniform2f nga_pfn_glUniform2f
 #define glUniform3f nga_pfn_glUniform3f
 #define glUseProgram nga_pfn_glUseProgram
 #define glVertexAttribPointer nga_pfn_glVertexAttribPointer

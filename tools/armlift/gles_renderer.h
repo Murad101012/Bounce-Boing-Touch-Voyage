@@ -202,14 +202,16 @@ static inline uint32_t gles_rgb565_to_rgba8888(uint16_t px, uint8_t a) {
 
 static GLuint gles_compile_shader(GLenum type, const char *src) {
     GLuint s = glCreateShader(type);
+    if (!s) return 0;
     glShaderSource(s, 1, &src, NULL);
     glCompileShader(s);
     GLint ok = 0;
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
     if (!ok) {
-        char log[512];
+        char log[512] = {0};
         glGetShaderInfoLog(s, sizeof(log), NULL, log);
         fprintf(stderr, "gles: shader compile error: %s\n", log);
+        nga_logf("shader compile error (0x%X): %s", type, log);
         glDeleteShader(s);
         return 0;
     }
@@ -232,9 +234,10 @@ static GLuint gles_link_program(const char *vsrc, const char *fsrc, int is_3d) {
     GLint ok = 0;
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
     if (!ok) {
-        char log[512];
+        char log[512] = {0};
         glGetProgramInfoLog(p, sizeof(log), NULL, log);
         fprintf(stderr, "gles: program link error: %s\n", log);
+        nga_logf("program link error (%s): %s", is_3d ? "3D" : "2D", log);
         glDeleteProgram(p);
         return 0;
     }
@@ -281,6 +284,11 @@ static void gles_recreate_fbo(uint32_t w, uint32_t h) {
     }
     if (st != GL_FRAMEBUFFER_COMPLETE) {
         fprintf(stderr, "gles: FBO incomplete (0x%X)\n", st);
+        nga_logf("FBO incomplete (0x%X) %ux%u", st, w, h);
+#ifdef __vita__
+        vita_error("FluxGL could not create a framebuffer. Check session.log.");
+        exit(1);
+#endif
     }
     glViewport(0, 0, (GLsizei)w, (GLsizei)h);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -376,13 +384,13 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
         "uniform sampler2D uTex;\n"
         "uniform float uTexScale;\n"
         "uniform float uTexAdd;\n"
-        "uniform float uAlpha;\n"
+        "uniform vec2 uAlpha;\n"
         "varying vec2 vUV;\n"
         "varying vec4 vCol;\n"
         "void main() {\n"
         "  vec3 t = texture2D(uTex, vUV).rgb;\n"
         "  vec3 rgb = t * (vCol.rgb * uTexScale + vec3(uTexAdd)) + vCol.rgb * uTexAdd;\n"
-        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), uAlpha);\n"
+        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0) * uAlpha.y, uAlpha.x);\n"
         "}\n";
 
     const char *fsrc_3d_ck =
@@ -392,14 +400,14 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
         "uniform sampler2D uTex;\n"
         "uniform float uTexScale;\n"
         "uniform float uTexAdd;\n"
-        "uniform float uAlpha;\n"
+        "uniform vec2 uAlpha;\n"
         "varying vec2 vUV;\n"
         "varying vec4 vCol;\n"
         "void main() {\n"
         "  vec4 t = texture2D(uTex, vUV);\n"
         "  if (t.a < 0.5) discard;\n"
         "  vec3 rgb = t.rgb * (vCol.rgb * uTexScale + vec3(uTexAdd)) + vCol.rgb * uTexAdd;\n"
-        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), uAlpha);\n"
+        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0) * uAlpha.y, uAlpha.x);\n"
         "}\n";
 
     const char *vsrc_2d =
@@ -534,7 +542,7 @@ static void gles_flush_batch(void) {
         glCullFace(GL_BACK);
     }
 
-    float src_alpha = 1.0f;
+    float src_alpha = 1.0f, rgb_scale = 1.0f;
     if (f & 0x8000u) {
         glEnable(GL_BLEND);
         uint32_t sf = gles_state.blend_src;
@@ -551,13 +559,26 @@ static void gles_flush_batch(void) {
         }
         if (df <= 0x100u) {
             const_a = (float)df / 256.0f;
+#ifdef __vita__
+            /* GXM lacks constant blend factors. Carry the destination factor
+               in source alpha and apply any constant source factor after clamp. */
+            if (sf <= 0x100u) {
+                rgb_scale = src_alpha;
+                gl_sf = GL_ONE;
+            }
+            src_alpha = const_a;
+            gl_df = GL_SRC_ALPHA;
+#else
             gl_df = GL_CONSTANT_ALPHA;
+#endif
         } else if (df == 0x102u) {
             gl_df = GL_ONE_MINUS_SRC_COLOR;
         } else {
             gl_df = GL_SRC_COLOR;
         }
+#ifndef __vita__
         glBlendColor(0.0f, 0.0f, 0.0f, const_a);
+#endif
         glBlendFunc(gl_sf, gl_df);
     } else {
         glDisable(GL_BLEND);
@@ -579,12 +600,12 @@ static void gles_flush_batch(void) {
         glUniform1i(gles_ck_u_tex, 0);
         glUniform1f(gles_ck_u_tex_scale, tex_scale);
         glUniform1f(gles_ck_u_tex_add, tex_add);
-        glUniform1f(gles_ck_u_alpha, src_alpha);
+        glUniform2f(gles_ck_u_alpha, src_alpha, rgb_scale);
     } else {
         glUniform1i(gles_u_tex, 0);
         glUniform1f(gles_u_tex_scale, tex_scale);
         glUniform1f(gles_u_tex_add, tex_add);
-        glUniform1f(gles_u_alpha, src_alpha);
+        glUniform2f(gles_u_alpha, src_alpha, rgb_scale);
     }
 
     glEnableVertexAttribArray(0);

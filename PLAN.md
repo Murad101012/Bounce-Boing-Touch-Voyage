@@ -1,5 +1,9 @@
 # Port plan — *Bounce Boing Voyage* → native Linux, then Android
 
+**Vita update, 2026-12-26** — [The N-Gage-only VPK and host tests](docs/vita.md)
+are built. A headless test reached gameplay. PS Vita hardware verification
+and campaign progression are pending.
+
 **Status (2026-10-30): P0 approved; P1 pipeline spike passed. `GameMain` is
 lifted to C, compiled natively and matches Unicorn at 11 import boundaries.
 P2 boot-path lift is active: Thumb gap scanning raises static coverage to
