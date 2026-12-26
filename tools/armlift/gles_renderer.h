@@ -190,6 +190,38 @@ typedef struct {
 static GlesTexEntry gles_tex_cache[GLES_TEX_CACHE_SIZE];
 static uint32_t gles_tex_tick;
 
+#ifdef __vita__
+#include <psp2/kernel/sysmem.h>
+#include "gpu_memory.h"
+
+static void gles_memory_snapshot(const char *event) {
+    if (!gles_ready) return;
+    vita_sample_vram(vglMemTotal(VGL_MEM_VRAM), vglMemFree(VGL_MEM_VRAM));
+    SceKernelFreeMemorySizeInfo mem = { .size = sizeof(mem) };
+    int cdram_kib = sceKernelGetFreeMemorySize(&mem) < 0 ? -1 : mem.size_cdram / 1024;
+    unsigned tex2d = 0, tex3d = 0;
+    /* Logical RGBA payloads only. Driver padding and placement are separate. */
+    for (int i = 0; i < GLES_2D_TEX_CACHE; ++i) {
+        const Gles2DTexEntry *e = &gles_2d_tex_cache[i];
+        if (e->gl_tex) tex2d += e->w * e->h * 4u;
+    }
+    for (int i = 0; i < GLES_TEX_CACHE_SIZE; ++i) {
+        const GlesTexEntry *e = &gles_tex_cache[i];
+        if (e->gl_tex) tex3d += e->tw * e->th * 4u;
+    }
+    GLenum error = glGetError();
+    nga_logf("VRAM event=%s valid=%d used_kib=%u total_kib=%u free_kib=%u sample_peak_kib=%u "
+             "system_cdram_free_kib=%d flux_ram_free_kib=%u tex2d_kib=%u tex3d_kib=%u "
+             "fbo=%ux%u gl_error=0x%04X%s",
+             event, vita_vram.valid,
+             vita_vram.valid ? (vita_vram.total - vita_vram.free) / 1024 : 0,
+             vita_vram.total / 1024, vita_vram.free / 1024, vita_vram.peak / 1024,
+             cdram_kib, (unsigned)(vglMemFree(VGL_MEM_RAM) / 1024), tex2d / 1024,
+             tex3d / 1024, gles_fbo_w, gles_fbo_h, (unsigned)error,
+             error == GL_OUT_OF_MEMORY ? " GL_OUT_OF_MEMORY" : "");
+}
+#endif
+
 static inline uint32_t gles_rgb565_to_rgba8888(uint16_t px, uint8_t a) {
     uint32_t r = (px >> 11) & 0x1Fu;
     uint32_t g = (px >> 5) & 0x3Fu;
@@ -200,16 +232,48 @@ static inline uint32_t gles_rgb565_to_rgba8888(uint16_t px, uint8_t a) {
     return r | (g << 8) | (b << 16) | ((uint32_t)a << 24);
 }
 
+/* Skip whole transparent runs before writing the first overlay pixel.
+   A completely empty overlay needs neither a staging buffer clear nor an upload. */
+static inline uint32_t gles_skip_empty(const uint16_t *src, uint32_t count) {
+    const uint64_t blank = GLES_SENTINEL * UINT64_C(0x0001000100010001);
+    uint32_t k = 0;
+    if (((uintptr_t)src & 7u) == 0) {
+        for (; k + 4u <= count; k += 4u) {
+            uint64_t group;
+            memcpy(&group, src + k, 8);
+            if (group != blank) break;
+        }
+    }
+    while (k < count && src[k] == GLES_SENTINEL) ++k;
+    return k;
+}
+
+/* Use integer vectorisation for fills without changing guest FP behaviour. */
+#if defined(__vita__) && defined(__GNUC__)
+__attribute__((optimize("O3")))
+#endif
+static uint32_t gles_decode_2d(uint32_t *restrict dst, const uint16_t *restrict src, uint32_t n) {
+    uint32_t dark = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint16_t px = src[i];
+        dark += (px == 0 || px == GLES_SENTINEL);
+        dst[i] = gles_rgb565_to_rgba8888(px, 255);
+    }
+    return dark;
+}
+
 static GLuint gles_compile_shader(GLenum type, const char *src) {
     GLuint s = glCreateShader(type);
+    if (!s) return 0;
     glShaderSource(s, 1, &src, NULL);
     glCompileShader(s);
     GLint ok = 0;
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
     if (!ok) {
-        char log[512];
+        char log[512] = {0};
         glGetShaderInfoLog(s, sizeof(log), NULL, log);
         fprintf(stderr, "gles: shader compile error: %s\n", log);
+        nga_logf("shader compile error (0x%X): %s", type, log);
         glDeleteShader(s);
         return 0;
     }
@@ -232,9 +296,10 @@ static GLuint gles_link_program(const char *vsrc, const char *fsrc, int is_3d) {
     GLint ok = 0;
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
     if (!ok) {
-        char log[512];
+        char log[512] = {0};
         glGetProgramInfoLog(p, sizeof(log), NULL, log);
         fprintf(stderr, "gles: program link error: %s\n", log);
+        nga_logf("program link error (%s): %s", is_3d ? "3D" : "2D", log);
         glDeleteProgram(p);
         return 0;
     }
@@ -246,6 +311,9 @@ static void gles_draw_quad_2d_tint_ex(GLuint tex, int flip_y, int blend, float t
 
 static void gles_recreate_fbo(uint32_t w, uint32_t h) {
     if (!gles_ready) return;
+#ifdef __vita__
+    gles_memory_snapshot("before-fbo");
+#endif
     GLuint old_tex = gles_fbo_color;
     uint32_t old_w = gles_fbo_w, old_h = gles_fbo_h;
     gles_fbo_w = w;
@@ -281,6 +349,12 @@ static void gles_recreate_fbo(uint32_t w, uint32_t h) {
     }
     if (st != GL_FRAMEBUFFER_COMPLETE) {
         fprintf(stderr, "gles: FBO incomplete (0x%X)\n", st);
+        nga_logf("FBO incomplete (0x%X) %ux%u", st, w, h);
+#ifdef __vita__
+        gles_memory_snapshot("failed-fbo");
+        vita_error("Ошибка создания буфера кадра FluxGL. Подробности в session.log.");
+        exit(1);
+#endif
     }
     glViewport(0, 0, (GLsizei)w, (GLsizei)h);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -294,6 +368,9 @@ static void gles_recreate_fbo(uint32_t w, uint32_t h) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
         gles_draw_quad_2d_tint_ex(old_tex, 1, 0, 1.0f, 1.0f, 1.0f, 0.0f);
     }
+#ifdef __vita__
+    gles_memory_snapshot("new-fbo");
+#endif
     if (old_tex) glDeleteTextures(1, &old_tex);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
@@ -376,13 +453,13 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
         "uniform sampler2D uTex;\n"
         "uniform float uTexScale;\n"
         "uniform float uTexAdd;\n"
-        "uniform float uAlpha;\n"
+        "uniform vec2 uAlpha;\n"
         "varying vec2 vUV;\n"
         "varying vec4 vCol;\n"
         "void main() {\n"
         "  vec3 t = texture2D(uTex, vUV).rgb;\n"
         "  vec3 rgb = t * (vCol.rgb * uTexScale + vec3(uTexAdd)) + vCol.rgb * uTexAdd;\n"
-        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), uAlpha);\n"
+        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0) * uAlpha.y, uAlpha.x);\n"
         "}\n";
 
     const char *fsrc_3d_ck =
@@ -392,14 +469,14 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
         "uniform sampler2D uTex;\n"
         "uniform float uTexScale;\n"
         "uniform float uTexAdd;\n"
-        "uniform float uAlpha;\n"
+        "uniform vec2 uAlpha;\n"
         "varying vec2 vUV;\n"
         "varying vec4 vCol;\n"
         "void main() {\n"
         "  vec4 t = texture2D(uTex, vUV);\n"
         "  if (t.a < 0.5) discard;\n"
         "  vec3 rgb = t.rgb * (vCol.rgb * uTexScale + vec3(uTexAdd)) + vCol.rgb * uTexAdd;\n"
-        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), uAlpha);\n"
+        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0) * uAlpha.y, uAlpha.x);\n"
         "}\n";
 
     const char *vsrc_2d =
@@ -534,7 +611,7 @@ static void gles_flush_batch(void) {
         glCullFace(GL_BACK);
     }
 
-    float src_alpha = 1.0f;
+    float src_alpha = 1.0f, rgb_scale = 1.0f;
     if (f & 0x8000u) {
         glEnable(GL_BLEND);
         uint32_t sf = gles_state.blend_src;
@@ -551,13 +628,26 @@ static void gles_flush_batch(void) {
         }
         if (df <= 0x100u) {
             const_a = (float)df / 256.0f;
+#ifdef __vita__
+            /* GXM lacks constant blend factors. Carry the destination factor
+               in source alpha and apply any constant source factor after clamp. */
+            if (sf <= 0x100u) {
+                rgb_scale = src_alpha;
+                gl_sf = GL_ONE;
+            }
+            src_alpha = const_a;
+            gl_df = GL_SRC_ALPHA;
+#else
             gl_df = GL_CONSTANT_ALPHA;
+#endif
         } else if (df == 0x102u) {
             gl_df = GL_ONE_MINUS_SRC_COLOR;
         } else {
             gl_df = GL_SRC_COLOR;
         }
+#ifndef __vita__
         glBlendColor(0.0f, 0.0f, 0.0f, const_a);
+#endif
         glBlendFunc(gl_sf, gl_df);
     } else {
         glDisable(GL_BLEND);
@@ -579,12 +669,12 @@ static void gles_flush_batch(void) {
         glUniform1i(gles_ck_u_tex, 0);
         glUniform1f(gles_ck_u_tex_scale, tex_scale);
         glUniform1f(gles_ck_u_tex_add, tex_add);
-        glUniform1f(gles_ck_u_alpha, src_alpha);
+        glUniform2f(gles_ck_u_alpha, src_alpha, rgb_scale);
     } else {
         glUniform1i(gles_u_tex, 0);
         glUniform1f(gles_u_tex_scale, tex_scale);
         glUniform1f(gles_u_tex_add, tex_add);
-        glUniform1f(gles_u_alpha, src_alpha);
+        glUniform2f(gles_u_alpha, src_alpha, rgb_scale);
     }
 
     glEnableVertexAttribArray(0);
@@ -835,13 +925,13 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
     glClear(GL_COLOR_BUFFER_BIT | (gles_clear_z ? GL_DEPTH_BUFFER_BIT : 0));
 
     /* Check if any 2D background was already blitted to fb_addr before 3D started. */
-    if (fb_addr && lw > 0 && lh > 0 && lw * lh <= 720u * 960u) {
+    if (fb_addr && lw > 0 && lh > 0 && lw * lh <= NGA_MAX_FB_PIX) {
         uint16_t clr565 = (uint16_t)(((gles_clear_argb >> 8) & 0xF800u) |
                                      ((gles_clear_argb >> 5) & 0x07E0u) |
                                      ((gles_clear_argb >> 3) & 0x001Fu));
         uint64_t clr64 = (uint64_t)clr565 | ((uint64_t)clr565 << 16) | ((uint64_t)clr565 << 32) | ((uint64_t)clr565 << 48);
         uint64_t sent64 = (uint64_t)GLES_SENTINEL | ((uint64_t)GLES_SENTINEL << 16) | ((uint64_t)GLES_SENTINEL << 32) | ((uint64_t)GLES_SENTINEL << 48);
-        static uint32_t bg_rgba[720 * 960];
+        static uint32_t bg_rgba[NGA_MAX_FB_PIX];
         uint32_t npix = lw * lh;
         int any_bg = 0;
         uint32_t i = 0;
@@ -1202,7 +1292,7 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
 }
 
 /* Colored-rect batcher for the GLES2 Tab Settings overlay. */
-#define GLES_UI_MAX_VERTS 16384
+#define GLES_UI_MAX_VERTS 32768
 static GlesVert gles_ui_verts[GLES_UI_MAX_VERTS];
 static int gles_ui_count;
 static int gles_ui_w = 480, gles_ui_h = 640;
@@ -1959,11 +2049,11 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
     }
     glViewport(vx, vy, vw, vh);
 
-    static uint32_t rgba_2d[720 * 960];
+    static uint32_t rgba_2d[NGA_MAX_FB_PIX];
     static int has_2d_overlay = 0;
     static int is_popup_over_3d = 0;
     uint32_t npix = lw * lh;
-    if (upload_2d && fb_addr && npix > 0 && npix <= 720u * 960u) {
+    if (upload_2d && fb_addr && npix > 0 && npix <= NGA_MAX_FB_PIX) {
         has_2d_overlay = 0;
         is_popup_over_3d = 0;
         if (gles_enabled && gles_frame_tris > 0) {
@@ -1979,19 +2069,20 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
                         if (chunk > npix - i) chunk = npix - i;
                         const uint16_t *src16 = (const uint16_t *)(rp + off);
                         uint32_t *out32 = rgba_2d + i;
-                        for (uint32_t k = 0; k < chunk; k++) {
+                        uint32_t k = has_2d_overlay ? 0 : gles_skip_empty(src16, chunk);
+                        if (!has_2d_overlay && k < chunk) {
+                            memset(rgba_2d, 0, (size_t)(i+k) * sizeof(*rgba_2d));
+                            has_2d_overlay = 1;
+                        }
+                        for (; k < chunk; ++k) {
                             uint16_t px = src16[k];
-                            if (px != GLES_SENTINEL) {
-                                out32[k] = gles_rgb565_to_rgba8888(px, 255);
-                                has_2d_overlay = 1;
-                            } else {
-                                out32[k] = 0;
-                            }
+                            out32[k] = px == GLES_SENTINEL ? 0 : gles_rgb565_to_rgba8888(px, 255);
                         }
                         i += chunk;
                     } else {
                         uint16_t px = (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));
                         if (px != GLES_SENTINEL) {
+                            if (!has_2d_overlay) memset(rgba_2d, 0, (size_t)i * sizeof(*rgba_2d));
                             rgba_2d[i] = gles_rgb565_to_rgba8888(px, 255);
                             has_2d_overlay = 1;
                         } else {
@@ -2013,11 +2104,7 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
                     if (chunk > npix - i) chunk = npix - i;
                     const uint16_t *src16 = (const uint16_t *)(rp + off);
                     uint32_t *out32 = rgba_2d + i;
-                    for (uint32_t k = 0; k < chunk; k++) {
-                        uint16_t px = src16[k];
-                        if (px == 0 || px == GLES_SENTINEL) dark_cnt++;
-                        out32[k] = gles_rgb565_to_rgba8888(px, 255);
-                    }
+                    dark_cnt += gles_decode_2d(out32, src16, chunk);
                     i += chunk;
                 } else {
                     uint16_t px = (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));

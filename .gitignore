@@ -27,3 +27,7 @@ android/gradle/
 android/gradlew
 android/gradlew.bat
 android/app/.cxx/
+
+# Local Vita artwork and generated Cyrillic font strips
+/vita/ru/*.glyphs
+/vita/sce_sys/**/*.png
