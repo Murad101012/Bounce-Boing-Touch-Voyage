@@ -1,0 +1,7 @@
+#ifndef NGA_VITA_GL2_SHIM_H
+#define NGA_VITA_GL2_SHIM_H
+#include <vitaGL.h>
+#ifndef GL_DEPTH_COMPONENT24_OES
+#define GL_DEPTH_COMPONENT24_OES GL_DEPTH_COMPONENT24
+#endif
+#endif

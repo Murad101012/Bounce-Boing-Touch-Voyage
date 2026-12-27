@@ -5,6 +5,9 @@
  */
 #ifndef NGA_GLES_RENDERER_H
 #define NGA_GLES_RENDERER_H
+#if defined(__vita__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #ifdef _WIN32
 #include "gl_win32_loader.h"
@@ -88,6 +91,10 @@ static uint32_t gles_2d_tex_tick;
 
 /* Per-frame state */
 static int gles_frame_tris;
+/* Per-batch view transform. The CPU path remains available on shader failure. */
+static int bbv_gpu;
+static GLint bbv_xy[2], bbv_depth[2];
+static float bbv_view[8];
 static float gles_frame_max_y = -2.0f;
 static int gles_death_scene_active;
 /* Active Scene::postRender (0x00035F74) transition captured for GLES compositing:
@@ -154,7 +161,7 @@ static char gles_renderer_short[64] = "OpenGL ES";
 static char gles_vendor_name[64] = "";
 
 #define GLES_MAX_VERTS 24576
-#define GLES_VBO_RING 8
+#define GLES_VBO_RING 64
 static GlesVert gles_verts[GLES_MAX_VERTS];
 static int gles_vert_count;
 static GLuint gles_vbos[GLES_VBO_RING];
@@ -190,6 +197,16 @@ typedef struct {
 static GlesTexEntry gles_tex_cache[GLES_TEX_CACHE_SIZE];
 static uint32_t gles_tex_tick;
 
+#ifdef __vita__
+#include <psp2/kernel/sysmem.h>
+#include "gpu_memory.h"
+
+static void gles_memory_snapshot(const char *event) {
+    (void)event;
+    if (gles_ready) vita_sample_vram(vglMemTotal(VGL_MEM_VRAM), vglMemFree(VGL_MEM_VRAM));
+}
+#endif
+
 static inline uint32_t gles_rgb565_to_rgba8888(uint16_t px, uint8_t a) {
     uint32_t r = (px >> 11) & 0x1Fu;
     uint32_t g = (px >> 5) & 0x3Fu;
@@ -200,16 +217,63 @@ static inline uint32_t gles_rgb565_to_rgba8888(uint16_t px, uint8_t a) {
     return r | (g << 8) | (b << 16) | ((uint32_t)a << 24);
 }
 
+/* Skip whole transparent runs before writing the first overlay pixel.
+   A completely empty overlay needs neither a staging buffer clear nor an upload. */
+static inline uint32_t gles_skip_empty(const uint16_t *src, uint32_t count) {
+    const uint64_t blank = GLES_SENTINEL * UINT64_C(0x0001000100010001);
+    uint32_t k = 0;
+#if defined(__vita__) && defined(__ARM_NEON)
+    const uint16x8_t empty = vdupq_n_u16(GLES_SENTINEL);
+    for (; k + 32 <= count; k += 32) {
+        uint16x8_t a = veorq_u16(vld1q_u16(src+k), empty);
+        uint16x8_t b = veorq_u16(vld1q_u16(src+k+8), empty);
+        uint16x8_t c = veorq_u16(vld1q_u16(src+k+16), empty);
+        uint16x8_t d = veorq_u16(vld1q_u16(src+k+24), empty);
+        uint16x8_t bits = vorrq_u16(vorrq_u16(a,b), vorrq_u16(c,d));
+        if (vget_lane_u64(vreinterpret_u64_u16(vorr_u16(vget_low_u16(bits),vget_high_u16(bits))),0)) break;
+    }
+#endif
+    if (((uintptr_t)src & 7u) == 0) {
+        for (; k + 4u <= count; k += 4u) {
+            uint64_t group;
+            memcpy(&group, src + k, 8);
+            if (group != blank) break;
+        }
+    }
+    while (k < count && src[k] == GLES_SENTINEL) ++k;
+    return k;
+}
+
+/* Use integer vectorisation for fills without changing guest FP behaviour. */
+#if defined(__vita__) && defined(__GNUC__)
+__attribute__((optimize("O3")))
+#endif
+static uint32_t gles_decode_2d(uint32_t *restrict dst, const uint16_t *restrict src, uint32_t n) {
+    uint32_t dark = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint16_t px = src[i];
+        dark += (px == 0 || px == GLES_SENTINEL);
+        dst[i] = gles_rgb565_to_rgba8888(px, 255);
+    }
+    return dark;
+}
+
+#ifdef __vita__
+#include "frame_jobs.h"
+#endif
+
 static GLuint gles_compile_shader(GLenum type, const char *src) {
     GLuint s = glCreateShader(type);
+    if (!s) return 0;
     glShaderSource(s, 1, &src, NULL);
     glCompileShader(s);
     GLint ok = 0;
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
     if (!ok) {
-        char log[512];
+        char log[512] = {0};
         glGetShaderInfoLog(s, sizeof(log), NULL, log);
         fprintf(stderr, "gles: shader compile error: %s\n", log);
+        nga_logf("shader compile error (0x%X): %s", type, log);
         glDeleteShader(s);
         return 0;
     }
@@ -232,9 +296,10 @@ static GLuint gles_link_program(const char *vsrc, const char *fsrc, int is_3d) {
     GLint ok = 0;
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
     if (!ok) {
-        char log[512];
+        char log[512] = {0};
         glGetProgramInfoLog(p, sizeof(log), NULL, log);
         fprintf(stderr, "gles: program link error: %s\n", log);
+        nga_logf("program link error (%s): %s", is_3d ? "3D" : "2D", log);
         glDeleteProgram(p);
         return 0;
     }
@@ -246,6 +311,9 @@ static void gles_draw_quad_2d_tint_ex(GLuint tex, int flip_y, int blend, float t
 
 static void gles_recreate_fbo(uint32_t w, uint32_t h) {
     if (!gles_ready) return;
+#ifdef __vita__
+    gles_memory_snapshot("before-fbo");
+#endif
     GLuint old_tex = gles_fbo_color;
     uint32_t old_w = gles_fbo_w, old_h = gles_fbo_h;
     gles_fbo_w = w;
@@ -281,6 +349,12 @@ static void gles_recreate_fbo(uint32_t w, uint32_t h) {
     }
     if (st != GL_FRAMEBUFFER_COMPLETE) {
         fprintf(stderr, "gles: FBO incomplete (0x%X)\n", st);
+        nga_logf("FBO incomplete (0x%X) %ux%u", st, w, h);
+#ifdef __vita__
+        gles_memory_snapshot("failed-fbo");
+        vita_error("Ошибка создания буфера кадра FluxGL.");
+        exit(1);
+#endif
     }
     glViewport(0, 0, (GLsizei)w, (GLsizei)h);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -294,6 +368,9 @@ static void gles_recreate_fbo(uint32_t w, uint32_t h) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gles_tex_linear ? GL_LINEAR : GL_NEAREST);
         gles_draw_quad_2d_tint_ex(old_tex, 1, 0, 1.0f, 1.0f, 1.0f, 0.0f);
     }
+#ifdef __vita__
+    gles_memory_snapshot("new-fbo");
+#endif
     if (old_tex) glDeleteTextures(1, &old_tex);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
@@ -357,6 +434,26 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
 #endif
     SDL_GL_SetSwapInterval(0);
 
+    const char *bbv_vs =
+        "uniform vec4 uView;\n        uniform vec4 uDepth;\n        attribute vec4 aPos;\n"
+        "attribute vec2 aUV;\n"
+        "attribute vec4 aCol;\n"
+        "varying vec2 vUV;\n"
+        "varying vec4 vCol;\n"
+        "void main() {\n"
+        "  vUV = aUV;\n"
+        "  vCol = aCol;\n"
+        "  if (aCol.a < 0.5) {\n"
+        "    vUV = aUV * (1.0 / 4096.0);\n"
+        "    if (aCol.a < -0.5) vCol = vec4(aCol.rgb * (1.0 / 255.0), 1.0);\n"
+        "    float z = clamp(aPos.z, uDepth.z, uDepth.w);\n"
+        "    vec2 xy = aPos.xy * uView.xy + uView.zw * aPos.w;\n"
+        "    gl_Position = vec4(xy, (uDepth.x + uDepth.y / z) * aPos.w, aPos.w);\n"
+        "  } else {\n"
+        "    gl_Position = vec4(aPos.xyz * aPos.w, aPos.w);\n"
+        "  }\n"
+        "}\n";
+
     const char *vsrc_3d =
         "attribute vec4 aPos;\n"
         "attribute vec2 aUV;\n"
@@ -376,13 +473,13 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
         "uniform sampler2D uTex;\n"
         "uniform float uTexScale;\n"
         "uniform float uTexAdd;\n"
-        "uniform float uAlpha;\n"
+        "uniform vec2 uAlpha;\n"
         "varying vec2 vUV;\n"
         "varying vec4 vCol;\n"
         "void main() {\n"
         "  vec3 t = texture2D(uTex, vUV).rgb;\n"
         "  vec3 rgb = t * (vCol.rgb * uTexScale + vec3(uTexAdd)) + vCol.rgb * uTexAdd;\n"
-        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), uAlpha);\n"
+        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0) * uAlpha.y, uAlpha.x);\n"
         "}\n";
 
     const char *fsrc_3d_ck =
@@ -392,14 +489,14 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
         "uniform sampler2D uTex;\n"
         "uniform float uTexScale;\n"
         "uniform float uTexAdd;\n"
-        "uniform float uAlpha;\n"
+        "uniform vec2 uAlpha;\n"
         "varying vec2 vUV;\n"
         "varying vec4 vCol;\n"
         "void main() {\n"
         "  vec4 t = texture2D(uTex, vUV);\n"
         "  if (t.a < 0.5) discard;\n"
         "  vec3 rgb = t.rgb * (vCol.rgb * uTexScale + vec3(uTexAdd)) + vCol.rgb * uTexAdd;\n"
-        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), uAlpha);\n"
+        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0) * uAlpha.y, uAlpha.x);\n"
         "}\n";
 
     const char *vsrc_2d =
@@ -430,8 +527,28 @@ static int gles_init_gl(SDL_Window *win, uint32_t log_w, uint32_t log_h) {
         "  gl_FragColor = c;\n"
         "}\n";
 
+#ifdef __vita__
+    gles_prog_3d = gles_link_program(bbv_vs, fsrc_3d, 1);
+    gles_prog_3d_ck = gles_link_program(bbv_vs, fsrc_3d_ck, 1);
+    if (gles_prog_3d && gles_prog_3d_ck) {
+        bbv_gpu = 1;
+        for (int k = 0; k < 2; ++k) {
+            GLuint prog = k ? gles_prog_3d_ck : gles_prog_3d;
+            bbv_xy[k] = glGetUniformLocation(prog, "uView");
+            bbv_depth[k] = glGetUniformLocation(prog, "uDepth");
+            if (bbv_xy[k] == -1 || bbv_depth[k] == -1) bbv_gpu = 0;
+        }
+    }
+    nga_logf("GPU projection=%d", bbv_gpu);
+    if (!bbv_gpu) {
+        if (gles_prog_3d) glDeleteProgram(gles_prog_3d);
+        if (gles_prog_3d_ck) glDeleteProgram(gles_prog_3d_ck);
+    }
+#endif
+    if (!bbv_gpu) {
     gles_prog_3d = gles_link_program(vsrc_3d, fsrc_3d, 1);
     gles_prog_3d_ck = gles_link_program(vsrc_3d, fsrc_3d_ck, 1);
+    }
     gles_prog_2d = gles_link_program(vsrc_2d, fsrc_2d, 0);
     if (!gles_prog_3d || !gles_prog_3d_ck || !gles_prog_2d) return 0;
 
@@ -517,6 +634,12 @@ static void gles_flush_batch(void) {
     int use_tex = (f & 0x10u) && gles_state.tex != 0;
     int use_ck = ((f & 0x20u) != 0) && use_tex;
     glUseProgram(use_ck ? gles_prog_3d_ck : gles_prog_3d);
+#ifdef __vita__
+    if (bbv_gpu) {
+        glUniform4fv(bbv_xy[!!use_ck], 1, bbv_view);
+        glUniform4fv(bbv_depth[!!use_ck], 1, bbv_view + 4);
+    }
+#endif
     if (f & 0x1u) {
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(gles_map_depth_func(gles_state.depth_func));
@@ -534,7 +657,7 @@ static void gles_flush_batch(void) {
         glCullFace(GL_BACK);
     }
 
-    float src_alpha = 1.0f;
+    float src_alpha = 1.0f, rgb_scale = 1.0f;
     if (f & 0x8000u) {
         glEnable(GL_BLEND);
         uint32_t sf = gles_state.blend_src;
@@ -551,13 +674,26 @@ static void gles_flush_batch(void) {
         }
         if (df <= 0x100u) {
             const_a = (float)df / 256.0f;
+#ifdef __vita__
+            /* GXM lacks constant blend factors. Carry the destination factor
+               in source alpha and apply any constant source factor after clamp. */
+            if (sf <= 0x100u) {
+                rgb_scale = src_alpha;
+                gl_sf = GL_ONE;
+            }
+            src_alpha = const_a;
+            gl_df = GL_SRC_ALPHA;
+#else
             gl_df = GL_CONSTANT_ALPHA;
+#endif
         } else if (df == 0x102u) {
             gl_df = GL_ONE_MINUS_SRC_COLOR;
         } else {
             gl_df = GL_SRC_COLOR;
         }
+#ifndef __vita__
         glBlendColor(0.0f, 0.0f, 0.0f, const_a);
+#endif
         glBlendFunc(gl_sf, gl_df);
     } else {
         glDisable(GL_BLEND);
@@ -579,12 +715,12 @@ static void gles_flush_batch(void) {
         glUniform1i(gles_ck_u_tex, 0);
         glUniform1f(gles_ck_u_tex_scale, tex_scale);
         glUniform1f(gles_ck_u_tex_add, tex_add);
-        glUniform1f(gles_ck_u_alpha, src_alpha);
+        glUniform2f(gles_ck_u_alpha, src_alpha, rgb_scale);
     } else {
         glUniform1i(gles_u_tex, 0);
         glUniform1f(gles_u_tex_scale, tex_scale);
         glUniform1f(gles_u_tex_add, tex_add);
-        glUniform1f(gles_u_alpha, src_alpha);
+        glUniform2f(gles_u_alpha, src_alpha, rgb_scale);
     }
 
     glEnableVertexAttribArray(0);
@@ -632,17 +768,53 @@ static uint32_t gles_hash_tex(Context *ctx, uint32_t tex_data, uint32_t palette,
     return h;
 }
 
+static uint32_t gles_tex_hash_frame = 1u;
+static uint32_t gles_tex_cache_frame[GLES_TEX_CACHE_SIZE];
 static GLuint gles_get_texture(Context *ctx, uint32_t tex_data, uint32_t palette, uint32_t tw, uint32_t th, int is_8bit, int colorkey) {
     if (!tex_data || tw == 0 || th == 0 || tw > 512 || th > 512) return 0;
     if (is_8bit && !palette) return 0;
     gles_tex_tick++;
-    uint32_t hash = gles_hash_tex(ctx, tex_data, palette, tw, th, is_8bit);
     uint8_t want_lin = (uint8_t)(gles_tex_linear && !colorkey);
     static int last_slot = 0;
     {
         GlesTexEntry *le = &gles_tex_cache[last_slot];
         if (le->gl_tex && le->tex_data == tex_data && le->palette == palette && le->tw == tw && le->th == th &&
+            le->is_8bit == (uint8_t)is_8bit && le->colorkey == (uint8_t)colorkey &&
+            gles_tex_cache_frame[last_slot] == gles_tex_hash_frame) {
+            le->last_use = gles_tex_tick;
+            if (le->filter_lin != want_lin) {
+                glBindTexture(GL_TEXTURE_2D, le->gl_tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
+                le->filter_lin = want_lin;
+            }
+            return le->gl_tex;
+        }
+    }
+    /* Если слот уже в кэше с тем же ключом и проверен в этом кадре — не пересчитываем хэш */
+    for (int i = 0; i < GLES_TEX_CACHE_SIZE; i++) {
+        GlesTexEntry *e = &gles_tex_cache[i];
+        if (e->gl_tex && gles_tex_cache_frame[i] == gles_tex_hash_frame &&
+            e->tex_data == tex_data && e->palette == palette && e->tw == tw && e->th == th &&
+            e->is_8bit == (uint8_t)is_8bit && e->colorkey == (uint8_t)colorkey) {
+            e->last_use = gles_tex_tick;
+            last_slot = i;
+            if (e->filter_lin != want_lin &&
+                e->gl_tex != gles_wm_sign_bt_tex && e->gl_tex != gles_wm_sign_bbv_tex) {
+                glBindTexture(GL_TEXTURE_2D, e->gl_tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_lin ? GL_LINEAR : GL_NEAREST);
+                e->filter_lin = want_lin;
+            }
+            return e->gl_tex;
+        }
+    }
+    uint32_t hash = gles_hash_tex(ctx, tex_data, palette, tw, th, is_8bit);
+    {
+        GlesTexEntry *le = &gles_tex_cache[last_slot];
+        if (le->gl_tex && le->tex_data == tex_data && le->palette == palette && le->tw == tw && le->th == th &&
             le->is_8bit == (uint8_t)is_8bit && le->colorkey == (uint8_t)colorkey && le->hash == hash) {
+            gles_tex_cache_frame[last_slot] = gles_tex_hash_frame;
             le->last_use = gles_tex_tick;
             if (le->filter_lin != want_lin) {
                 glBindTexture(GL_TEXTURE_2D, le->gl_tex);
@@ -662,6 +834,7 @@ static GLuint gles_get_texture(Context *ctx, uint32_t tex_data, uint32_t palette
             if (e->tex_data == tex_data && e->palette == palette && e->tw == tw && e->th == th &&
                 e->is_8bit == (uint8_t)is_8bit && e->colorkey == (uint8_t)colorkey && e->hash == hash) {
                 e->last_use = gles_tex_tick;
+                gles_tex_cache_frame[i] = gles_tex_hash_frame;
                 last_slot = i;
                 if (e->filter_lin != want_lin &&
                     e->gl_tex != gles_wm_sign_bt_tex && e->gl_tex != gles_wm_sign_bbv_tex) {
@@ -756,6 +929,7 @@ static GLuint gles_get_texture(Context *ctx, uint32_t tex_data, uint32_t palette
     e->colorkey = (uint8_t)colorkey;
     e->filter_lin = want_lin;
     e->hash = hash;
+    gles_tex_cache_frame[slot] = gles_tex_hash_frame;
     e->last_use = gles_tex_tick;
     return e->gl_tex;
 }
@@ -819,8 +993,9 @@ static void gles_draw_quad_2d(GLuint tex, int flip_y, int blend) {
 
 static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw, uint32_t lh) {
     if (!gles_ready) return;
-    if (gles_frame_tris > 0 && !gles_pending_clear) return;
+    if (gles_sentinel_active && !gles_pending_clear) return;
     gles_frame_max_y = -2.0f;
+    gles_tex_hash_frame++;
 
     gles_flush_batch();
     glBindFramebuffer(GL_FRAMEBUFFER, gles_fbo);
@@ -834,17 +1009,42 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
     glClearDepthf(1.0f);
     glClear(GL_COLOR_BUFFER_BIT | (gles_clear_z ? GL_DEPTH_BUFFER_BIT : 0));
 
-    /* Check if any 2D background was already blitted to fb_addr before 3D started. */
-    if (fb_addr && lw > 0 && lh > 0 && lw * lh <= 720u * 960u) {
+    /* Check if any 2D background was already blitted to fb_addr before 3D started.
+       Only scan once per frame; mid-frame clears already have GLES_SENTINEL set. */
+    if (!gles_sentinel_active && fb_addr && lw > 0 && lh > 0 && lw * lh <= NGA_MAX_FB_PIX) {
         uint16_t clr565 = (uint16_t)(((gles_clear_argb >> 8) & 0xF800u) |
                                      ((gles_clear_argb >> 5) & 0x07E0u) |
                                      ((gles_clear_argb >> 3) & 0x001Fu));
         uint64_t clr64 = (uint64_t)clr565 | ((uint64_t)clr565 << 16) | ((uint64_t)clr565 << 32) | ((uint64_t)clr565 << 48);
         uint64_t sent64 = (uint64_t)GLES_SENTINEL | ((uint64_t)GLES_SENTINEL << 16) | ((uint64_t)GLES_SENTINEL << 32) | ((uint64_t)GLES_SENTINEL << 48);
-        static uint32_t bg_rgba[720 * 960];
+        static uint32_t bg_rgba[NGA_MAX_FB_PIX];
+        static uint16_t bg_prev16[NGA_MAX_FB_PIX];
+        static uint32_t prev_bg_w = 0, prev_bg_h = 0;
         uint32_t npix = lw * lh;
         int any_bg = 0;
+        int bg_dirty = (lw != prev_bg_w || lh != prev_bg_h);
         uint32_t i = 0;
+#ifdef __vita__
+        static uint32_t empty_size;
+        static int need_upload;
+        uint32_t result;
+        bbv_bg_target=bg_rgba;
+        bbv_bg_previous=bg_prev16;
+        bbv_bg_clear=clr565;
+        bbv_bg_was_empty=(empty_size==npix);
+        if (bbv_parallel(fb_addr,npix,bg_rgba,&result)) {
+            any_bg=(result & 255u)!=0;
+            bg_dirty |= need_upload || (result>=256u);
+            empty_size=any_bg ? 0 : npix;
+            need_upload=!any_bg && bg_dirty;
+            i=npix;
+        } else {
+            bg_dirty |= need_upload;
+            empty_size=0;
+            need_upload=1;
+        }
+        bbv_bg_target=NULL;
+#endif
         while (i < npix) {
             uint32_t a = fb_addr + i * 2u;
             uint32_t off = a & (PAGE_SIZE - 1u);
@@ -857,6 +1057,7 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
                 uint16_t *dst16 = (uint16_t *)(wp + off);
                 uint32_t k = 0;
                 if (!any_bg && (off & 7u) == 0u) {
+                    k = gles_skip_empty(src16, chunk) & ~3u;
                     uint32_t n4 = chunk & ~3u;
                     for (; k < n4; k += 4u) {
                         uint64_t w64;
@@ -871,14 +1072,26 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
                 }
                 for (; k < chunk; k++) {
                     uint16_t px = src16[k];
+                    uint32_t idx = i + k;
                     if (px != clr565 && px != GLES_SENTINEL) {
                         if (!any_bg) {
-                            memset(bg_rgba, 0, (size_t)(i + k) * sizeof(uint32_t));
+                            if (bg_dirty) {
+                                memset(bg_rgba, 0, (size_t)idx * sizeof(uint32_t));
+                                memset(bg_prev16, 0, (size_t)idx * sizeof(uint16_t));
+                            }
                             any_bg = 1;
                         }
-                        bg_rgba[i + k] = gles_rgb565_to_rgba8888(px, 255);
+                        if (bg_prev16[idx] != px) {
+                            bg_prev16[idx] = px;
+                            bg_rgba[idx] = gles_rgb565_to_rgba8888(px, 255);
+                            bg_dirty = 1;
+                        }
                     } else if (any_bg) {
-                        bg_rgba[i + k] = 0;
+                        if (bg_prev16[idx] != GLES_SENTINEL) {
+                            bg_prev16[idx] = GLES_SENTINEL;
+                            bg_rgba[idx] = 0;
+                            bg_dirty = 1;
+                        }
                     }
                     if (px != GLES_SENTINEL) dst16[k] = GLES_SENTINEL;
                 }
@@ -887,12 +1100,23 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
                 uint16_t px = (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));
                 if (px != clr565 && px != GLES_SENTINEL) {
                     if (!any_bg) {
-                        memset(bg_rgba, 0, (size_t)i * sizeof(uint32_t));
+                        if (bg_dirty) {
+                            memset(bg_rgba, 0, (size_t)i * sizeof(uint32_t));
+                            memset(bg_prev16, 0, (size_t)i * sizeof(uint16_t));
+                        }
                         any_bg = 1;
                     }
-                    bg_rgba[i] = gles_rgb565_to_rgba8888(px, 255);
+                    if (bg_prev16[i] != px) {
+                        bg_prev16[i] = px;
+                        bg_rgba[i] = gles_rgb565_to_rgba8888(px, 255);
+                        bg_dirty = 1;
+                    }
                 } else if (any_bg) {
-                    bg_rgba[i] = 0;
+                    if (bg_prev16[i] != GLES_SENTINEL) {
+                        bg_prev16[i] = GLES_SENTINEL;
+                        bg_rgba[i] = 0;
+                        bg_dirty = 1;
+                    }
                 }
                 if (px != GLES_SENTINEL) {
                     host_write8(ctx, a, (uint8_t)(GLES_SENTINEL & 0xFFu));
@@ -903,6 +1127,33 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
         }
         gles_sentinel_active = 1;
         if (any_bg) {
+#ifdef __vita__
+            static GLuint bg_tex = 0;
+            if (!bg_tex) {
+                glGenTextures(1, &bg_tex);
+                glBindTexture(GL_TEXTURE_2D, bg_tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            } else {
+                glBindTexture(GL_TEXTURE_2D, bg_tex);
+            }
+            if (lw != prev_bg_w || lh != prev_bg_h) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)lw, (GLsizei)lh, 0, GL_RGBA, GL_UNSIGNED_BYTE, bg_rgba);
+                prev_bg_w = lw;
+                prev_bg_h = lh;
+            } else if (bg_dirty) {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)lw, (GLsizei)lh, GL_RGBA, GL_UNSIGNED_BYTE, bg_rgba);
+            }
+            if (gles_bg_zoom_cover == 1) {
+                float z, crop;
+                gles_bg_zoom_params(&z, &crop);
+                gles_draw_quad_2d_tint_ex(bg_tex, 0, 1, 1.0f, gles_bg_sx_for(z, lw), z, (z - 1.0f) * (2.0f * crop - 1.0f));
+            } else {
+                gles_draw_quad_2d(bg_tex, 0, 1);
+            }
+#else
             gles_recreate_2d_tex(lw, lh);
             glBindTexture(GL_TEXTURE_2D, gles_tex_2d);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)lw, (GLsizei)lh, GL_RGBA, GL_UNSIGNED_BYTE, bg_rgba);
@@ -916,6 +1167,7 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
             } else {
                 gles_draw_quad_2d(gles_tex_2d, 0, 1);
             }
+#endif
         }
     }
     gles_pending_clear = 0;
@@ -925,7 +1177,11 @@ static void gles_begin_3d_if_needed(Context *ctx, uint32_t fb_addr, uint32_t lw,
     gles_2d_sprite_count = 0;
 }
 
+static void gles_submit_nr_tris_inner(Context *ctx, uint32_t fb_addr, uint32_t fb_w, uint32_t fb_h);
 static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, uint32_t fb_h) {
+    gles_submit_nr_tris_inner(ctx, fb_addr, fb_w, fb_h);
+}
+static void gles_submit_nr_tris_inner(Context *ctx, uint32_t fb_addr, uint32_t fb_w, uint32_t fb_h) {
     uint32_t nr = ctx->r[0];
     uint32_t tris = ctx->r[1];
     uint32_t count = ctx->r[2];
@@ -999,6 +1255,34 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
     int has_z    = (flags & 0x1u) != 0;
     uint32_t vstride = (has_tex && !has_lit) ? (has_z ? 12u : 8u) : 16u;
 
+    float live_z_shift = 0.0f;
+    if (gles_persp_fix && indirect && live_persp && has_z && gles_far_p > gles_near_p &&
+        gles_n3d_obj >= 0x20000000u && gles_n3d_obj < 0x30000000u) {
+        uint8_t raw_zb = host_read8(ctx, gles_n3d_obj + 0x86u);
+        if (raw_zb != 0x7Fu) {
+            int32_t zb = (int32_t)raw_zb - 0x7F;
+            float z_shift = (float)zb * ((gles_far_p - gles_near_p) / 65535.0f) * 2.5f;
+            if (zb < 0 && z_shift > -3.5f) z_shift = -3.5f;
+            else if (zb > 0 && z_shift < 3.5f) z_shift = 3.5f;
+            live_z_shift = z_shift;
+        }
+    }
+
+    int gpu_view = bbv_gpu && gles_persp_fix && indirect && live_persp &&
+        gles_vp_focal > 1.0f && has_z && gles_far_p > gles_near_p && gles_near_p > 0.0f &&
+        !(gl_tex && (gl_tex == gles_wm_sign_bt_tex || gl_tex == gles_wm_sign_bbv_tex));
+    if (gpu_view) {
+        float scale = 1.0f / (gles_far_p - gles_near_p);
+        float view[8] = { -gles_vp_focal * inv_w, gles_vp_focal * inv_h,
+            gles_vp_cx * inv_w - 1.0f, 1.0f - gles_vp_cy * inv_h,
+            (gles_far_p + gles_near_p) * scale, -2.0f * gles_far_p * gles_near_p * scale,
+            gles_near_p, gles_far_p };
+        if (memcmp(view, bbv_view, sizeof(view))) {
+            gles_flush_batch();
+            memcpy(bbv_view, view, sizeof(view));
+        }
+    }
+
     for (uint32_t t = 0; t < count; t++) {
         if (gles_vert_count + 3 > GLES_MAX_VERTS) gles_flush_batch();
 
@@ -1016,13 +1300,39 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
         }
         if (!va[0] || !va[1] || !va[2]) continue;
 
+        /* Ensure all 3 vertices of a triangle use a consistent projection path so
+           we never mix w_clip = vz with w_clip = 1.0f within the same triangle. */
+        int use_view_proj = 0;
+        float tvx[3], tvy[3], tvz[3];
+        if (gles_persp_fix && indirect && live_persp && gles_vp_focal > 1.0f) {
+            use_view_proj = 1;
+            float ox = gles_cam_err_valid ? gles_obj_err[0] : 0.0f;
+            float oy = gles_cam_err_valid ? gles_obj_err[1] : 0.0f;
+            float oz = gles_cam_err_valid ? gles_obj_err[2] : 0.0f;
+            for (int k = 0; k < 3; k++) {
+                tvx[k] = (float)(int32_t)guest_read32(va[k] + 0x14u) + ox;
+                tvy[k] = (float)(int32_t)guest_read32(va[k] + 0x18u) + oy;
+                tvz[k] = (float)(int32_t)guest_read32(va[k] + 0x1Cu) + oz;
+                if (tvz[k] <= 1.0f) { use_view_proj = 0; break; }
+            }
+        }
+
+        /* Smooth packed colour and texture coordinates are normalized in
+           the vertex shader. Flat-shaded averages stay in the CPU path. */
+        int raw_light = gpu_view && use_view_proj && has_lit && smooth && (rgb_lit || has_tex);
         uint32_t vc[3] = { 0, 0, 0 };
         float cr[3], cg[3], cb[3];
         if (has_lit) {
             vc[0] = guest_read32(va[0] + 12u);
             vc[1] = guest_read32(va[1] + 12u);
             vc[2] = guest_read32(va[2] + 12u);
-            if (rgb_lit) {
+            if (raw_light) {
+                for (int k=0; k<3; k++) {
+                    cg[k]=(float)((vc[k]>>8)&255u);
+                    cr[k]=rgb_lit ? (float)((vc[k]>>16)&255u) : cg[k];
+                    cb[k]=rgb_lit ? (float)(vc[k]&255u) : cg[k];
+                }
+            } else if (rgb_lit) {
                 for (int k = 0; k < 3; k++) {
                     cr[k] = (float)((vc[k] >> 16) & 0xFFu) / 255.0f;
                     cg[k] = (float)((vc[k] >> 8) & 0xFFu) / 255.0f;
@@ -1066,23 +1376,6 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
             cb[0] = cb[1] = cb[2] = flat_b;
         }
 
-        /* Ensure all 3 vertices of a triangle use a consistent projection path so
-           we never mix w_clip = vz with w_clip = 1.0f within the same triangle. */
-        int use_view_proj = 0;
-        float tvx[3], tvy[3], tvz[3];
-        if (gles_persp_fix && indirect && live_persp && gles_vp_focal > 1.0f) {
-            use_view_proj = 1;
-            float ox = gles_cam_err_valid ? gles_obj_err[0] : 0.0f;
-            float oy = gles_cam_err_valid ? gles_obj_err[1] : 0.0f;
-            float oz = gles_cam_err_valid ? gles_obj_err[2] : 0.0f;
-            for (int k = 0; k < 3; k++) {
-                tvx[k] = (float)(int32_t)guest_read32(va[k] + 0x14u) + ox;
-                tvy[k] = (float)(int32_t)guest_read32(va[k] + 0x18u) + oy;
-                tvz[k] = (float)(int32_t)guest_read32(va[k] + 0x1Cu) + oz;
-                if (tvz[k] <= 1.0f) { use_view_proj = 0; break; }
-            }
-        }
-
         int is_bounce_pupil = 0;
         if (gl_tex && gl_tex == gles_eye_tex && has_tex) {
             int ok_u = 1, ok_v_lo = 1, ok_v_hi = 1;
@@ -1097,6 +1390,23 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
             if (ok_u && (ok_v_lo || ok_v_hi)) is_bounce_pupil = 1;
         }
 
+        if (gpu_view && use_view_proj) {
+            float bias = is_bounce_pupil && live_z_shift > -6.0f ? -6.0f : live_z_shift;
+            for (int k = 0; k < 3; k++) {
+                GlesVert *v = &gles_verts[gles_vert_count++];
+                v->x = tvx[k]; v->y = tvy[k]; v->z = tvz[k] + bias; v->w = tvz[k];
+                /* Only the death overlay tests this threshold. Avoid perspective division. */
+                if (tvy[k] * bbv_view[1] >= (-0.72f - bbv_view[3]) * tvz[k])
+                    gles_frame_max_y = 1.0f;
+                uint32_t uv = has_tex ? guest_read32(va[k] + 4u) : 0;
+                v->u = (float)(int16_t)(uv >> 16);
+                v->v = (float)(int16_t)uv;
+                v->r = cr[k]; v->g = cg[k]; v->b = cb[k];
+                v->a = raw_light ? -1.0f : 0.0f; /* projection selector, fragment alpha comes from uAlpha */
+            }
+            ++gles_frame_tris;
+            continue;
+        }
         for (int k = 0; k < 3; k++) {
             uint32_t vxy = guest_read32(va[k] + 0u);
             int16_t sx = (int16_t)(vxy >> 16);
@@ -1118,25 +1428,14 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
                    and infinite subpixel precision without int16 clamping or CPU
                    triangle subdivision. */
                 float vx = tvx[k], vy = tvy[k], vz = tvz[k];
-                sx_f = gles_vp_cx - gles_vp_focal * (vx / vz);
-                sy_f = gles_vp_cy - gles_vp_focal * (vy / vz);
+                float inv_vz = 1.0f / vz;
+                sx_f = gles_vp_cx - (gles_vp_focal * vx) * inv_vz;
+                sy_f = gles_vp_cy - (gles_vp_focal * vy) * inv_vz;
                 w_clip = vz;
                 if (has_z && gles_far_p > gles_near_p) {
-                    /* True hyperbolic depth directly from exact view-space vz
-                       (avoids 16-bit vz_buf quantization & the +0x7F bias offset
-                       baked into NRenderer16's z_buf), plus live signed Z-bias
-                       from n3d+0x86 (stored as bias + 0x7F). */
-                    float z_eff = vz;
-                    if (gles_n3d_obj >= 0x20000000u && gles_n3d_obj < 0x30000000u) {
-                        uint8_t raw_zb = host_read8(ctx, gles_n3d_obj + 0x86u);
-                        if (raw_zb != 0x7Fu) {
-                            int32_t zb = (int32_t)raw_zb - 0x7F;
-                            float z_shift = (float)zb * ((gles_far_p - gles_near_p) / 65535.0f) * 2.5f;
-                            /* Guarantee enough bias to clear +-1.0 unit int32 vz quantization
-                               (stops Bounce's black pupils from Z-fighting with the white eyeball). */
-                            if (zb < 0 && z_shift > -3.5f) z_shift = -3.5f;
-                            else if (zb > 0 && z_shift < 3.5f) z_shift = 3.5f;
-                            z_eff += z_shift;
+                    float z_eff = vz + live_z_shift;
+                    if (1) {
+                        if (1) {
                         }
                     }
                     if (is_bounce_pupil) {
@@ -1202,7 +1501,7 @@ static void gles_submit_nr_tris(Context *ctx, uint32_t fb_addr, uint32_t fb_w, u
 }
 
 /* Colored-rect batcher for the GLES2 Tab Settings overlay. */
-#define GLES_UI_MAX_VERTS 16384
+#define GLES_UI_MAX_VERTS 32768
 static GlesVert gles_ui_verts[GLES_UI_MAX_VERTS];
 static int gles_ui_count;
 static int gles_ui_w = 480, gles_ui_h = 640;
@@ -1959,51 +2258,101 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
     }
     glViewport(vx, vy, vw, vh);
 
-    static uint32_t rgba_2d[720 * 960];
+    static uint32_t rgba_2d[NGA_MAX_FB_PIX];
+    static uint16_t ov_prev16[NGA_MAX_FB_PIX];
+    static uint32_t ov_prev_w = 0, ov_prev_h = 0;
+    static int ov_prev_valid = 0, ov_prev_has = 0;
     static int has_2d_overlay = 0;
     static int is_popup_over_3d = 0;
+    int skip_ov_upload = 0;
     uint32_t npix = lw * lh;
-    if (upload_2d && fb_addr && npix > 0 && npix <= 720u * 960u) {
+    if (upload_2d && fb_addr && npix > 0 && npix <= NGA_MAX_FB_PIX) {
         has_2d_overlay = 0;
         is_popup_over_3d = 0;
         if (gles_enabled && gles_frame_tris > 0) {
             gles_had_3d_scene = 1;
             if (gles_2d_sprite_count == 0 && gles_sentinel_active) {
-                uint32_t i = 0;
-                while (i < npix) {
-                    uint32_t a = fb_addr + i * 2u;
-                    uint32_t off = a & (PAGE_SIZE - 1u);
-                    uint8_t *rp = read_pages[a >> PAGE_SHIFT];
-                    if (__builtin_expect(rp != NULL && (off & 1u) == 0u, 1)) {
-                        uint32_t chunk = (PAGE_SIZE - off) >> 1;
-                        if (chunk > npix - i) chunk = npix - i;
-                        const uint16_t *src16 = (const uint16_t *)(rp + off);
-                        uint32_t *out32 = rgba_2d + i;
-                        for (uint32_t k = 0; k < chunk; k++) {
-                            uint16_t px = src16[k];
+                int ov_same = (ov_prev_valid && ov_prev_has && ov_prev_w == lw && ov_prev_h == lh);
+                if (ov_same) {
+                    uint32_t i = 0;
+                    while (i < npix) {
+                        uint32_t a = fb_addr + i * 2u;
+                        uint32_t off = a & (PAGE_SIZE - 1u);
+                        uint8_t *rp = read_pages[a >> PAGE_SHIFT];
+                        if (__builtin_expect(rp != NULL && (off & 1u) == 0u, 1)) {
+                            uint32_t chunk = (PAGE_SIZE - off) >> 1;
+                            if (chunk > npix - i) chunk = npix - i;
+                            if (memcmp(ov_prev16 + i, rp + off, (size_t)chunk * 2u) != 0) {
+                                ov_same = 0;
+                                break;
+                            }
+                            i += chunk;
+                        } else {
+                            ov_same = 0;
+                            break;
+                        }
+                    }
+                }
+                if (ov_same) {
+                    has_2d_overlay = ov_prev_has;
+                    skip_ov_upload = 1;
+                } else {
+                    uint32_t i = 0;
+                    int all_fast = 1;
+                    while (i < npix) {
+                        uint32_t a = fb_addr + i * 2u;
+                        uint32_t off = a & (PAGE_SIZE - 1u);
+                        uint8_t *rp = read_pages[a >> PAGE_SHIFT];
+                        if (__builtin_expect(rp != NULL && (off & 1u) == 0u, 1)) {
+                            uint32_t chunk = (PAGE_SIZE - off) >> 1;
+                            if (chunk > npix - i) chunk = npix - i;
+                            const uint16_t *src16 = (const uint16_t *)(rp + off);
+                            uint32_t *out32 = rgba_2d + i;
+                            uint32_t k = has_2d_overlay ? 0 : gles_skip_empty(src16, chunk);
+                            if (!has_2d_overlay && k < chunk) {
+                                memset(rgba_2d, 0, (size_t)(i+k) * sizeof(*rgba_2d));
+                                has_2d_overlay = 1;
+                            }
+                            for (; k < chunk; ++k) {
+                                uint16_t px = src16[k];
+                                out32[k] = px == GLES_SENTINEL ? 0 : gles_rgb565_to_rgba8888(px, 255);
+                            }
+                            i += chunk;
+                        } else {
+                            all_fast = 0;
+                            uint16_t px = (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));
+                            ov_prev16[i] = px;
                             if (px != GLES_SENTINEL) {
-                                out32[k] = gles_rgb565_to_rgba8888(px, 255);
+                                if (!has_2d_overlay) memset(rgba_2d, 0, (size_t)i * sizeof(*rgba_2d));
+                                rgba_2d[i] = gles_rgb565_to_rgba8888(px, 255);
                                 has_2d_overlay = 1;
                             } else {
-                                out32[k] = 0;
+                                rgba_2d[i] = 0;
                             }
+                            i++;
                         }
-                        i += chunk;
-                    } else {
-                        uint16_t px = (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));
-                        if (px != GLES_SENTINEL) {
-                            rgba_2d[i] = gles_rgb565_to_rgba8888(px, 255);
-                            has_2d_overlay = 1;
-                        } else {
-                            rgba_2d[i] = 0;
-                        }
-                        i++;
                     }
+                    ov_prev_w = lw;
+                    ov_prev_h = lh;
+                    ov_prev_has = has_2d_overlay;
+                    if (has_2d_overlay && all_fast) {
+                        for (uint32_t _ci = 0; _ci < npix; ) {
+                            uint32_t _a = fb_addr + _ci * 2u, _off = _a & (PAGE_SIZE - 1u);
+                            uint8_t *_rp = read_pages[_a >> PAGE_SHIFT];
+                            uint32_t _ch = (PAGE_SIZE - _off) >> 1; if (_ch > npix - _ci) _ch = npix - _ci;
+                            memcpy(ov_prev16 + _ci, _rp + _off, (size_t)_ch * 2u); _ci += _ch;
+                        }
+                    }
+                    ov_prev_valid = (has_2d_overlay && all_fast);
                 }
             }
         } else {
+            ov_prev_valid = 0;
             uint32_t dark_cnt = 0;
             uint32_t i = 0;
+#ifdef __vita__
+            if (bbv_parallel(fb_addr,npix,rgba_2d,&dark_cnt)) i=npix;
+#endif
             while (i < npix) {
                 uint32_t a = fb_addr + i * 2u;
                 uint32_t off = a & (PAGE_SIZE - 1u);
@@ -2013,11 +2362,7 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
                     if (chunk > npix - i) chunk = npix - i;
                     const uint16_t *src16 = (const uint16_t *)(rp + off);
                     uint32_t *out32 = rgba_2d + i;
-                    for (uint32_t k = 0; k < chunk; k++) {
-                        uint16_t px = src16[k];
-                        if (px == 0 || px == GLES_SENTINEL) dark_cnt++;
-                        out32[k] = gles_rgb565_to_rgba8888(px, 255);
-                    }
+                    dark_cnt += gles_decode_2d(out32, src16, chunk);
                     i += chunk;
                 } else {
                     uint16_t px = (uint16_t)(host_read8(ctx, a) | ((uint16_t)host_read8(ctx, a + 1u) << 8));
@@ -2040,7 +2385,7 @@ static void gles_composite_to_screen(Context *ctx, SDL_Window *win, uint32_t fb_
                 has_2d_overlay = 1;
             }
         }
-        if (has_2d_overlay) {
+        if (has_2d_overlay && !skip_ov_upload) {
             gles_recreate_2d_tex(lw, lh);
             glBindTexture(GL_TEXTURE_2D, gles_tex_2d);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)lw, (GLsizei)lh, GL_RGBA, GL_UNSIGNED_BYTE, rgba_2d);

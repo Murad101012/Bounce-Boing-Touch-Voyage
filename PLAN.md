@@ -1,5 +1,10 @@
 # Port plan — *Bounce Boing Voyage* → native Linux, then Android
 
+**Vita update, 2026-12-26** — [The N-Gage-only VPK and host tests](docs/vita.md)
+cover 0.03 RU with FluxGL v1.2.0-beta-test and VRAM measurements. A clean run entered gameplay.
+Skybean 2 remains unavailable. The map rejects its selection to avoid a
+guest material loader failure. On-device tests of the update are pending.
+
 **Status (2026-10-30): P0 approved; P1 pipeline spike passed. `GameMain` is
 lifted to C, compiled natively and matches Unicorn at 11 import boundaries.
 P2 boot-path lift is active: Thumb gap scanning raises static coverage to

@@ -1,0 +1,3 @@
+#ifndef NGA_VITA_SDL_MAIN_SHIM_H
+#define NGA_VITA_SDL_MAIN_SHIM_H
+#endif
